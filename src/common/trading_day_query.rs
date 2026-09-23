@@ -1,0 +1,61 @@
+use chrono::NaiveDate;
+use mysql::{params, prelude::Queryable};
+
+use super::types::Market;
+
+/// 返回指定市场在 [start, end] 内的交易日，按日期升序排列。
+/// 非交易日不返回；范围内无交易日时返回空列表；start > end 时返回错误。
+pub fn query_trading_days(
+    conn: &mut impl Queryable,
+    market: Market,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> mysql::Result<Vec<NaiveDate>> {
+    if start > end {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "start date must not be after end date",
+        )
+        .into());
+    }
+    conn.exec_iter(
+        "SELECT DATE(TradingDate) FROM qt_tradingdaynew
+         WHERE SecuMarket = :market AND IfTradingDay = 1
+           AND TradingDate >= :start AND TradingDate < DATE_ADD(:end, INTERVAL 1 DAY)
+         ORDER BY TradingDate",
+        params! { "market" => market.to_juyuan(), "start" => start, "end" => end },
+    )?
+    .map(|row| Ok(mysql::from_row_opt(row?)?))
+    .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use mysql::{Conn, Opts};
+
+    #[test]
+    #[ignore = "requires GILDATA_URL; reads historical data without writing to the database"]
+    fn trading_day_range_regression() -> Result<(), Box<dyn std::error::Error>> {
+        let mut conn = Conn::new(Opts::from_url(&std::env::var("GILDATA_URL")?)?)?;
+        let start = NaiveDate::from_ymd_opt(2024, 9, 30).unwrap();
+        let end = NaiveDate::from_ymd_opt(2024, 10, 8).unwrap();
+        let holiday = NaiveDate::from_ymd_opt(2024, 10, 1).unwrap();
+        for market in [Market::Shanghai, Market::Shenzhen, Market::Beijing] {
+            assert_eq!(
+                query_trading_days(&mut conn, market, start, end)?,
+                vec![start, end]
+            );
+            assert_eq!(
+                query_trading_days(&mut conn, market, start, start)?,
+                vec![start]
+            );
+            assert!(query_trading_days(&mut conn, market, holiday, holiday)?.is_empty());
+        }
+        assert!(matches!(
+            query_trading_days(&mut conn, Market::Shanghai, end, start),
+            Err(mysql::Error::IoError(error)) if error.kind() == std::io::ErrorKind::InvalidInput
+        ));
+        Ok(())
+    }
+}

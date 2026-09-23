@@ -2,5 +2,14 @@
 name = "prismalpha"
 version = "0.1.0"
 edition = "2024"
+default-run = "prismalpha"
 
 [dependencies]
+chrono = "0.4"
+clickhouse = { version = "0.15.2", features = ["chrono"] }
+mysql = { version = "28.0.2", default-features = false, features = ["minimal-rust", "chrono"] }
+polars = { version = "0.55.2", features = ["dtype-decimal", "lazy", "parquet", "asof_join", "strings"] }
+serde = { version = "1", features = ["derive"] }
+
+[dev-dependencies]
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
