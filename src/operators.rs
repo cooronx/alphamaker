@@ -54,16 +54,25 @@ fn window(days: f64) -> PolarsResult<RollingOptionsFixedWindow> {
 /// 并列值取平均名次，再除以有效值数量，结果范围为 (0, 1]。
 /// 按日期分组后用于截面排名；空值仍返回空值。
 pub fn rank(x: Expr) -> Expr {
-    let x = finite(x);
-    finite(
-        x.clone().rank(
+    finite(x)
+        .rank(
             RankOptions {
                 method: RankMethod::Average,
                 descending: false,
             },
             None,
-        ) / x.count().cast(DataType::Float64),
-    )
+        )
+        .apply(
+            |column| {
+                let ranks = column.f64()?;
+                let count = (ranks.len() - ranks.null_count()) as f64;
+                // Polars 的标量除法会改成乘倒数，导致最高秩在 1 与 1-eps 间波动。
+                // 直接逐值除法保证相同分数一致，避免制造虚假的时序方差。
+                let values: Vec<_> = ranks.iter().map(|v| v.map(|rank| rank / count)).collect();
+                Ok(Series::new(column.name().clone(), values).into())
+            },
+            |_, field| Ok(field.clone()),
+        )
 }
 
 /// 取指定周期之前的值；周期为零时返回当天的值，不接受负数周期。

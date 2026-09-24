@@ -152,21 +152,38 @@ fn metrics_match_hand_calculated_three_day_example() -> PolarsResult<()> {
     assert_eq!(output.quantile_returns.height(), 90);
     assert_eq!(output.quantile_summary.height(), 30);
     for (row, sign) in [(0, 1.0), (1, -1.0)] {
-        close(&output.summary, "ic_mean", row, sign / 3.0)?;
         close(&output.summary, "rank_ic_mean", row, sign / 3.0)?;
-        close(&output.summary, "ic_std", row, (4.0_f64 / 3.0).sqrt())?;
-        close(&output.summary, "icir", row, sign / 12.0_f64.sqrt())?;
-        close(&output.summary, "ic_t_stat", row, sign * 0.5)?;
-        close(&output.summary, "ic_same_direction_ratio", row, 2.0 / 3.0)?;
+        close(&output.summary, "rank_ic_std", row, (4.0_f64 / 3.0).sqrt())?;
+        close(
+            &output.summary,
+            "rank_ic_positive_ratio",
+            row,
+            if sign > 0.0 { 2.0 / 3.0 } else { 1.0 / 3.0 },
+        )?;
+        close(&output.summary, "rank_icir", row, sign / 12.0_f64.sqrt())?;
+        assert_eq!(
+            output.summary.column("regression_t_mean")?.f64()?.get(row),
+            None
+        );
+        close(
+            &output.summary,
+            "rank_ic_same_direction_ratio",
+            row,
+            2.0 / 3.0,
+        )?;
         close(&output.summary, "monotonicity", row, sign)?;
-        assert_eq!(output.summary.column("ic_count")?.u64()?.get(row), Some(3));
+        assert_eq!(
+            output.summary.column("rank_ic_count")?.u64()?.get(row),
+            Some(3)
+        );
     }
     for column in [
-        "ic_mean",
         "rank_ic_mean",
-        "icir",
-        "ic_t_stat",
-        "ic_same_direction_ratio",
+        "rank_ic_std",
+        "rank_ic_positive_ratio",
+        "rank_icir",
+        "regression_t_mean",
+        "rank_ic_same_direction_ratio",
         "monotonicity",
     ] {
         assert_eq!(
@@ -175,7 +192,10 @@ fn metrics_match_hand_calculated_three_day_example() -> PolarsResult<()> {
             "{column}"
         );
     }
-    assert_eq!(output.summary.column("ic_count")?.u64()?.get(2), Some(0));
+    assert_eq!(
+        output.summary.column("rank_ic_count")?.u64()?.get(2),
+        Some(0)
+    );
     for group in 0..10 {
         close(
             &output.quantile_summary,
@@ -200,16 +220,19 @@ fn metrics_match_hand_calculated_three_day_example() -> PolarsResult<()> {
             .all(|n| n == 10)
     );
 
-    // 只有正向的两天，IC 标准差为零，ICIR/t 不应产生无穷大。
+    // 只有正向的两天，Rank IC 标准差为零；完全拟合的回归 t 也为空。
     input.universe = input
         .universe
         .lazy()
         .filter(col("signal_date").cast(DataType::Int32).neq(lit(20_001)))
         .collect()?;
     let output = run(&input)?;
-    close(&output.summary, "ic_mean", 0, 1.0)?;
-    assert_eq!(output.summary.column("icir")?.f64()?.get(0), None);
-    assert_eq!(output.summary.column("ic_t_stat")?.f64()?.get(0), None);
+    close(&output.summary, "rank_ic_mean", 0, 1.0)?;
+    assert_eq!(output.summary.column("rank_icir")?.f64()?.get(0), None);
+    assert_eq!(
+        output.summary.column("regression_t_mean")?.f64()?.get(0),
+        None
+    );
     Ok(())
 }
 
@@ -253,11 +276,17 @@ fn ties_missing_labels_and_empty_inputs_preserve_research_population() -> Polars
     let mut input = FactorBacktestInput::new(factors, returns, universe);
     input.quantiles = 4;
     let output = run(&input)?;
-    close(&output.summary, "ic_mean", 0, (25.0_f64 / 28.0).sqrt())?;
     close(&output.summary, "rank_ic_mean", 0, 3.0_f64.sqrt() / 2.0)?;
     close(&output.summary, "monotonicity", 0, 1.0)?;
-    close(&output.summary, "ic_same_direction_ratio", 0, 1.0)?;
-    assert_eq!(output.summary.column("ic_t_stat")?.f64()?.get(0), None);
+    close(&output.summary, "rank_ic_same_direction_ratio", 0, 1.0)?;
+    close(&output.summary, "rank_ic_positive_ratio", 0, 1.0)?;
+    assert_eq!(output.summary.column("rank_ic_std")?.f64()?.get(0), None);
+    close(
+        &output.summary,
+        "regression_t_mean",
+        0,
+        5.0 / 3.0_f64.sqrt(),
+    )?;
     assert_eq!(
         output.coverage.column("universe_count")?.u64()?.get(0),
         Some(5)
@@ -292,14 +321,17 @@ fn ties_missing_labels_and_empty_inputs_preserve_research_population() -> Polars
     }
     // 没有 5/10 日标签时保留期限，不能重复使用 1 日收益。
     for row in [1, 2] {
-        assert_eq!(output.summary.column("ic_count")?.u64()?.get(row), Some(0));
+        assert_eq!(
+            output.summary.column("rank_ic_count")?.u64()?.get(row),
+            Some(0)
+        );
         assert_eq!(output.summary.column("monotonicity")?.f64()?.get(row), None);
     }
     input
         .factor_values
         .with_column(Series::new("value".into(), [None::<f64>; 6]).into())?;
     let output = run(&input)?;
-    assert_eq!(output.ic.column("ic")?.null_count(), 3);
+    assert_eq!(output.ic.column("rank_ic")?.null_count(), 3);
     assert_eq!(
         output.quantile_returns.column("mean_return")?.null_count(),
         12
@@ -311,11 +343,124 @@ fn ties_missing_labels_and_empty_inputs_preserve_research_population() -> Polars
     assert_eq!(output.ic.height(), 0);
     assert_eq!(output.quantile_returns.height(), 0);
     assert_eq!(output.summary.height(), 3);
-    assert_eq!(output.summary.column("ic_mean")?.null_count(), 3);
+    assert_eq!(output.summary.column("rank_ic_mean")?.null_count(), 3);
+    assert_eq!(output.summary.column("rank_ic_std")?.null_count(), 3);
+    assert_eq!(
+        output
+            .summary
+            .column("rank_ic_positive_ratio")?
+            .null_count(),
+        3
+    );
     assert_eq!(output.quantile_summary.height(), 12);
     assert_eq!(
         output.quantile_summary.column("mean_return")?.null_count(),
         12
     );
+    Ok(())
+}
+
+#[test]
+fn daily_regression_t_matches_ols_and_averages_dates_equally() -> PolarsResult<()> {
+    let factors = df!(
+        "signal_date" => (20_000..20_006).flat_map(|d| [d; 4]).collect::<Vec<_>>(),
+        "symbol_id" => (0..24).map(|i| (i % 4).to_string()).collect::<Vec<_>>(),
+        "market" => ["XSHE"; 24],
+        "value" => [
+            Some(0.0), Some(1.0), Some(2.0), Some(3.0),
+            Some(0.0), Some(1.0), Some(2.0), Some(100.0),
+            Some(0.0), Some(1.0), None, Some(100.0),
+            Some(1.0), Some(1.0), Some(1.0), Some(1.0),
+            Some(0.0), Some(1.0), Some(2.0), Some(3.0),
+            Some(0.0), Some(1.0), Some(2.0), Some(3.0),
+        ]
+    )?
+    .lazy()
+    .with_column(col("signal_date").cast(DataType::Date))
+    .collect()?;
+    let mut returns = factors
+        .clone()
+        .lazy()
+        .with_columns([
+            lit(1u32).cast(DataType::UInt32).alias("horizon"),
+            (col("signal_date").cast(DataType::Int32) + lit(1))
+                .cast(DataType::Date)
+                .alias("entry_date"),
+            (col("signal_date").cast(DataType::Int32) + lit(2))
+                .cast(DataType::Date)
+                .alias("exit_date"),
+        ])
+        .collect()?;
+    returns.with_column(
+        Series::new(
+            "return".into(),
+            [
+                Some(1.0),
+                Some(2.0),
+                Some(2.0),
+                Some(4.0),
+                Some(3.0),
+                Some(1.0),
+                Some(2.0),
+                None,
+                Some(0.0),
+                Some(1.0),
+                Some(100.0),
+                None,
+                Some(0.0),
+                Some(1.0),
+                Some(2.0),
+                Some(3.0),
+                Some(1.0),
+                Some(1.0),
+                Some(1.0),
+                Some(1.0),
+                Some(1.0),
+                Some(3.0),
+                Some(5.0),
+                Some(7.0),
+            ],
+        )
+        .into(),
+    )?;
+    let universe = factors.select(["signal_date", "symbol_id", "market"])?;
+    let output = run(&FactorBacktestInput::new(factors, returns, universe))?;
+    let daily = output
+        .ic
+        .clone()
+        .lazy()
+        .filter(col("horizon").eq(lit(1u32)))
+        .collect()?;
+    // 第一天 OLS: beta=0.9, intercept=0.9, SSE=0.7, SE(beta)=sqrt(0.07)。
+    // 第二天 OLS: beta=-0.5, intercept=2.5, SSE=1.5, SE(beta)=sqrt(0.75)。
+    let first_t = 9.0 / 7.0_f64.sqrt();
+    let second_t = -1.0 / 3.0_f64.sqrt();
+    close(&daily, "regression_t", 0, first_t)?;
+    close(&daily, "regression_t", 1, second_t)?;
+    for row in 2..6 {
+        assert_eq!(daily.column("regression_t")?.f64()?.get(row), None);
+    }
+    close(
+        &output.summary,
+        "regression_t_mean",
+        0,
+        (first_t + second_t) / 2.0,
+    )?;
+    assert_eq!(
+        output.summary.column("regression_t_count")?.u64()?.get(0),
+        Some(2)
+    );
+    // 第一天秩相关为 3/sqrt(10)，不同于原值的 Pearson 相关。
+    close(&daily, "rank_ic", 0, 3.0 / 10.0_f64.sqrt())?;
+    assert!(output.ic.column("ic").is_err());
+    for removed in [
+        "ic_mean",
+        "ic_std",
+        "icir",
+        "ic_t_stat",
+        "ic_positive_ratio",
+    ] {
+        assert!(output.summary.column(removed).is_err());
+    }
     Ok(())
 }

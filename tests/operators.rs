@@ -15,6 +15,46 @@ fn values(df: &DataFrame, name: &str, expected: &[Option<f64>]) -> PolarsResult<
 }
 
 #[test]
+fn normalized_top_rank_is_exactly_one() -> PolarsResult<()> {
+    for n in [49, 98, 2302, 2311] {
+        let data = df!("x" => (1..=n).map(|v| v as f64).collect::<Vec<_>>())?
+            .lazy()
+            .select([op::rank(col("x")).alias("rank")])
+            .collect()?;
+        assert_eq!(data.column("rank")?.f64()?.get(n - 1), Some(1.0), "n={n}");
+    }
+    Ok(())
+}
+
+#[test]
+fn rolling_correlation_constant_tail_is_independent_of_earlier_history() -> PolarsResult<()> {
+    for step in 1..=40 {
+        let mut x: Vec<_> = (0..2000)
+            .map(|i| {
+                if i == 0 {
+                    None
+                } else {
+                    Some((i * step % 3137) as f64 / 3137.0)
+                }
+            })
+            .collect();
+        let y: Vec<_> = (0..2000).map(|i| (i * 53 % 3571) as f64 / 3571.0).collect();
+        x[1990..].fill(Some(1.0));
+        let data = df!("x" => x, "y" => y)?;
+        let calc = |data: DataFrame| {
+            data.lazy()
+                .select([op::correlation(col("x"), col("y"), 10.0)?.alias("corr")])
+                .collect()
+        };
+        let full = calc(data.clone())?;
+        let tail = calc(data.slice(1990, 10))?;
+        assert_eq!(tail.column("corr")?.f64()?.get(9), None);
+        assert_eq!(full.column("corr")?.f64()?.get(1999), None, "step {step}");
+    }
+    Ok(())
+}
+
+#[test]
 fn rolling_operators_match_hand_calculated_windows() -> PolarsResult<()> {
     let df = df!("x" => [3, 1, 3, -2, 0, 4], "y" => [6, 2, 6, -4, 0, 8])?
         .lazy()

@@ -83,7 +83,7 @@ pub fn run(input: &FactorBacktestInput) -> PolarsResult<FactorBacktestOutput> {
             .lazy()
             .group_by([col("signal_date")])
             .agg([
-                correlation(col("value"), col("return"), false).alias("ic"),
+                correlation(col("value"), col("return"), false).alias("_regression_r"),
                 correlation(col("value"), col("return"), true).alias("rank_ic"),
                 len().cast(DataType::UInt64).alias("universe_count"),
                 col("value")
@@ -92,6 +92,8 @@ pub fn run(input: &FactorBacktestInput) -> PolarsResult<FactorBacktestOutput> {
                     .alias("factor_count"),
                 paired.cast(DataType::UInt64).sum().alias("paired_count"),
             ])
+            .with_column(regression_t().alias("regression_t"))
+            .drop(cols(["_regression_r"]))
             .with_column(lit(horizon).cast(DataType::UInt32).alias("horizon"))
             .collect()?;
 
@@ -204,8 +206,8 @@ pub fn run(input: &FactorBacktestInput) -> PolarsResult<FactorBacktestOutput> {
             .select([
                 col("signal_date"),
                 col("horizon"),
-                col("ic"),
                 col("rank_ic"),
+                col("regression_t"),
                 col("paired_count").alias("sample_count"),
             ])
             .collect()?,
@@ -221,8 +223,25 @@ pub fn run(input: &FactorBacktestInput) -> PolarsResult<FactorBacktestOutput> {
     })
 }
 
+/// 带截距的一元 OLS，return = intercept + beta * value；检验 beta = 0。
+/// t = r * sqrt((n - 2) / (1 - r²))，与显式求解回归及普通标准误等价。
+/// n <= 2、常数截面或数值精度内完全拟合时，t 无定义，返回 null。
+fn regression_t() -> Expr {
+    let r = col("_regression_r");
+    let residual = lit(1.0) - r.clone() * r.clone();
+    when(
+        col("paired_count")
+            .gt(lit(2u64))
+            .and(residual.clone().gt(lit(8.0 * f64::EPSILON))),
+    )
+    .then(finite(
+        r * ((col("paired_count").cast(DataType::Float64) - lit(2.0)) / residual).sqrt(),
+    ))
+    .otherwise(lit(NULL))
+}
+
 fn summarize(daily: LazyFrame, horizon: u32) -> LazyFrame {
-    let ic = col("ic");
+    let ic = col("rank_ic");
     let same_direction = when(ic.clone().mean().gt(lit(0.0)))
         .then(ic.clone().gt(lit(0.0)).cast(DataType::Float64).mean())
         .when(ic.clone().mean().lt(lit(0.0)))
@@ -230,22 +249,26 @@ fn summarize(daily: LazyFrame, horizon: u32) -> LazyFrame {
         .otherwise(lit(NULL));
     daily
         .select([
-            ic.clone().mean().alias("ic_mean"),
             col("rank_ic").mean().alias("rank_ic_mean"),
-            ic.clone().std(1).alias("ic_std"),
-            ic.count().cast(DataType::UInt64).alias("ic_count"),
+            col("rank_ic").std(1).alias("rank_ic_std"),
+            ic.clone()
+                .gt(lit(0.0))
+                .cast(DataType::Float64)
+                .mean()
+                .alias("rank_ic_positive_ratio"),
             col("rank_ic")
                 .count()
                 .cast(DataType::UInt64)
                 .alias("rank_ic_count"),
-            same_direction.alias("ic_same_direction_ratio"),
+            same_direction.alias("rank_ic_same_direction_ratio"),
+            col("regression_t").mean().alias("regression_t_mean"),
+            col("regression_t")
+                .count()
+                .cast(DataType::UInt64)
+                .alias("regression_t_count"),
         ])
         .with_columns([
             lit(horizon).cast(DataType::UInt32).alias("horizon"),
-            finite(col("ic_mean") / col("ic_std")).alias("icir"),
+            finite(col("rank_ic_mean") / col("rank_ic_std")).alias("rank_icir"),
         ])
-        .with_column(
-            // ponytail: 普通 t 检验假设各期独立；需要稳健显著性时加入 HAC 标准误。
-            finite(col("icir") * col("ic_count").cast(DataType::Float64).sqrt()).alias("ic_t_stat"),
-        )
 }
