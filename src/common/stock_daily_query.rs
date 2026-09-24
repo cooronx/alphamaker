@@ -17,3 +17,27 @@ pub async fn query_stock_daily(
 ) -> Result<Vec<DailyBar>> {
     query_daily_bars(client, InstrumentType::Stock, symbol_ids, start, end).await
 }
+
+/// 返回区间内曾出现行情的完整证券代码，不以当前上市状态过滤历史证券。
+pub async fn query_stock_symbols(
+    client: &Client,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<Vec<String>> {
+    if start > end {
+        return Err(clickhouse::error::Error::InvalidParams(
+            "start date must not be after end date".into(),
+        ));
+    }
+    client
+        .query(
+            "SELECT DISTINCT order_book_id FROM stock_daily_distributed
+         WHERE date BETWEEN toDate(?) AND toDate(?)
+           AND (endsWith(order_book_id, '.XSHG') OR endsWith(order_book_id, '.XSHE'))
+         ORDER BY order_book_id",
+        )
+        .bind(start.to_string())
+        .bind(end.to_string())
+        .fetch_all::<String>()
+        .await
+}

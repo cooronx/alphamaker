@@ -3,13 +3,22 @@ use mysql::{params, prelude::Queryable};
 
 use super::{
     stock_universe::STOCK_UNIVERSE_FILTER,
-    types::{Market, StockRisk},
+    types::{Market, StockRisk, StockStEvent},
 };
+
+// 叠加/部分撤销风险及撤销 PT 后，需结合该事件的历史简称判断剩余状态。
+const ST_FLAGS: &str = r#"
+       COALESCE(st.SpecialTradeType IN (1, 7) OR
+           (st.SpecialTradeType IN (4, 12, 13, 15) AND
+            st.SecurityAbbr REGEXP '^(S|G)?ST'), 0) AS is_st,
+       COALESCE(st.SpecialTradeType IN (5, 8, 14) OR
+           (st.SpecialTradeType IN (4, 12, 13, 15) AND
+            st.SecurityAbbr REGEXP '^(S|G)?[*]ST'), 0) AS is_star_st
+"#;
 
 const STOCK_RISKS_SQL: &str = r#"
 SELECT sm.SecuCode AS symbol_id, sm.SecuMarket,
-       COALESCE(st.SpecialTradeType IN (1, 7, 12), 0) AS is_st,
-       COALESCE(st.SpecialTradeType IN (5, 8, 14), 0) AS is_star_st,
+       {st_flags},
        DATEDIFF(:date, sm.ListedDate) < 60 AS is_new,
        EXISTS (
            SELECT 1 FROM lc_suspendresumption sr
@@ -23,6 +32,7 @@ LEFT JOIN lc_specialtrade st ON st.ID = (
     SELECT n.ID FROM lc_specialtrade n
     WHERE n.InnerCode = sm.InnerCode
       AND n.SpecialTradeTime < DATE_ADD(:date, INTERVAL 1 DAY)
+      AND n.InfoPublDate < DATE_ADD(:date, INTERVAL 1 DAY)
     ORDER BY DATE(n.SpecialTradeTime) DESC, n.InfoPublDate DESC, n.ID DESC LIMIT 1
 )
 WHERE {stock_universe}
@@ -34,7 +44,9 @@ pub fn query_stock_risks(
     conn: &mut impl Queryable,
     date: NaiveDate,
 ) -> mysql::Result<Vec<StockRisk>> {
-    let sql = STOCK_RISKS_SQL.replace("{stock_universe}", STOCK_UNIVERSE_FILTER);
+    let sql = STOCK_RISKS_SQL
+        .replace("{stock_universe}", STOCK_UNIVERSE_FILTER)
+        .replace("{st_flags}", ST_FLAGS);
     conn.exec_iter(sql, params! { "date" => date })?
         .map(|row| {
             let (symbol_id, market, is_st, is_star_st, is_new, is_suspended) =
@@ -53,6 +65,41 @@ pub fn query_stock_risks(
         .collect()
 }
 
+/// 批量读取截至 end 的沪深 A 股 ST / *ST 状态事件，包括撤销与其他状态事件。
+/// 不按当前上市状态过滤；保留全部早期事件以还原回测起点状态。
+/// 每只证券按实施日、公告时间、ID 排序；同日最后一条为准。
+/// 使用时仅选择实施日和公告日均不晚于信号日的最近事件。
+pub fn query_stock_st_history(
+    conn: &mut impl Queryable,
+    end: NaiveDate,
+) -> mysql::Result<Vec<StockStEvent>> {
+    let sql = format!(
+        r#"SELECT sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime),
+                  DATE(st.InfoPublDate), {ST_FLAGS}
+           FROM lc_specialtrade st
+           JOIN secumain sm ON sm.InnerCode = st.InnerCode
+           WHERE sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90)
+             AND st.SpecialTradeTime < DATE_ADD(:end, INTERVAL 1 DAY)
+             AND st.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
+           ORDER BY sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime), st.InfoPublDate, st.ID"#
+    );
+    conn.exec_iter(sql, params! { "end" => end })?
+        .map(|row| {
+            let (symbol_id, market, date, published_date, is_st, is_star_st) =
+                mysql::from_row_opt(row?)?;
+            Ok(StockStEvent {
+                symbol_id,
+                market: Market::from_juyuan(market)
+                    .ok_or(mysql::Error::FromValueError(market.into()))?,
+                date,
+                published_date,
+                is_st,
+                is_star_st,
+            })
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -60,11 +107,51 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    #[ignore = "requires GILDATA_URL; reads historical data without writing to the database"]
+    #[ignore = "requires GILDATA_URL or config.local.toml; read-only"]
     fn historical_risk_regression() -> Result<(), Box<dyn std::error::Error>> {
-        let mut conn = Conn::new(Opts::from_url(&std::env::var("GILDATA_URL")?)?)?;
+        let opts = match std::env::var("GILDATA_URL") {
+            Ok(url) => Opts::from_url(&url)?,
+            Err(_) => crate::common::config::DatabaseConfig::load("config.local.toml")?
+                .gildata_opts()
+                .into(),
+        };
+        let mut conn = Conn::new(opts)?;
+        let history =
+            query_stock_st_history(&mut conn, NaiveDate::from_ymd_opt(2024, 6, 1).unwrap())?;
+        for (day, expected) in [
+            ((2014, 5, 4), false),
+            ((2014, 5, 5), true),
+            ((2019, 12, 31), true),
+        ] {
+            let day = NaiveDate::from_ymd_opt(day.0, day.1, day.2).unwrap();
+            let event = history
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.symbol_id == "600145"
+                        && e.market == Market::Shanghai
+                        && e.date <= day
+                        && e.published_date <= day
+                })
+                .unwrap();
+            assert_eq!(event.is_st || event.is_star_st, expected);
+        }
         let before_delisting = NaiveDate::from_ymd_opt(2022, 6, 1).unwrap();
         let rows = query_stock_risks(&mut conn, before_delisting)?;
+        for row in &rows {
+            let state = history
+                .iter()
+                .rev()
+                .find(|e| {
+                    e.symbol_id == row.symbol_id
+                        && e.market == row.market
+                        && e.date <= before_delisting
+                        && e.published_date <= before_delisting
+                })
+                .map(|e| (e.is_st, e.is_star_st))
+                .unwrap_or((false, false));
+            assert_eq!((row.is_st, row.is_star_st), state, "{}", row.symbol_id);
+        }
         let star_source = rows
             .iter()
             .find(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)

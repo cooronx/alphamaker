@@ -61,6 +61,17 @@ pub struct StockRisk {
     pub is_suspended: bool,
 }
 
+/// ST / *ST 历史状态事件，包含撤销事件；不是当前证券简称推导的历史状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StockStEvent {
+    pub symbol_id: String,
+    pub market: Market,
+    pub date: NaiveDate,
+    pub published_date: NaiveDate,
+    pub is_st: bool,
+    pub is_star_st: bool,
+}
+
 /// 指定日期的申万行业归属；分类版本固定为聚源 Standard=38。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StockIndustry {
@@ -73,7 +84,8 @@ pub struct StockIndustry {
     pub third_industry_code: Option<String>,
 }
 
-/// 复权因子变更记录；保留 QT_StockAdjustFactor 的累计乘法因子口径。
+/// 复权因子变更记录；普通股票取 QT_StockAdjustFactor.AdjustingFactor，
+/// 科创板取 LC_STIBAdjustingFactor.RatioAdjustingFactor，均为累计乘法因子。
 #[derive(Debug, Clone, PartialEq)]
 pub struct AdjustingFactor {
     pub symbol_id: String,

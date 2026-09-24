@@ -1,3 +1,4 @@
 /target
 .data
 .docs
+/config.local.toml

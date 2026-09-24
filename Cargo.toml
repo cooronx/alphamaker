@@ -8,8 +8,9 @@ default-run = "prismalpha"
 chrono = "0.4"
 clickhouse = { version = "0.15.2", features = ["chrono"] }
 mysql = { version = "28.0.2", default-features = false, features = ["minimal-rust", "chrono"] }
-polars = { version = "0.55.2", features = ["dtype-decimal", "lazy", "parquet", "asof_join", "strings"] }
+polars = { version = "0.55.2", features = ["dtype-decimal", "lazy", "parquet", "asof_join", "strings", "abs", "log", "sign", "rank", "rolling_window", "cov"] }
 serde = { version = "1", features = ["derive"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
 
 [dev-dependencies]
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

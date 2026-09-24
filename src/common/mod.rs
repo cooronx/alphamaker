@@ -1,4 +1,5 @@
 pub mod adjusting_factor_query;
+pub mod config;
 mod daily_bar_query;
 pub mod index_daily_query;
 pub mod stock_daily_query;
