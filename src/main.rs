@@ -3,12 +3,10 @@
 use std::path::PathBuf;
 
 use chrono::NaiveDate;
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::{Args, Parser, Subcommand};
 use prismalpha::{
     common::config::DatabaseConfig,
-    research::{
-        self, LabelConfig, LabelConvention, ResearchConfig, UniversePolicy, factors::names,
-    },
+    research::{self, ResearchConfig, UniversePolicy, factors::names},
 };
 
 #[derive(Parser)]
@@ -44,9 +42,6 @@ struct BacktestArgs {
     /// 结果目录；缺省为 .data/backtests/{factor}_{start}_{end}
     #[arg(long)]
     output_dir: Option<PathBuf>,
-    /// 收益取价口径
-    #[arg(long, value_enum)]
-    label: Option<LabelArg>,
     /// 信号日到建仓日的交易日数
     #[arg(long)]
     lag: Option<u32>,
@@ -59,12 +54,6 @@ struct BacktestArgs {
     /// 是否输出逐年结果
     #[arg(long, value_parser = clap::value_parser!(bool))]
     yearly: Option<bool>,
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-enum LabelArg {
-    NextOpen,
-    NextClose,
 }
 
 #[tokio::main]
@@ -90,7 +79,7 @@ async fn backtest(args: BacktestArgs) -> Result<(), Box<dyn std::error::Error + 
             end: required(args.end, "--end is required when --config is absent")?,
             warmup_months: 2,
             label_months: 1,
-            label: LabelConfig::default(),
+            label_lag: 1,
             universe: UniversePolicy::default(),
             yearly: false,
             output_dir: None,
@@ -108,14 +97,8 @@ async fn backtest(args: BacktestArgs) -> Result<(), Box<dyn std::error::Error + 
     if let Some(dir) = &args.output_dir {
         config.output_dir = Some(dir.clone());
     }
-    if let Some(label) = args.label {
-        config.label.convention = match label {
-            LabelArg::NextOpen => LabelConvention::NextOpen,
-            LabelArg::NextClose => LabelConvention::NextClose,
-        };
-    }
     if let Some(lag) = args.lag {
-        config.label.lag = lag;
+        config.label_lag = lag;
     }
     if let Some(exclude_st) = args.exclude_st {
         config.universe.exclude_st = exclude_st;
@@ -130,13 +113,8 @@ async fn backtest(args: BacktestArgs) -> Result<(), Box<dyn std::error::Error + 
     let db = DatabaseConfig::load(&args.db_config)?;
     let output_dir = config.output_dir();
     println!(
-        "Running {} over {}..{} (label={:?} lag={}, exclude_st={})",
-        config.factor,
-        config.start,
-        config.end,
-        config.label.convention,
-        config.label.lag,
-        config.universe.exclude_st
+        "Running {} over {}..{} (lag={}, exclude_st={})",
+        config.factor, config.start, config.end, config.label_lag, config.universe.exclude_st
     );
     let mut result = research::execute(&config, &db).await?;
     research::write(&mut result, &output_dir)?;

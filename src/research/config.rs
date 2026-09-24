@@ -29,8 +29,9 @@ pub struct ResearchConfig {
     /// 标签月数：数据从 end 往后多取，保证未来收益完整。
     #[serde(default = "default_label_months")]
     pub label_months: u32,
-    #[serde(default)]
-    pub label: LabelConfig,
+    /// 信号日到建仓日的交易日数；1 表示次日开盘建仓。
+    #[serde(default = "default_label_lag")]
+    pub label_lag: u32,
     #[serde(default)]
     pub universe: UniversePolicy,
     /// 是否在总目录下额外输出逐年结果。
@@ -46,6 +47,10 @@ fn default_warmup_months() -> u32 {
 }
 
 fn default_label_months() -> u32 {
+    1
+}
+
+fn default_label_lag() -> u32 {
     1
 }
 
@@ -91,7 +96,7 @@ impl ResearchConfig {
     pub fn validate(&self) -> PolarsResult<()> {
         polars_ensure!(!self.factor.trim().is_empty(), InvalidOperation: "factor must not be empty");
         polars_ensure!(self.start <= self.end, InvalidOperation: "start must not be after end");
-        polars_ensure!(self.label.lag >= 1, InvalidOperation: "label lag must be positive");
+        polars_ensure!(self.label_lag >= 1, InvalidOperation: "label lag must be positive");
         polars_ensure!(
             self.start.checked_sub_months(Months::new(self.warmup_months)).is_some(),
             InvalidOperation: "warmup start is out of range"
@@ -102,32 +107,6 @@ impl ResearchConfig {
         );
         polars_ensure!(!self.universe.active_prefixes().is_empty(), InvalidOperation: "universe prefixes are empty");
         Ok(())
-    }
-}
-
-/// 未来收益标签的取价口径；lag 为信号日到建仓日之间的交易日数。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum LabelConvention {
-    /// 复权开盘价：open(K + lag) -> open(K + lag + horizon)。
-    NextOpen,
-    /// 复权收盘价：close(K + lag) -> close(K + lag + horizon)。
-    NextClose,
-}
-
-#[derive(Debug, Clone, Copy, Deserialize)]
-#[serde(default)]
-pub struct LabelConfig {
-    pub convention: LabelConvention,
-    pub lag: u32,
-}
-
-impl Default for LabelConfig {
-    fn default() -> Self {
-        Self {
-            convention: LabelConvention::NextOpen,
-            lag: 1,
-        }
     }
 }
 
@@ -178,10 +157,7 @@ factor = "alpha003"
 start = "2010-01-01"
 end = "2019-04-30"
 yearly = true
-
-[label]
-convention = "next_close"
-lag = 2
+label_lag = 2
 
 [universe]
 exclude_st = false
@@ -189,8 +165,7 @@ exclude_st = false
         )?;
         assert_eq!(config.warmup_start().to_string(), "2009-11-01");
         assert_eq!(config.label_data_end().to_string(), "2019-05-30");
-        assert_eq!(config.label.convention, LabelConvention::NextClose);
-        assert_eq!(config.label.lag, 2);
+        assert_eq!(config.label_lag, 2);
         assert!(!config.universe.exclude_st);
         assert!(config.yearly);
         assert_eq!(
@@ -210,8 +185,7 @@ start = "2025-01-01"
 end = "2025-12-31"
 "#,
         )?;
-        assert_eq!(config.label.convention, LabelConvention::NextOpen);
-        assert_eq!(config.label.lag, 1);
+        assert_eq!(config.label_lag, 1);
         assert_eq!(config.universe.prefixes, DEFAULT_PREFIXES);
         assert_eq!(
             config.universe.active_prefixes().len(),
@@ -234,9 +208,9 @@ end = "2025-12-31"
         assert!(config.validate().is_err());
         config.start = NaiveDate::from_ymd_opt(2010, 1, 1).unwrap();
         config.end = NaiveDate::from_ymd_opt(2019, 4, 30).unwrap();
-        config.label.lag = 0;
+        config.label_lag = 0;
         assert!(config.validate().is_err());
-        config.label.lag = 1;
+        config.label_lag = 1;
         config.universe.include_star = false;
         assert_eq!(
             config.universe.active_prefixes(),

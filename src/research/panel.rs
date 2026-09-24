@@ -282,7 +282,7 @@ mod tests {
     use super::*;
     use crate::{
         common::types::InstrumentType,
-        research::{config::LabelConfig, during, labels::labels},
+        research::{during, labels::labels},
     };
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
@@ -356,11 +356,11 @@ mod tests {
         assert!(values.get(23).is_some());
         let signal =
             during("signal_date", days[9], days[9]).and(col("symbol_id").eq(lit("000001")));
-        let before = labels(&original, 1, LabelConfig::default(), days[0], days[24])?
+        let before = labels(&original, 1, 1, days[0], days[24])?
             .lazy()
             .filter(signal.clone())
             .collect()?;
-        let after = labels(&filtered, 1, LabelConfig::default(), days[0], days[24])?
+        let after = labels(&filtered, 1, 1, days[0], days[24])?
             .lazy()
             .filter(signal)
             .collect()?;
@@ -404,7 +404,7 @@ mod tests {
         assert_eq!(stats.securities, 1);
         assert_eq!(data.column("open")?.f64()?.get(2), Some(7.0));
         assert_eq!(data.column("adjusted_open")?.f64()?.get(2), Some(14.0));
-        let one = labels(&data, 1, LabelConfig::default(), days[0], days[6])?;
+        let one = labels(&data, 1, 1, days[0], days[6])?;
         assert!((one.column("return")?.f64()?.get(0).unwrap() - 0.4).abs() < 1e-12);
         assert_eq!(one.column("return")?.f64()?.get(1), None);
         assert_eq!(one.column("return")?.f64()?.get(2), None);
@@ -416,7 +416,7 @@ mod tests {
                 .unwrap(),
             Some(days[2])
         );
-        let five = labels(&data, 5, LabelConfig::default(), days[0], days[6])?;
+        let five = labels(&data, 5, 1, days[0], days[6])?;
         assert_eq!(five.height(), 1);
         assert!((five.column("return")?.f64()?.get(0).unwrap() - 1.2).abs() < 1e-12);
         assert_eq!(adjustment(&[(days[2], 2.0)], days[1]), 1.0);
@@ -452,7 +452,7 @@ mod tests {
             "open" => [10.0; 7],
             "adjusted_open" => [Some(8.0), Some(10.0), Some(11.0), None, Some(13.0), Some(14.0), Some(15.0)]
         )?;
-        let one = labels(&data, 1, LabelConfig::default(), dates[0], dates[6])?;
+        let one = labels(&data, 1, 1, dates[0], dates[6])?;
         assert!((one.column("return")?.f64()?.get(0).unwrap() - 0.1).abs() < 1e-12);
         assert_eq!(one.column("return")?.f64()?.get(1), None);
         assert_eq!(one.column("return")?.f64()?.get(2), None);
@@ -464,7 +464,7 @@ mod tests {
                 .unwrap(),
             Some(dates[2])
         );
-        let five = labels(&data, 5, LabelConfig::default(), dates[0], dates[6])?;
+        let five = labels(&data, 5, 1, dates[0], dates[6])?;
         assert_eq!(five.height(), 1);
         assert_eq!(five.column("return")?.f64()?.get(0), Some(0.5));
         Ok(())

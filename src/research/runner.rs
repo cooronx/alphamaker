@@ -15,10 +15,7 @@ use crate::{
     common::{config::DatabaseConfig, types::StockStEvent},
 };
 
-use super::{
-    config::{LabelConvention, ResearchConfig},
-    during, factors, labels, panel,
-};
+use super::{config::ResearchConfig, during, factors, labels, panel};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceStats {
@@ -123,7 +120,7 @@ pub fn run(
         PREDICTION_HORIZONS
             .into_iter()
             .map(|horizon| {
-                labels::labels(&masked, horizon, config.label, config.start, config.end)
+                labels::labels(&masked, horizon, config.label_lag, config.start, config.end)
                     .map(|frame| frame.lazy())
             })
             .collect::<PolarsResult<Vec<_>>>()?,
@@ -247,10 +244,6 @@ fn audit_text(
     stats: &RunStats,
 ) -> PolarsResult<String> {
     let calendar_days = panel.column("date")?.n_unique()?;
-    let label = match config.label.convention {
-        LabelConvention::NextOpen => "adjusted open(K+lag) -> adjusted open(K+lag+horizon)",
-        LabelConvention::NextClose => "adjusted close(K+lag) -> adjusted close(K+lag+horizon)",
-    };
     let st_policy = if config.universe.exclude_st {
         "mask open/close/volume/returns before cross-sectional ranks; retain calendar rows and all label prices"
     } else {
@@ -276,11 +269,8 @@ fn audit_text(
         format!("st_policy={st_policy}"),
         format!("factor_inputs={}", factor_inputs.join(" + ")),
         "label_adjustment=asof cumulative factor / warmup-start factor".to_owned(),
-        format!(
-            "label_convention={:?} lag={}",
-            config.label.convention, config.label.lag
-        ),
-        format!("return={label}"),
+        format!("label_lag={}", config.label_lag),
+        "return=adjusted open(K+lag) -> adjusted open(K+lag+horizon)".to_owned(),
         "adjustment_sources=QT_StockAdjustFactor.AdjustingFactor + LC_STIBAdjustingFactor.RatioAdjustingFactor".to_owned(),
         format!("universe_prefixes={}", config.universe.active_prefixes().join(",")),
         format!("include_star={}", config.universe.include_star),
@@ -334,7 +324,7 @@ mod tests {
     use super::*;
     use crate::{
         common::types::{DailyBar, InstrumentType, Market},
-        research::config::{LabelConfig, UniversePolicy},
+        research::config::UniversePolicy,
     };
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
@@ -382,7 +372,7 @@ mod tests {
             end: date(2025, 1, 29),
             warmup_months: 2,
             label_months: 1,
-            label: LabelConfig::default(),
+            label_lag: 1,
             universe: UniversePolicy::default(),
             yearly: true,
             output_dir: None,
@@ -408,7 +398,7 @@ mod tests {
         assert!(result.yearly_summary.is_some());
         assert!(result.st_exclusions.height() > 0);
         assert!(result.audit.contains("factor=alpha003"));
-        assert!(result.audit.contains("label_convention=NextOpen lag=1"));
+        assert!(result.audit.contains("label_lag=1"));
         Ok(())
     }
 
@@ -421,7 +411,7 @@ mod tests {
             end: date(2025, 1, 10),
             warmup_months: 2,
             label_months: 1,
-            label: LabelConfig::default(),
+            label_lag: 1,
             universe: UniversePolicy::default(),
             yearly: false,
             output_dir: None,

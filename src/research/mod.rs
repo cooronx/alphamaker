@@ -9,7 +9,7 @@ pub mod labels;
 pub mod panel;
 pub mod runner;
 
-pub use config::{LabelConfig, LabelConvention, ResearchConfig, UniversePolicy};
+pub use config::{ResearchConfig, UniversePolicy};
 pub use runner::{RunResult, SourceStats, YearlyRun, execute, run, write};
 
 use chrono::NaiveDate;
