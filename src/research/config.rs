@@ -5,7 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{Months, NaiveDate};
 use serde::Deserialize;
 
@@ -13,6 +13,9 @@ use serde::Deserialize;
 pub const DEFAULT_PREFIXES: &[&str] = &[
     "000", "001", "002", "003", "300", "301", "600", "601", "603", "605", "688", "689",
 ];
+
+/// 所有回测日期统一使用的卖出印花税率，不按历史日期切换。
+pub const SELL_STAMP_TAX_RATE: f64 = 0.0005;
 
 /// 单因子研究的一次运行参数。
 #[derive(Debug, Clone, Deserialize)]
@@ -40,6 +43,16 @@ pub struct ResearchConfig {
     /// 结果目录；缺省为 .data/backtests/{factor}_{start}_{end}。
     #[serde(default)]
     pub output_dir: Option<PathBuf>,
+    /// 净值对比的价格指数，使用完整代码。
+    #[serde(default = "default_benchmark")]
+    pub benchmark: String,
+    /// 双边手续费率；卖出另加固定万分之五印花税。
+    #[serde(default)]
+    pub fee_rate: f64,
+}
+
+pub fn default_benchmark() -> String {
+    "000300.XSHG".to_owned()
 }
 
 fn default_warmup_months() -> u32 {
@@ -65,7 +78,8 @@ impl ResearchConfig {
     }
 
     fn parse(text: &str) -> Result<Self> {
-        toml::from_str(text).context("invalid research TOML config")
+        // 同一文件包含数据库口令，不能将带源文件片段的 TOML 错误加入错误链。
+        toml::from_str(text).map_err(|_| anyhow!("invalid research TOML config"))
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -93,6 +107,20 @@ impl ResearchConfig {
 
     /// 结构校验；命令行与运行入口共用，保证不会带无效配置启动长查询。
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.fee_rate.is_finite()
+                && self.fee_rate >= 0.0
+                && self.fee_rate + SELL_STAMP_TAX_RATE < 1.0,
+            "fee_rate must be finite and nonnegative; fee_rate + sell stamp tax must be below 1"
+        );
+        ensure!(
+            self.benchmark
+                .split_once('.')
+                .is_some_and(|(code, market)| code.len() == 6
+                    && code.bytes().all(|b| b.is_ascii_digit())
+                    && crate::common::types::Market::from_suffix(market).is_some()),
+            "benchmark must be a full index code, e.g. 000300.XSHG"
+        );
         ensure!(!self.factor.trim().is_empty(), "factor must not be empty");
         ensure!(self.start <= self.end, "start must not be after end");
         ensure!(self.label_lag >= 1, "label lag must be positive");
@@ -164,6 +192,8 @@ start = "2010-01-01"
 end = "2019-04-30"
 yearly = true
 label_lag = 2
+benchmark = "399001.XSHE"
+fee_rate = 0.001
 
 [universe]
 exclude_st = false
@@ -172,6 +202,8 @@ exclude_st = false
         assert_eq!(config.warmup_start().to_string(), "2009-11-01");
         assert_eq!(config.label_data_end().to_string(), "2019-05-30");
         assert_eq!(config.label_lag, 2);
+        assert_eq!(config.benchmark, "399001.XSHE");
+        assert_eq!(config.fee_rate, 0.001);
         assert!(!config.universe.exclude_st);
         assert!(config.yearly);
         assert_eq!(
@@ -192,6 +224,8 @@ end = "2025-12-31"
 "#,
         )?;
         assert_eq!(config.label_lag, 1);
+        assert_eq!(config.benchmark, "000300.XSHG");
+        assert_eq!(config.fee_rate, 0.0);
         assert_eq!(config.universe.prefixes, DEFAULT_PREFIXES);
         assert_eq!(
             config.universe.active_prefixes().len(),
@@ -208,7 +242,7 @@ end = "2025-12-31"
             ResearchConfig::parse("start = \"2025-01-01\"\nend = \"2025-12-31\"\n");
         let error = missing_factor.unwrap_err();
         assert_eq!(error.to_string(), "invalid research TOML config");
-        assert!(error.downcast_ref::<toml::de::Error>().is_some());
+        assert_eq!(error.chain().count(), 1);
         let mut config = ResearchConfig::parse(
             "factor = \"alpha003\"\nstart = \"2019-04-30\"\nend = \"2010-01-01\"\n",
         )
@@ -225,6 +259,32 @@ end = "2025-12-31"
             DEFAULT_PREFIXES[..DEFAULT_PREFIXES.len() - 2]
         );
         assert!(config.validate().is_ok());
+        for fee in [-0.001, 0.9995, 1.0, f64::NAN, f64::INFINITY] {
+            config.fee_rate = fee;
+            assert!(config.validate().is_err());
+        }
+        config.fee_rate = 0.0;
+        for benchmark in ["", "000300", "000300.INDX", "bad.XSHG"] {
+            config.benchmark = benchmark.into();
+            assert!(config.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn unified_config_parse_errors_do_not_disclose_passwords() {
+        for text in [
+            "factor='alpha003'\nstart='2024-01-01'\nend='2024-12-31'\n[db_gildata]\npass='private-secret",
+            "factor='alpha003'\nstart='2024-01-01'\nend='2024-12-31'\nfee_rate='private-secret'",
+        ] {
+            let error = ResearchConfig::parse(text).unwrap_err();
+            for rendered in [
+                error.to_string(),
+                format!("{error:#}"),
+                format!("{error:?}"),
+            ] {
+                assert!(!rendered.contains("private-secret"));
+            }
+        }
     }
 
     #[test]

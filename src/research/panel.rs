@@ -12,6 +12,7 @@ use polars::prelude::*;
 use crate::common::{
     adjusting_factor_query::query_adjusting_factors,
     config::DatabaseConfig,
+    index_daily_query::query_index_daily,
     stock_daily_query::{query_stock_daily, query_stock_symbols},
     stock_risk_query::query_stock_st_history,
     trading_day_query::query_trading_days,
@@ -26,6 +27,7 @@ pub struct LoadedData {
     pub bars: Vec<DailyBar>,
     pub adjustments: Vec<AdjustingFactor>,
     pub st_events: Vec<StockStEvent>,
+    pub benchmark: Vec<DailyBar>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -40,6 +42,7 @@ pub async fn load(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Loaded
     config.validate()?;
     let start = config.warmup_start();
     let end = config.label_data_end();
+    eprintln!("[data] Loading trading calendars...");
     let mut conn = mysql::Conn::new(db.gildata_opts()).context("failed to connect to Gildata")?;
     let calendar = query_trading_days(&mut conn, Market::Shanghai, start, end)?;
     let shenzhen = query_trading_days(&mut conn, Market::Shenzhen, start, end)?;
@@ -47,26 +50,43 @@ pub async fn load(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Loaded
         !calendar.is_empty() && calendar == shenzhen,
         "Shanghai/Shenzhen calendars disagree or are empty"
     );
+    eprintln!("[data] Loading adjustment events...");
     let adjustments = query_adjusting_factors(&mut conn, end)?;
+    eprintln!("[data] Loading ST history...");
     let st_events = query_stock_st_history(&mut conn, end)?;
     drop(conn);
     let client = db.cquote_client();
     let prefixes = config.universe.active_prefixes();
+    eprintln!("[data] Loading stock universe...");
     let symbols: Vec<_> = query_stock_symbols(&client, start, end)
         .await?
         .into_iter()
         .filter(|symbol| prefixes.iter().any(|prefix| symbol.starts_with(prefix)))
         .collect();
     let mut bars = Vec::new();
-    for chunk in symbols.chunks(256) {
+    eprintln!(
+        "[data] Loading daily bars for {} securities...",
+        symbols.len()
+    );
+    for (batch, chunk) in symbols.chunks(256).enumerate() {
         let ids: Vec<_> = chunk.iter().map(String::as_str).collect();
         bars.extend(query_stock_daily(&client, &ids, start, end).await?);
+        eprintln!(
+            "[data] Daily bars: {}/{} batches, {} rows",
+            batch + 1,
+            symbols.len().div_ceil(256),
+            bars.len()
+        );
     }
+    eprintln!("[data] Loading benchmark... ");
+    let benchmark =
+        query_index_daily(&client, &[&config.benchmark], config.start, config.end).await?;
     Ok(LoadedData {
         calendar,
         bars,
         adjustments,
         st_events,
+        benchmark,
     })
 }
 
@@ -123,6 +143,9 @@ pub fn build(
     let mut closes = Vec::new();
     let mut adjusted = Vec::new();
     let mut adjusted_closes = Vec::new();
+    let mut execution_opens = Vec::new();
+    let mut can_buy = Vec::new();
+    let mut can_sell = Vec::new();
     let mut without_events = 0;
     for ((symbol, market), rows) in stocks {
         let events = adjustments
@@ -138,11 +161,25 @@ pub fn build(
         let mut adjusted_open = vec![None; calendar.len()];
         let mut close_prices = vec![None; calendar.len()];
         let mut adjusted_close = vec![None; calendar.len()];
+        let mut execution_open = vec![None; calendar.len()];
+        let mut buy = vec![false; calendar.len()];
+        let mut sell = vec![false; calendar.len()];
         let mut seen = vec![false; calendar.len()];
         for row in rows {
             let i = day_index[&row.date];
             polars_ensure!(!seen[i], Duplicate: "duplicate bar for {} on {}", symbol, row.date);
             seen[i] = true;
+            // 成交价独立于当天收盘价；零成交量日视为停牌。
+            if row.open.is_finite() && row.open > 0.0 && row.volume.is_finite() && row.volume > 0.0
+            {
+                execution_open[i] = Some(row.open * adjustment(events, row.date) / anchor);
+                buy[i] = row
+                    .limit_up
+                    .is_none_or(|limit| limit.is_finite() && row.open < limit);
+                sell[i] = row
+                    .limit_down
+                    .is_none_or(|limit| limit.is_finite() && row.open > limit);
+            }
             if row.volume.is_finite()
                 && row.volume > 0.0
                 && row.open.is_finite()
@@ -168,6 +205,9 @@ pub fn build(
             closes.push(close_prices[i]);
             adjusted.push(adjusted_open[i]);
             adjusted_closes.push(adjusted_close[i]);
+            execution_opens.push(execution_open[i]);
+            can_buy.push(buy[i]);
+            can_sell.push(sell[i]);
         }
     }
     let count = days.len();
@@ -176,6 +216,7 @@ pub fn build(
         "instrument_type" => vec![1u32; count], "open" => opens,
         "volume" => volumes, "close" => closes,
         "adjusted_open" => adjusted, "adjusted_close" => adjusted_closes,
+        "execution_open" => execution_opens, "can_buy" => can_buy, "can_sell" => can_sell,
     )?
     .lazy()
     .with_column(
@@ -419,6 +460,42 @@ mod tests {
         assert_eq!(five.height(), 1);
         assert!((five.column("return")?.f64()?.get(0).unwrap() - 1.2).abs() < 1e-12);
         assert_eq!(adjustment(&[(days[2], 2.0)], days[1]), 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn execution_prices_respect_limits_suspension_and_ignore_future_close() -> PolarsResult<()> {
+        let days: Vec<_> = (1..=4).map(|d| date(2025, 1, d)).collect();
+        let bars = days
+            .iter()
+            .enumerate()
+            .map(|(i, &date)| DailyBar {
+                symbol_id: "000001".into(),
+                market: Market::Shenzhen,
+                instrument_type: InstrumentType::Stock,
+                date,
+                open: 10.0,
+                high: 10.0,
+                low: 10.0,
+                close: if i == 0 { f64::NAN } else { 10.0 },
+                prev_close: 10.0,
+                volume: if i == 3 { 0.0 } else { 100.0 },
+                turnover: 1000.0,
+                limit_up: (i == 1).then_some(10.0),
+                limit_down: (i == 2).then_some(10.0),
+                trade_count: None,
+            })
+            .collect();
+        let (frame, _) = build(&days, bars, vec![])?;
+        assert_eq!(frame.column("execution_open")?.f64()?.get(0), Some(10.0));
+        assert_eq!(frame.column("adjusted_close")?.f64()?.get(0), None);
+        assert_eq!(frame.column("can_buy")?.bool()?.get(1), Some(false));
+        assert_eq!(frame.column("can_sell")?.bool()?.get(1), Some(true));
+        assert_eq!(frame.column("can_buy")?.bool()?.get(2), Some(true));
+        assert_eq!(frame.column("can_sell")?.bool()?.get(2), Some(false));
+        assert_eq!(frame.column("execution_open")?.f64()?.get(3), None);
+        assert_eq!(frame.column("can_buy")?.bool()?.get(3), Some(false));
+        assert_eq!(frame.column("can_sell")?.bool()?.get(3), Some(false));
         Ok(())
     }
 

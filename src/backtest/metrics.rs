@@ -29,29 +29,7 @@ fn correlation(x: Expr, y: Expr, ranked: bool) -> Expr {
 pub fn run(input: &FactorBacktestInput) -> PolarsResult<FactorBacktestOutput> {
     input.validate()?;
     let keys = [col("signal_date"), col("symbol_id"), col("market")];
-    let base = input
-        .universe
-        .select(["signal_date", "symbol_id", "market"])?
-        .lazy()
-        .join(
-            input
-                .factor_values
-                .select(["signal_date", "symbol_id", "market", "value"])?
-                .lazy(),
-            keys.clone(),
-            keys.clone(),
-            JoinArgs::new(JoinType::Left),
-        )
-        .with_column(
-            (((rank(col("value")).over([col("signal_date")])? - lit(1.0))
-                * lit(input.quantiles as f64)
-                / col("value").count().over([col("signal_date")])?)
-            .cast(DataType::UInt32)
-                + lit(1u32))
-            .cast(DataType::UInt32)
-            .alias("quantile"),
-        )
-        .collect()?;
+    let base = assign_quantiles(input)?;
 
     let mut daily_frames = Vec::new();
     let mut group_frames = Vec::new();
@@ -221,6 +199,34 @@ pub fn run(input: &FactorBacktestInput) -> PolarsResult<FactorBacktestOutput> {
         quantile_returns,
         quantile_summary,
     })
+}
+
+/// 与持仓回测共用分组：只使用信号日股票池及因子，不使用未来收益。
+pub(crate) fn assign_quantiles(input: &FactorBacktestInput) -> PolarsResult<DataFrame> {
+    let keys = [col("signal_date"), col("symbol_id"), col("market")];
+    input
+        .universe
+        .select(["signal_date", "symbol_id", "market"])?
+        .lazy()
+        .join(
+            input
+                .factor_values
+                .select(["signal_date", "symbol_id", "market", "value"])?
+                .lazy(),
+            keys.clone(),
+            keys.clone(),
+            JoinArgs::new(JoinType::Left),
+        )
+        .with_column(
+            (((rank(col("value")).over([col("signal_date")])? - lit(1.0))
+                * lit(input.quantiles as f64)
+                / col("value").count().over([col("signal_date")])?)
+            .cast(DataType::UInt32)
+                + lit(1u32))
+            .cast(DataType::UInt32)
+            .alias("quantile"),
+        )
+        .collect()
 }
 
 /// 带截距的一元 OLS，return = intercept + beta * value；检验 beta = 0。

@@ -7,6 +7,7 @@ pub mod config;
 pub mod factors;
 pub mod labels;
 pub mod panel;
+pub mod portfolio;
 pub mod runner;
 
 pub use config::{ResearchConfig, UniversePolicy};

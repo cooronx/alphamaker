@@ -2,3 +2,4 @@
 .data
 .docs
 /config.local.toml
+__pycache__/

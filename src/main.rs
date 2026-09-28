@@ -7,7 +7,7 @@ use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use prismalpha::{
     common::config::DatabaseConfig,
-    research::{self, ResearchConfig, UniversePolicy, factors::names},
+    research::{self, ResearchConfig},
 };
 
 #[derive(Parser)]
@@ -25,12 +25,9 @@ enum Command {
 
 #[derive(Args)]
 struct BacktestArgs {
-    /// TOML 运行配置；命令行参数覆盖其中的同名字段
-    #[arg(long)]
-    config: Option<PathBuf>,
-    /// 数据库连接配置
+    /// 数据库连接与回测参数共用的 TOML；命令行参数覆盖回测配置
     #[arg(long, default_value = "config.local.toml")]
-    db_config: PathBuf,
+    config: PathBuf,
     /// 因子名，例如 alpha003
     #[arg(long)]
     factor: Option<String>,
@@ -55,6 +52,12 @@ struct BacktestArgs {
     /// 是否输出逐年结果
     #[arg(long, value_parser = clap::value_parser!(bool))]
     yearly: Option<bool>,
+    /// 基准价格指数完整代码，默认 000300.XSHG
+    #[arg(long)]
+    benchmark: Option<String>,
+    /// 双边手续费率，默认 0；卖出另加固定万分之五印花税
+    #[arg(long)]
+    fee_rate: Option<f64>,
 }
 
 #[tokio::main]
@@ -65,30 +68,8 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-async fn backtest(args: BacktestArgs) -> Result<()> {
-    let mut config = match &args.config {
-        Some(path) => ResearchConfig::load(path)?,
-        None => ResearchConfig {
-            factor: args.factor.clone().with_context(|| {
-                format!(
-                    "--factor is required when --config is absent; available: {}",
-                    names().join(", ")
-                )
-            })?,
-            start: args
-                .start
-                .context("--start is required when --config is absent")?,
-            end: args
-                .end
-                .context("--end is required when --config is absent")?,
-            warmup_months: 2,
-            label_months: 1,
-            label_lag: 1,
-            universe: UniversePolicy::default(),
-            yearly: false,
-            output_dir: None,
-        },
-    };
+fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig)> {
+    let mut config = ResearchConfig::load(&args.config)?;
     if let Some(factor) = &args.factor {
         config.factor = factor.clone();
     }
@@ -113,8 +94,19 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
     if let Some(yearly) = args.yearly {
         config.yearly = yearly;
     }
+    if let Some(benchmark) = &args.benchmark {
+        config.benchmark = benchmark.clone();
+    }
+    if let Some(fee_rate) = args.fee_rate {
+        config.fee_rate = fee_rate;
+    }
     config.validate()?;
-    let db = DatabaseConfig::load(&args.db_config)?;
+    let db = DatabaseConfig::load(&args.config)?;
+    Ok((config, db))
+}
+
+async fn backtest(args: BacktestArgs) -> Result<()> {
+    let (config, db) = load_config(&args)?;
     let output_dir = config.output_dir();
     println!(
         "Running {} over {}..{} (lag={}, exclude_st={})",
@@ -132,4 +124,71 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
     }
     println!("Results: {}", output_dir.display());
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_config_loads_database_and_research_with_cli_overrides() -> Result<()> {
+        let Command::Backtest(default_args) =
+            Cli::try_parse_from(["prismalpha", "backtest"])?.command;
+        assert_eq!(default_args.config, PathBuf::from("config.local.toml"));
+        let path = std::env::temp_dir().join(format!(
+            "prismalpha-config-{}-{}.toml",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::write(
+            &path,
+            r#"
+factor = "alpha003"
+start = "2024-01-01"
+end = "2024-12-31"
+fee_rate = 0.0001
+[db_gildata]
+host = "localhost"
+port = 3306
+database = "gildata"
+name = "test"
+pass = "test-password"
+[ckdb_cquote]
+host = "localhost"
+http_port = 8123
+dbname = "cquote"
+username = "test"
+pass = "test-password"
+"#,
+        )?;
+        let Command::Backtest(args) =
+            Cli::try_parse_from(["prismalpha", "backtest", "--config", path.to_str().unwrap()])?
+                .command;
+        let (config, db) = load_config(&args)?;
+        assert_eq!(config.factor, "alpha003");
+        assert_eq!(config.fee_rate, 0.0001);
+        let opts: mysql::Opts = db.gildata_opts().into();
+        assert_eq!(opts.get_db_name(), Some("gildata"));
+        let Command::Backtest(args) = Cli::try_parse_from([
+            "prismalpha",
+            "backtest",
+            "--config",
+            path.to_str().unwrap(),
+            "--factor",
+            "alpha001",
+            "--fee-rate",
+            "0.0002",
+            "--benchmark",
+            "399001.XSHE",
+        ])?
+        .command;
+        let (config, _) = load_config(&args)?;
+        assert_eq!(config.factor, "alpha001");
+        assert_eq!(config.fee_rate, 0.0002);
+        assert_eq!(config.benchmark, "399001.XSHE");
+        std::fs::remove_file(path)?;
+        Ok(())
+    }
 }

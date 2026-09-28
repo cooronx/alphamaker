@@ -34,6 +34,7 @@ mod output;
 mod validation;
 
 pub use input::FactorBacktestInput;
+pub(crate) use metrics::assign_quantiles;
 pub use metrics::run;
 pub use output::FactorBacktestOutput;
 

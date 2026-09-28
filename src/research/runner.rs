@@ -5,6 +5,7 @@ use std::{
     collections::HashSet,
     fs::{self, File},
     path::Path,
+    time::Instant,
 };
 
 use anyhow::{Context, Result, ensure};
@@ -16,10 +17,17 @@ use polars::prelude::{
 
 use crate::{
     backtest::{self, FactorBacktestInput, FactorBacktestOutput, PREDICTION_HORIZONS},
-    common::{config::DatabaseConfig, types::StockStEvent},
+    common::{
+        config::DatabaseConfig,
+        types::{DailyBar, StockStEvent},
+    },
 };
 
-use super::{config::ResearchConfig, during, factors, labels, panel};
+use super::{
+    config::ResearchConfig,
+    during, factors, labels, panel,
+    portfolio::{self, PortfolioOutput},
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceStats {
@@ -36,6 +44,7 @@ pub struct YearlyRun {
 
 pub struct RunResult {
     pub overall: FactorBacktestOutput,
+    pub portfolio: PortfolioOutput,
     pub yearly: Vec<YearlyRun>,
     pub yearly_summary: Option<DataFrame>,
     pub st_exclusions: DataFrame,
@@ -51,20 +60,38 @@ struct RunStats {
 
 /// 从数据库加载并完成一次运行；结果留在内存，由调用方决定是否 write。
 pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<RunResult> {
+    let started = Instant::now();
+    eprintln!("[backtest] Loading market data...");
     let loaded = panel::load(config, db)
         .await
         .context("failed to load research data")?;
     let source_rows = loaded.bars.len();
+    eprintln!(
+        "[backtest] Loaded {source_rows} bars in {:.1}s; building panel...",
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
     let (frame, stats) = panel::build(&loaded.calendar, loaded.bars, loaded.adjustments)
         .context("failed to build research panel")?;
+    eprintln!(
+        "[backtest] Built {} panel rows in {:.1}s",
+        frame.height(),
+        started.elapsed().as_secs_f64()
+    );
     let source = SourceStats {
         source_rows,
         securities: stats.securities,
         off_calendar: stats.off_calendar,
         securities_without_events: stats.securities_without_events,
     };
-    run(config, &frame, &loaded.st_events, &source)
-        .with_context(|| format!("failed to run factor {}", config.factor))
+    run(
+        config,
+        &frame,
+        &loaded.st_events,
+        &source,
+        &loaded.benchmark,
+    )
+    .with_context(|| format!("failed to run factor {}", config.factor))
 }
 
 /// 在给定面板上运行一个因子；不访问数据库、不写盘。
@@ -73,6 +100,7 @@ pub fn run(
     panel: &DataFrame,
     st_events: &[StockStEvent],
     source: &SourceStats,
+    benchmark: &[DailyBar],
 ) -> Result<RunResult> {
     config.validate()?;
     let spec = factors::lookup(&config.factor).with_context(|| {
@@ -90,6 +118,11 @@ pub fn run(
             column
         );
     }
+    let started = Instant::now();
+    eprintln!(
+        "[backtest] Applying universe/ST policy and computing {}...",
+        config.factor
+    );
     let masked = if config.universe.exclude_st {
         panel::apply_st_mask(panel.clone(), st_events)?
     } else {
@@ -118,6 +151,11 @@ pub fn run(
     if let Some(check) = spec.check {
         check(&factor_frame)?;
     }
+    eprintln!(
+        "[backtest] Factor computed in {:.1}s; building return labels...",
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
     let forward_returns = concat(
         PREDICTION_HORIZONS
             .into_iter()
@@ -174,7 +212,22 @@ pub fn run(
         })
         .count();
     let input = FactorBacktestInput::new(factor_frame, forward_returns, universe);
+    eprintln!(
+        "[backtest] Labels and audit statistics ready in {:.1}s; computing factor metrics...",
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
     let overall = backtest::run(&input)?;
+    eprintln!(
+        "[backtest] Factor metrics ready in {:.1}s; simulating portfolios...",
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
+    let portfolio = portfolio::run(config, panel, &input, benchmark)?;
+    eprintln!(
+        "[backtest] Portfolio simulation finished in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
     let (yearly, yearly_summary) = if config.yearly {
         run_yearly(config, &input)?
     } else {
@@ -194,6 +247,7 @@ pub fn run(
     )?;
     Ok(RunResult {
         overall,
+        portfolio,
         yearly,
         yearly_summary,
         st_exclusions,
@@ -267,7 +321,7 @@ fn audit_text(
         format!("off_calendar_rows={}", source.off_calendar),
         format!("universe_rows={}", input.universe.height()),
         format!("st_excluded_stock_days={}", stats.excluded_count),
-        "st_source=LC_SpecialTrade; effective date and publication date <= signal date".to_owned(),
+        "st_source=LC_SpecialTrade + LC_STIBSpecialNotice; effective date and publication date <= signal date; STAR state from explicit historical name changes, not warning announcements".to_owned(),
         format!("st_policy={st_policy}"),
         format!("factor_inputs={}", factor_inputs.join(" + ")),
         "label_adjustment=asof cumulative factor / warmup-start factor".to_owned(),
@@ -282,7 +336,20 @@ fn audit_text(
         ),
         format!("star_valid_factor_rows={}", stats.star_factor_rows),
         "missing_prices=null; no skipping calendar sessions".to_owned(),
-        "costs_and_execution_constraints=not modeled".to_owned(),
+        "factor_statistics_costs=not modeled; portfolio fees are modeled separately".to_owned(),
+        format!("portfolio_benchmark={}", config.benchmark),
+        format!("portfolio_fee_rate={}", config.fee_rate),
+        format!("portfolio_sell_stamp_tax_rate={}", super::config::SELL_STAMP_TAX_RATE),
+        "portfolio_period=start..end trading days; first signal close NAV=1; terminal close mark, no liquidation".to_owned(),
+        "portfolio_rebalance=every 1/5/10 trading days from first signal; execution at signal+lag open".to_owned(),
+        "portfolio_weighting=equal targets after fees; fixed adjusted units between rebalances; sells first, buys scaled to available cash".to_owned(),
+        "portfolio_execution=positive open and volume; no buys at upper limit or sells at lower limit; blocked orders expire".to_owned(),
+        "portfolio_missing_prices=last known adjusted price; stale_price_count disclosed; blocked sales retain holdings".to_owned(),
+        "portfolio_costs=fee_rate * traded value on each side + fixed sell stamp tax on actual sales at all dates; fee/total_fees include both; fractional adjusted units; no slippage, lot size or cash interest".to_owned(),
+        "portfolio_turnover=(buy value + sell value) / pretrade opening NAV; fee in initial-capital units".to_owned(),
+        "portfolio_statistics=252 trading days/year; volatility ddof=1; Sharpe risk-free rate=0; first NAV row excluded".to_owned(),
+        "portfolio_benchmark_policy=price index, no fees; cash until same first execution open, then buy and hold".to_owned(),
+        "portfolio_yearly=continuous full-period portfolios, no annual resets; yearly folders contain factor statistics only".to_owned(),
         "rank_icir=rank_ic_mean / rank_ic_std; ddof=1; nonannualized".to_owned(),
         "regression=return ~ intercept + factor; OLS; no controls or weights".to_owned(),
         "regression_t_mean=signed mean of valid daily slope t statistics".to_owned(),
@@ -290,11 +357,25 @@ fn audit_text(
     Ok(lines.join("\n") + "\n")
 }
 
-/// 落盘：总目录五个标准表 + ST 排除表 + 审计文本；yearly 时逐年份子目录并写 yearly_summary.csv。
+/// 落盘：因子统计、四张组合表、ST 排除表和审计文本；yearly 额外输出逐年因子统计。
 pub fn write(result: &mut RunResult, output_dir: &Path) -> Result<()> {
     fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create output directory {}", output_dir.display()))?;
     write_output(&mut result.overall, output_dir)?;
+    for (name, frame) in [
+        ("portfolio_daily", &mut result.portfolio.daily),
+        ("benchmark_daily", &mut result.portfolio.benchmark),
+        ("portfolio_summary", &mut result.portfolio.summary),
+        ("rebalance", &mut result.portfolio.rebalance),
+    ] {
+        let started = Instant::now();
+        eprintln!("[output] Writing {name}.csv ({} rows)...", frame.height());
+        write_csv(frame, &output_dir.join(format!("{name}.csv")))?;
+        eprintln!(
+            "[output] Wrote {name}.csv in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
+    }
     write_csv(
         &mut result.st_exclusions,
         &output_dir.join("st_exclusions.csv"),
@@ -379,7 +460,7 @@ mod tests {
     }
 
     #[test]
-    fn run_produces_summary_and_yearly_without_touching_disk() -> Result<()> {
+    fn run_writes_factor_and_portfolio_outputs() -> Result<()> {
         let days = 40;
         let panel = sample_panel(3, days);
         let config = ResearchConfig {
@@ -392,6 +473,8 @@ mod tests {
             universe: UniversePolicy::default(),
             yearly: true,
             output_dir: None,
+            benchmark: super::super::config::default_benchmark(),
+            fee_rate: 0.0,
         };
         let source = SourceStats {
             source_rows: 3 * days,
@@ -399,7 +482,28 @@ mod tests {
             off_calendar: 0,
             securities_without_events: 3,
         };
-        let result = run(&config, &panel, &[], &source)?;
+        let benchmark: Vec<_> = (0..days)
+            .map(|i| DailyBar {
+                symbol_id: "000300".into(),
+                market: Market::Shanghai,
+                instrument_type: InstrumentType::Index,
+                date: date(2025, 1, 1) + chrono::Duration::days(i as i64),
+                open: 100.0,
+                close: 100.0,
+                high: 100.0,
+                low: 100.0,
+                prev_close: 100.0,
+                volume: 1.0,
+                turnover: 100.0,
+                limit_up: None,
+                limit_down: None,
+                trade_count: None,
+            })
+            .collect();
+        let mut result = run(&config, &panel, &[], &source, &benchmark)?;
+        assert_eq!(result.portfolio.daily.height(), 18 * 30);
+        assert_eq!(result.portfolio.benchmark.height(), 18);
+        assert_eq!(result.portfolio.summary.height(), 30);
         assert_eq!(result.overall.summary.height(), 3);
         let count = result
             .overall
@@ -415,6 +519,31 @@ mod tests {
         assert!(result.st_exclusions.height() > 0);
         assert!(result.audit.contains("factor=alpha003"));
         assert!(result.audit.contains("label_lag=1"));
+        assert!(
+            result
+                .audit
+                .contains("portfolio_sell_stamp_tax_rate=0.0005")
+        );
+        let dir = std::env::temp_dir().join(format!(
+            "prismalpha-portfolio-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        write(&mut result, &dir)?;
+        for (name, rows) in [
+            ("portfolio_daily", 18 * 30),
+            ("benchmark_daily", 18),
+            ("portfolio_summary", 30),
+            ("rebalance", result.portfolio.rebalance.height()),
+        ] {
+            let text = fs::read_to_string(dir.join(format!("{name}.csv")))?;
+            assert_eq!(text.lines().count(), rows + 1, "{name}");
+        }
+        assert!(dir.join("2025/summary.csv").is_file());
+        assert!(dir.join("yearly_summary.csv").is_file());
+        fs::remove_dir_all(dir)?;
         Ok(())
     }
 
@@ -431,6 +560,8 @@ mod tests {
             universe: UniversePolicy::default(),
             yearly: false,
             output_dir: None,
+            benchmark: super::super::config::default_benchmark(),
+            fee_rate: 0.0,
         };
         let source = SourceStats {
             source_rows: 15,
@@ -438,7 +569,7 @@ mod tests {
             off_calendar: 0,
             securities_without_events: 1,
         };
-        let error = run(&config, &panel, &[], &source).err().unwrap();
+        let error = run(&config, &panel, &[], &source, &[]).err().unwrap();
         assert!(error.to_string().contains("unknown factor: alpha999"));
     }
 
