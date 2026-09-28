@@ -1,5 +1,6 @@
+use anyhow::Result;
 use chrono::NaiveDate;
-use clickhouse::{Client, error::Result};
+use clickhouse::Client;
 
 use super::{
     daily_bar_query::query_daily_bars,

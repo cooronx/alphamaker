@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use polars::prelude::*;
 
@@ -35,19 +36,17 @@ pub struct PanelStats {
 }
 
 /// 通过 common 查询加载日历、复权事件、ST 历史和日线；不读取任何本地行情文件。
-pub async fn load(
-    config: &ResearchConfig,
-    db: &DatabaseConfig,
-) -> Result<LoadedData, Box<dyn std::error::Error + Send + Sync>> {
+pub async fn load(config: &ResearchConfig, db: &DatabaseConfig) -> Result<LoadedData> {
     config.validate()?;
     let start = config.warmup_start();
     let end = config.label_data_end();
-    let mut conn = mysql::Conn::new(db.gildata_opts())?;
+    let mut conn = mysql::Conn::new(db.gildata_opts()).context("failed to connect to Gildata")?;
     let calendar = query_trading_days(&mut conn, Market::Shanghai, start, end)?;
     let shenzhen = query_trading_days(&mut conn, Market::Shenzhen, start, end)?;
-    if calendar.is_empty() || calendar != shenzhen {
-        return Err("Shanghai/Shenzhen calendars disagree or are empty".into());
-    }
+    ensure!(
+        !calendar.is_empty() && calendar == shenzhen,
+        "Shanghai/Shenzhen calendars disagree or are empty"
+    );
     let adjustments = query_adjusting_factors(&mut conn, end)?;
     let st_events = query_stock_st_history(&mut conn, end)?;
     drop(conn);

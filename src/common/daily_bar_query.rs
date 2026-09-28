@@ -1,8 +1,6 @@
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
-use clickhouse::{
-    Client,
-    error::{Error, Result},
-};
+use clickhouse::Client;
 
 use super::types::{DailyBar, InstrumentType};
 
@@ -13,11 +11,7 @@ pub(super) async fn query_daily_bars(
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<DailyBar>> {
-    if start > end {
-        return Err(Error::InvalidParams(
-            "start date must not be after end date".into(),
-        ));
-    }
+    ensure!(start <= end, "start date must not be after end date");
     if symbol_ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -57,13 +51,16 @@ pub(super) async fn query_daily_bars(
         .bind(end.to_string())
         .fetch_all::<DailyBar>()
         .await
+        .with_context(|| format!("failed to query {table} for {start}..{end}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::common::{
-        index_daily_query::query_index_daily, stock_daily_query::query_stock_daily, types::Market,
+        index_daily_query::query_index_daily,
+        stock_daily_query::{query_stock_daily, query_stock_symbols},
+        types::Market,
     };
 
     #[tokio::test]
@@ -78,17 +75,27 @@ mod tests {
                     .unwrap()
                     .is_empty()
             );
-            assert!(matches!(
-                query_daily_bars(&client, kind, &["000001.XSHG"], end, start).await,
-                Err(Error::InvalidParams(_))
-            ));
+            assert_eq!(
+                query_daily_bars(&client, kind, &["000001.XSHG"], end, start)
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "start date must not be after end date"
+            );
         }
+        assert_eq!(
+            query_stock_symbols(&client, end, start)
+                .await
+                .unwrap_err()
+                .to_string(),
+            "start date must not be after end date"
+        );
         assert!(InstrumentType::try_from(0).is_err());
     }
 
     #[tokio::test]
     #[ignore = "requires CQUOTE_HTTP_URL, CQUOTE_USER, CQUOTE_PASSWORD; read-only"]
-    async fn daily_bars_regression() -> Result<(), Box<dyn std::error::Error>> {
+    async fn daily_bars_regression() -> Result<()> {
         let client = Client::default()
             .with_url(std::env::var("CQUOTE_HTTP_URL")?)
             .with_user(std::env::var("CQUOTE_USER")?)

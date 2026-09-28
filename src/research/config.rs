@@ -1,12 +1,12 @@
 //! 因子回测的运行配置；同一结构既可从 TOML 读取，也可由命令行覆盖。
 
 use std::{
-    fs, io,
+    fs,
     path::{Path, PathBuf},
 };
 
+use anyhow::{Context, Result, ensure};
 use chrono::{Months, NaiveDate};
-use polars::prelude::*;
 use serde::Deserialize;
 
 /// 默认股票池前缀：沪深主板、创业板和科创板。
@@ -56,17 +56,16 @@ fn default_label_lag() -> u32 {
 
 impl ResearchConfig {
     /// 读取 TOML 运行配置；缺省字段使用默认值。
-    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::parse(&fs::read_to_string(path)?)
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read research config {}", path.display()))?;
+        Self::parse(&text)
+            .with_context(|| format!("failed to parse research config {}", path.display()))
     }
 
-    fn parse(text: &str) -> io::Result<Self> {
-        toml::from_str(text).map_err(|error| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("invalid research TOML config: {error}"),
-            )
-        })
+    fn parse(text: &str) -> Result<Self> {
+        toml::from_str(text).context("invalid research TOML config")
     }
 
     pub fn output_dir(&self) -> PathBuf {
@@ -93,19 +92,26 @@ impl ResearchConfig {
     }
 
     /// 结构校验；命令行与运行入口共用，保证不会带无效配置启动长查询。
-    pub fn validate(&self) -> PolarsResult<()> {
-        polars_ensure!(!self.factor.trim().is_empty(), InvalidOperation: "factor must not be empty");
-        polars_ensure!(self.start <= self.end, InvalidOperation: "start must not be after end");
-        polars_ensure!(self.label_lag >= 1, InvalidOperation: "label lag must be positive");
-        polars_ensure!(
-            self.start.checked_sub_months(Months::new(self.warmup_months)).is_some(),
-            InvalidOperation: "warmup start is out of range"
+    pub fn validate(&self) -> Result<()> {
+        ensure!(!self.factor.trim().is_empty(), "factor must not be empty");
+        ensure!(self.start <= self.end, "start must not be after end");
+        ensure!(self.label_lag >= 1, "label lag must be positive");
+        ensure!(
+            self.start
+                .checked_sub_months(Months::new(self.warmup_months))
+                .is_some(),
+            "warmup start is out of range"
         );
-        polars_ensure!(
-            self.end.checked_add_months(Months::new(self.label_months)).is_some(),
-            InvalidOperation: "label data end is out of range"
+        ensure!(
+            self.end
+                .checked_add_months(Months::new(self.label_months))
+                .is_some(),
+            "label data end is out of range"
         );
-        polars_ensure!(!self.universe.active_prefixes().is_empty(), InvalidOperation: "universe prefixes are empty");
+        ensure!(
+            !self.universe.active_prefixes().is_empty(),
+            "universe prefixes are empty"
+        );
         Ok(())
     }
 }
@@ -150,7 +156,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn toml_defaults_and_overrides() -> Result<(), Box<dyn std::error::Error>> {
+    fn toml_defaults_and_overrides() -> Result<()> {
         let config = ResearchConfig::parse(
             r#"
 factor = "alpha003"
@@ -177,7 +183,7 @@ exclude_st = false
     }
 
     #[test]
-    fn minimal_config_uses_defaults() -> Result<(), Box<dyn std::error::Error>> {
+    fn minimal_config_uses_defaults() -> Result<()> {
         let config = ResearchConfig::parse(
             r#"
 factor = "alpha001"
@@ -200,7 +206,9 @@ end = "2025-12-31"
     fn invalid_configs_are_rejected() {
         let missing_factor =
             ResearchConfig::parse("start = \"2025-01-01\"\nend = \"2025-12-31\"\n");
-        assert!(missing_factor.is_err());
+        let error = missing_factor.unwrap_err();
+        assert_eq!(error.to_string(), "invalid research TOML config");
+        assert!(error.downcast_ref::<toml::de::Error>().is_some());
         let mut config = ResearchConfig::parse(
             "factor = \"alpha003\"\nstart = \"2019-04-30\"\nend = \"2010-01-01\"\n",
         )
@@ -217,5 +225,18 @@ end = "2025-12-31"
             DEFAULT_PREFIXES[..DEFAULT_PREFIXES.len() - 2]
         );
         assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn config_read_errors_keep_path_and_io_cause() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/missing.toml");
+        let research_error = ResearchConfig::load(&path).unwrap_err();
+        let database_error = crate::common::config::DatabaseConfig::load(&path)
+            .err()
+            .unwrap();
+        for error in [research_error, database_error] {
+            assert!(error.to_string().contains(&path.display().to_string()));
+            assert!(error.downcast_ref::<std::io::Error>().is_some());
+        }
     }
 }

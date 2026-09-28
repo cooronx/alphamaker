@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 
+use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use prismalpha::{
@@ -57,26 +58,29 @@ struct BacktestArgs {
 }
 
 #[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Backtest(args) => backtest(args).await?,
     }
     Ok(())
 }
 
-async fn backtest(args: BacktestArgs) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+async fn backtest(args: BacktestArgs) -> Result<()> {
     let mut config = match &args.config {
         Some(path) => ResearchConfig::load(path)?,
         None => ResearchConfig {
-            factor: required(
-                args.factor.clone(),
-                &format!(
+            factor: args.factor.clone().with_context(|| {
+                format!(
                     "--factor is required when --config is absent; available: {}",
                     names().join(", ")
-                ),
-            )?,
-            start: required(args.start, "--start is required when --config is absent")?,
-            end: required(args.end, "--end is required when --config is absent")?,
+                )
+            })?,
+            start: args
+                .start
+                .context("--start is required when --config is absent")?,
+            end: args
+                .end
+                .context("--end is required when --config is absent")?,
             warmup_months: 2,
             label_months: 1,
             label_lag: 1,
@@ -118,21 +122,14 @@ async fn backtest(args: BacktestArgs) -> Result<(), Box<dyn std::error::Error + 
     );
     let mut result = research::execute(&config, &db).await?;
     research::write(&mut result, &output_dir)?;
-    println!(
-        "{}",
-        std::fs::read_to_string(output_dir.join("summary.csv"))?
-    );
-    println!(
-        "{}",
-        std::fs::read_to_string(output_dir.join("quantile_summary.csv"))?
-    );
+    for name in ["summary.csv", "quantile_summary.csv"] {
+        let path = output_dir.join(name);
+        println!(
+            "{}",
+            std::fs::read_to_string(&path)
+                .with_context(|| format!("failed to read {}", path.display()))?
+        );
+    }
     println!("Results: {}", output_dir.display());
     Ok(())
-}
-
-fn required<T>(
-    value: Option<T>,
-    message: &str,
-) -> Result<T, Box<dyn std::error::Error + Send + Sync>> {
-    value.ok_or_else(|| message.into())
 }

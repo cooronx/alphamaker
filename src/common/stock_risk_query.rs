@@ -1,3 +1,4 @@
+use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
@@ -40,21 +41,19 @@ HAVING is_st OR is_star_st OR is_new OR is_suspended
 ORDER BY sm.SecuCode, sm.SecuMarket
 "#;
 
-pub fn query_stock_risks(
-    conn: &mut impl Queryable,
-    date: NaiveDate,
-) -> mysql::Result<Vec<StockRisk>> {
+pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<Vec<StockRisk>> {
     let sql = STOCK_RISKS_SQL
         .replace("{stock_universe}", STOCK_UNIVERSE_FILTER)
         .replace("{st_flags}", ST_FLAGS);
-    conn.exec_iter(sql, params! { "date" => date })?
+    conn.exec_iter(sql, params! { "date" => date })
+        .context("failed to query stock risks")?
         .map(|row| {
             let (symbol_id, market, is_st, is_star_st, is_new, is_suspended) =
                 mysql::from_row_opt(row?)?;
             Ok(StockRisk {
                 symbol_id,
                 market: Market::from_juyuan(market)
-                    .ok_or(mysql::Error::FromValueError(market.into()))?,
+                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
                 date,
                 is_st,
                 is_star_st,
@@ -62,7 +61,8 @@ pub fn query_stock_risks(
                 is_suspended,
             })
         })
-        .collect()
+        .collect::<Result<_>>()
+        .context("failed to decode stock risks")
 }
 
 /// 批量读取截至 end 的沪深 A 股 ST / *ST 状态事件，包括撤销与其他状态事件。
@@ -72,7 +72,7 @@ pub fn query_stock_risks(
 pub fn query_stock_st_history(
     conn: &mut impl Queryable,
     end: NaiveDate,
-) -> mysql::Result<Vec<StockStEvent>> {
+) -> Result<Vec<StockStEvent>> {
     let sql = format!(
         r#"SELECT sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime),
                   DATE(st.InfoPublDate), {ST_FLAGS}
@@ -83,21 +83,23 @@ pub fn query_stock_st_history(
              AND st.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
            ORDER BY sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime), st.InfoPublDate, st.ID"#
     );
-    conn.exec_iter(sql, params! { "end" => end })?
+    conn.exec_iter(sql, params! { "end" => end })
+        .context("failed to query stock ST history")?
         .map(|row| {
             let (symbol_id, market, date, published_date, is_st, is_star_st) =
                 mysql::from_row_opt(row?)?;
             Ok(StockStEvent {
                 symbol_id,
                 market: Market::from_juyuan(market)
-                    .ok_or(mysql::Error::FromValueError(market.into()))?,
+                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
                 date,
                 published_date,
                 is_st,
                 is_star_st,
             })
         })
-        .collect()
+        .collect::<Result<_>>()
+        .context("failed to decode stock ST history")
 }
 
 #[cfg(test)]
@@ -108,7 +110,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires GILDATA_URL or config.local.toml; read-only"]
-    fn historical_risk_regression() -> Result<(), Box<dyn std::error::Error>> {
+    fn historical_risk_regression() -> Result<()> {
         let opts = match std::env::var("GILDATA_URL") {
             Ok(url) => Opts::from_url(&url)?,
             Err(_) => crate::common::config::DatabaseConfig::load("config.local.toml")?

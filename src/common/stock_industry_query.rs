@@ -1,3 +1,4 @@
+use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
@@ -41,9 +42,9 @@ ORDER BY sm.SecuCode, sm.SecuMarket
 pub fn query_stock_industries(
     conn: &mut impl Queryable,
     date: NaiveDate,
-) -> mysql::Result<Vec<StockIndustry>> {
+) -> Result<Vec<StockIndustry>> {
     let sql = SQL.replace("{stock_universe}", STOCK_UNIVERSE_FILTER);
-    conn.exec_iter(sql, params! { "date" => date })?
+    conn.exec_iter(sql, params! { "date" => date }).context("failed to query stock industries")?
         .map(|row| {
             let (
                 symbol_id,
@@ -55,7 +56,7 @@ pub fn query_stock_industries(
             Ok(StockIndustry {
                 symbol_id,
                 market: Market::from_juyuan(market)
-                    .ok_or(mysql::Error::FromValueError(market.into()))?,
+                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
                 date,
                 standard: 38,
                 first_industry_code,
@@ -63,7 +64,8 @@ pub fn query_stock_industries(
                 third_industry_code,
             })
         })
-        .collect()
+        .collect::<Result<_>>()
+        .context("failed to decode stock industries")
 }
 
 #[cfg(test)]
@@ -74,7 +76,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires GILDATA_URL; reads historical data without writing to the database"]
-    fn historical_industry_regression() -> Result<(), Box<dyn std::error::Error>> {
+    fn historical_industry_regression() -> Result<()> {
         let mut conn = Conn::new(Opts::from_url(&std::env::var("GILDATA_URL")?)?)?;
         for (date, expected) in [((2017, 6, 28), "430101"), ((2017, 6, 29), "410401")] {
             let date = NaiveDate::from_ymd_opt(date.0, date.1, date.2).unwrap();

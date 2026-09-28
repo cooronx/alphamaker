@@ -5,6 +5,7 @@ edition = "2024"
 default-run = "prismalpha"
 
 [dependencies]
+anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clickhouse = { version = "0.15.2", features = ["chrono"] }

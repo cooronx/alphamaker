@@ -1,3 +1,4 @@
+use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
@@ -30,19 +31,21 @@ ORDER BY event_date, symbol_id, market
 pub fn query_adjusting_factors(
     conn: &mut impl Queryable,
     end: NaiveDate,
-) -> mysql::Result<Vec<AdjustingFactor>> {
-    conn.exec_iter(SQL, params! { "end" => end })?
+) -> Result<Vec<AdjustingFactor>> {
+    conn.exec_iter(SQL, params! { "end" => end })
+        .context("failed to query adjusting factors")?
         .map(|row| {
             let (symbol_id, market, date, factor) = mysql::from_row_opt(row?)?;
             Ok(AdjustingFactor {
                 symbol_id,
                 market: Market::from_juyuan(market)
-                    .ok_or(mysql::Error::FromValueError(market.into()))?,
+                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
                 date,
                 factor,
             })
         })
-        .collect()
+        .collect::<Result<_>>()
+        .context("failed to decode adjusting factors")
 }
 
 #[cfg(test)]
@@ -54,7 +57,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires GILDATA_URL or config.local.toml; reads historical data without writing"]
-    fn historical_adjusting_factor_regression() -> Result<(), Box<dyn std::error::Error>> {
+    fn historical_adjusting_factor_regression() -> Result<()> {
         let opts = match std::env::var("GILDATA_URL") {
             Ok(url) => Opts::from_url(&url)?,
             Err(_) => DatabaseConfig::load("config.local.toml")?

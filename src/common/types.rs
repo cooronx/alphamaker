@@ -1,3 +1,4 @@
+use anyhow::{Context, Result, bail};
 use chrono::NaiveDate;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Deserialize)]
@@ -39,10 +40,10 @@ impl Market {
 }
 
 impl TryFrom<String> for Market {
-    type Error = String;
+    type Error = anyhow::Error;
 
-    fn try_from(suffix: String) -> Result<Self, Self::Error> {
-        Self::from_suffix(&suffix).ok_or_else(|| format!("unknown market suffix: {suffix}"))
+    fn try_from(suffix: String) -> Result<Self> {
+        Self::from_suffix(&suffix).with_context(|| format!("unknown market suffix: {suffix}"))
     }
 }
 
@@ -114,13 +115,13 @@ pub enum InstrumentType {
 }
 
 impl TryFrom<u8> for InstrumentType {
-    type Error = &'static str;
+    type Error = anyhow::Error;
 
-    fn try_from(value: u8) -> Result<Self, Self::Error> {
+    fn try_from(value: u8) -> Result<Self> {
         match value {
             1 => Ok(Self::Stock),
             2 => Ok(Self::Index),
-            _ => Err("unknown instrument type"),
+            _ => bail!("unknown instrument type: {value}"),
         }
     }
 }
@@ -159,7 +160,7 @@ mod tests {
             ("BJ", Market::Beijing),
         ] {
             assert_eq!(Market::from_suffix(suffix), Some(market));
-            assert_eq!(Market::try_from(suffix.to_owned()), Ok(market));
+            assert_eq!(Market::try_from(suffix.to_owned()).unwrap(), market);
         }
         for suffix in ["INDX", "", "UNKNOWN"] {
             assert_eq!(Market::from_suffix(suffix), None);

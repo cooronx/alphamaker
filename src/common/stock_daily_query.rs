@@ -1,5 +1,6 @@
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
-use clickhouse::{Client, error::Result};
+use clickhouse::Client;
 
 use super::{
     daily_bar_query::query_daily_bars,
@@ -24,11 +25,7 @@ pub async fn query_stock_symbols(
     start: NaiveDate,
     end: NaiveDate,
 ) -> Result<Vec<String>> {
-    if start > end {
-        return Err(clickhouse::error::Error::InvalidParams(
-            "start date must not be after end date".into(),
-        ));
-    }
+    ensure!(start <= end, "start date must not be after end date");
     client
         .query(
             "SELECT DISTINCT order_book_id FROM stock_daily_distributed
@@ -40,4 +37,5 @@ pub async fn query_stock_symbols(
         .bind(end.to_string())
         .fetch_all::<String>()
         .await
+        .with_context(|| format!("failed to query stock symbols for {start}..{end}"))
 }

@@ -1,3 +1,4 @@
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
@@ -36,21 +37,17 @@ pub fn query_stock_market_caps(
     conn: &mut impl Queryable,
     start: NaiveDate,
     end: NaiveDate,
-) -> mysql::Result<Vec<StockMarketCap>> {
-    if start > end {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "start date must not be after end date",
-        )
-        .into());
-    }
+) -> Result<Vec<StockMarketCap>> {
+    ensure!(start <= end, "start date must not be after end date");
     // MySQL 5.6 直接关联时只用 InnerCode 索引前缀，扫描每只股票的全部历史。
     // 先取得整数编码，让市值表按 (InnerCode, TradingDay) 做范围扫描。
-    let inner_codes: Vec<i32> = conn.query(
-        "SELECT InnerCode FROM secumain
+    let inner_codes: Vec<i32> = conn
+        .query(
+            "SELECT InnerCode FROM secumain
          WHERE SecuCategory = 1 AND SecuMarket IN (83, 90, 18)
            AND ListedSector IN (1, 6, 7, 8)",
-    )?;
+        )
+        .context("failed to query stock inner codes")?;
     if inner_codes.is_empty() {
         return Ok(Vec::new());
     }
@@ -60,18 +57,20 @@ pub fn query_stock_market_caps(
         .collect::<Vec<_>>()
         .join(",");
     let sql = SQL.replace("{inner_codes}", &inner_codes);
-    conn.exec_iter(sql, params! { "start" => start, "end" => end })?
+    conn.exec_iter(sql, params! { "start" => start, "end" => end })
+        .context("failed to query stock market caps")?
         .map(|row| {
             let (symbol_id, market, date, total_market_cap) = mysql::from_row_opt(row?)?;
             Ok(StockMarketCap {
                 symbol_id,
                 market: Market::from_juyuan(market)
-                    .ok_or(mysql::Error::FromValueError(market.into()))?,
+                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
                 date,
                 total_market_cap,
             })
         })
-        .collect()
+        .collect::<Result<_>>()
+        .context("failed to decode stock market caps")
 }
 
 #[cfg(test)]
@@ -82,7 +81,7 @@ mod tests {
 
     #[test]
     #[ignore = "requires GILDATA_URL; reads historical data without writing to the database"]
-    fn historical_market_cap_regression() -> Result<(), Box<dyn std::error::Error>> {
+    fn historical_market_cap_regression() -> Result<()> {
         let mut conn = Conn::new(Opts::from_url(&std::env::var("GILDATA_URL")?)?)?;
         let start = NaiveDate::from_ymd_opt(2024, 9, 30).unwrap();
         let end = NaiveDate::from_ymd_opt(2024, 10, 8).unwrap();
@@ -119,10 +118,12 @@ mod tests {
             .find(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)
             .unwrap();
         assert!((delisted.total_market_cap - 878_585_578.86).abs() < 0.01);
-        assert!(matches!(
-            query_stock_market_caps(&mut conn, end, start),
-            Err(mysql::Error::IoError(error)) if error.kind() == std::io::ErrorKind::InvalidInput
-        ));
+        assert_eq!(
+            query_stock_market_caps(&mut conn, end, start)
+                .unwrap_err()
+                .to_string(),
+            "start date must not be after end date"
+        );
         Ok(())
     }
 }

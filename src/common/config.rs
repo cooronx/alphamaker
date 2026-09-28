@@ -1,7 +1,8 @@
 //! 本地 TOML 连接配置；不派生 Debug，避免日志泄露口令。
 
-use std::{fs, io, path::Path, time::Duration};
+use std::{fs, path::Path, time::Duration};
 
+use anyhow::{Context, Result, anyhow, ensure};
 use serde::Deserialize;
 
 #[derive(Deserialize)]
@@ -29,36 +30,33 @@ struct CquoteConfig {
 }
 
 impl DatabaseConfig {
-    pub fn load(path: impl AsRef<Path>) -> io::Result<Self> {
-        Self::parse(&fs::read_to_string(path)?)
+    pub fn load(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let text = fs::read_to_string(path)
+            .with_context(|| format!("failed to read database config {}", path.display()))?;
+        Self::parse(&text)
+            .with_context(|| format!("failed to parse database config {}", path.display()))
     }
 
-    fn parse(text: &str) -> io::Result<Self> {
+    fn parse(text: &str) -> Result<Self> {
         // TOML 的原始错误包含源文件片段，不能直接输出可能含口令的错误。
-        let config: Self = toml::from_str(text).map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid database TOML config or missing fields",
-            )
-        })?;
-        if config.db_gildata.port == 0
-            || config.ckdb_cquote.http_port == 0
-            || [
-                &config.db_gildata.host,
-                &config.db_gildata.database,
-                &config.db_gildata.name,
-                &config.ckdb_cquote.host,
-                &config.ckdb_cquote.dbname,
-                &config.ckdb_cquote.username,
-            ]
-            .iter()
-            .any(|value| value.trim().is_empty())
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "invalid database host, name or port",
-            ));
-        }
+        let config: Self = toml::from_str(text)
+            .map_err(|_| anyhow!("invalid database TOML config or missing fields"))?;
+        ensure!(
+            config.db_gildata.port != 0
+                && config.ckdb_cquote.http_port != 0
+                && [
+                    &config.db_gildata.host,
+                    &config.db_gildata.database,
+                    &config.db_gildata.name,
+                    &config.ckdb_cquote.host,
+                    &config.ckdb_cquote.dbname,
+                    &config.ckdb_cquote.username,
+                ]
+                .iter()
+                .all(|value| !value.trim().is_empty()),
+            "invalid database host, name or port"
+        );
         Ok(config)
     }
 
@@ -114,8 +112,17 @@ pass = 'private'
             text.replace("8123", "70000"),
             text.replace("'private'", "'private"),
         ] {
-            let error = DatabaseConfig::parse(&bad).err().unwrap().to_string();
-            assert!(!error.contains("private") && !error.contains("a$b"));
+            let error = DatabaseConfig::parse(&bad)
+                .err()
+                .unwrap()
+                .context("failed to parse database config");
+            for rendered in [
+                error.to_string(),
+                format!("{error:#}"),
+                format!("{error:?}"),
+            ] {
+                assert!(!rendered.contains("private") && !rendered.contains("a$b"));
+            }
         }
     }
 }

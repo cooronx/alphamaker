@@ -7,8 +7,12 @@ use std::{
     path::Path,
 };
 
+use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate};
-use polars::prelude::*;
+use polars::prelude::{
+    ChunkAgg, CsvWriter, DataFrame, DataType, IntoLazy, PolarsResult, SerWriter, UnionArgs, col,
+    concat, lit,
+};
 
 use crate::{
     backtest::{self, FactorBacktestInput, FactorBacktestOutput, PREDICTION_HORIZONS},
@@ -46,20 +50,21 @@ struct RunStats {
 }
 
 /// 从数据库加载并完成一次运行；结果留在内存，由调用方决定是否 write。
-pub async fn execute(
-    config: &ResearchConfig,
-    db: &DatabaseConfig,
-) -> Result<RunResult, Box<dyn std::error::Error + Send + Sync>> {
-    let loaded = panel::load(config, db).await?;
+pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<RunResult> {
+    let loaded = panel::load(config, db)
+        .await
+        .context("failed to load research data")?;
     let source_rows = loaded.bars.len();
-    let (frame, stats) = panel::build(&loaded.calendar, loaded.bars, loaded.adjustments)?;
+    let (frame, stats) = panel::build(&loaded.calendar, loaded.bars, loaded.adjustments)
+        .context("failed to build research panel")?;
     let source = SourceStats {
         source_rows,
         securities: stats.securities,
         off_calendar: stats.off_calendar,
         securities_without_events: stats.securities_without_events,
     };
-    Ok(run(config, &frame, &loaded.st_events, &source)?)
+    run(config, &frame, &loaded.st_events, &source)
+        .with_context(|| format!("failed to run factor {}", config.factor))
 }
 
 /// 在给定面板上运行一个因子；不访问数据库、不写盘。
@@ -68,22 +73,19 @@ pub fn run(
     panel: &DataFrame,
     st_events: &[StockStEvent],
     source: &SourceStats,
-) -> PolarsResult<RunResult> {
+) -> Result<RunResult> {
     config.validate()?;
-    let spec = factors::lookup(&config.factor).ok_or_else(|| {
-        PolarsError::InvalidOperation(
-            format!(
-                "unknown factor: {} (available: {})",
-                config.factor,
-                factors::names().join(", ")
-            )
-            .into(),
+    let spec = factors::lookup(&config.factor).with_context(|| {
+        format!(
+            "unknown factor: {} (available: {})",
+            config.factor,
+            factors::names().join(", ")
         )
     })?;
     for column in spec.required_columns {
-        polars_ensure!(
+        ensure!(
             panel.column(column).is_ok(),
-            InvalidOperation: "factor {} requires panel column {}",
+            "factor {} requires panel column {}",
             spec.name,
             column
         );
@@ -103,7 +105,7 @@ pub fn run(
             col("market"),
         ])
         .collect()?;
-    polars_ensure!(universe.height() > 0, InvalidOperation: "empty universe");
+    ensure!(universe.height() > 0, "empty universe");
     let factor_frame = (spec.compute)(masked.clone().lazy())?
         .filter(during("date", config.start, config.end))
         .select([
@@ -127,9 +129,9 @@ pub fn run(
         UnionArgs::default(),
     )?
     .collect()?;
-    polars_ensure!(
+    ensure!(
         forward_returns.height() == universe.height() * PREDICTION_HORIZONS.len(),
-        InvalidOperation: "incomplete forward calendar: {} labels for {} universe rows",
+        "incomplete forward calendar: {} labels for {} universe rows",
         forward_returns.height(),
         universe.height()
     );
@@ -289,24 +291,30 @@ fn audit_text(
 }
 
 /// 落盘：总目录五个标准表 + ST 排除表 + 审计文本；yearly 时逐年份子目录并写 yearly_summary.csv。
-pub fn write(result: &mut RunResult, output_dir: &Path) -> PolarsResult<()> {
-    fs::create_dir_all(output_dir)?;
+pub fn write(result: &mut RunResult, output_dir: &Path) -> Result<()> {
+    fs::create_dir_all(output_dir)
+        .with_context(|| format!("failed to create output directory {}", output_dir.display()))?;
     write_output(&mut result.overall, output_dir)?;
-    CsvWriter::new(File::create(output_dir.join("st_exclusions.csv"))?)
-        .finish(&mut result.st_exclusions)?;
-    fs::write(output_dir.join("data_audit.txt"), &result.audit)?;
+    write_csv(
+        &mut result.st_exclusions,
+        &output_dir.join("st_exclusions.csv"),
+    )?;
+    let audit_path = output_dir.join("data_audit.txt");
+    fs::write(&audit_path, &result.audit)
+        .with_context(|| format!("failed to write {}", audit_path.display()))?;
     for run in &mut result.yearly {
         let dir = output_dir.join(run.year.to_string());
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir)
+            .with_context(|| format!("failed to create output directory {}", dir.display()))?;
         write_output(&mut run.output, &dir)?;
     }
     if let Some(summary) = result.yearly_summary.as_mut() {
-        CsvWriter::new(File::create(output_dir.join("yearly_summary.csv"))?).finish(summary)?;
+        write_csv(summary, &output_dir.join("yearly_summary.csv"))?;
     }
     Ok(())
 }
 
-fn write_output(output: &mut FactorBacktestOutput, dir: &Path) -> PolarsResult<()> {
+fn write_output(output: &mut FactorBacktestOutput, dir: &Path) -> Result<()> {
     for (name, frame) in [
         ("summary", &mut output.summary),
         ("ic", &mut output.ic),
@@ -314,9 +322,17 @@ fn write_output(output: &mut FactorBacktestOutput, dir: &Path) -> PolarsResult<(
         ("quantile_summary", &mut output.quantile_summary),
         ("coverage", &mut output.coverage),
     ] {
-        CsvWriter::new(File::create(dir.join(format!("{name}.csv")))?).finish(frame)?;
+        write_csv(frame, &dir.join(format!("{name}.csv")))?;
     }
     Ok(())
+}
+
+fn write_csv(frame: &mut DataFrame, path: &Path) -> Result<()> {
+    let file =
+        File::create(path).with_context(|| format!("failed to create {}", path.display()))?;
+    CsvWriter::new(file)
+        .finish(frame)
+        .with_context(|| format!("failed to write {}", path.display()))
 }
 
 #[cfg(test)]
@@ -363,7 +379,7 @@ mod tests {
     }
 
     #[test]
-    fn run_produces_summary_and_yearly_without_touching_disk() -> PolarsResult<()> {
+    fn run_produces_summary_and_yearly_without_touching_disk() -> Result<()> {
         let days = 40;
         let panel = sample_panel(3, days);
         let config = ResearchConfig {
@@ -422,6 +438,15 @@ mod tests {
             off_calendar: 0,
             securities_without_events: 1,
         };
-        assert!(run(&config, &panel, &[], &source).is_err());
+        let error = run(&config, &panel, &[], &source).err().unwrap();
+        assert!(error.to_string().contains("unknown factor: alpha999"));
+    }
+
+    #[test]
+    fn csv_errors_keep_path_and_io_cause() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let error = write_csv(&mut DataFrame::empty(), path).unwrap_err();
+        assert!(error.to_string().contains(&path.display().to_string()));
+        assert!(error.downcast_ref::<std::io::Error>().is_some());
     }
 }
