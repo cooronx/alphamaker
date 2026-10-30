@@ -169,7 +169,6 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     context = (f"因子：{metadata.get('factor', root.name)}  |  {dates[0]} 至 {dates[-1]}  |  调仓周期：{horizon} 个交易日\n"
                f"基准：{names[-1]}（价格指数）  |  手续费：{fee_label}  |  印花税：{tax_label}")
     factor_context = context.replace(f"调仓周期：{horizon} 个交易日", f"未来收益期限：{horizon} 个交易日")
-    prefix = f"h{horizon:02d}"
     portfolio_note = f"历史模拟，组合净值已扣回测记录的交易费用，基准不扣费。第1组因子值最低，第{quantiles[-1]:g}组最高。"
 
     fig, axes = canvas("组合净值与回撤", context, 2, 8, [2.2, 1])
@@ -183,7 +182,7 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     date_axis(axes[0], dates, "净值（对数坐标）" if log_nav else "净值")
     date_axis(axes[1], dates, "回撤", True)
     legend(axes[0])
-    finish(fig, output, f"{prefix}_01_performance", portfolio_note, dpi)
+    finish(fig, output, "01_performance", portfolio_note, dpi)
 
     fig, (ax,) = canvas("各分组净值与基准对比", context)
     for i, name in enumerate(names):
@@ -195,7 +194,7 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
         ax.set_yscale("log")
     date_axis(ax, dates, "净值（对数坐标）" if log_nav else "净值")
     legend(ax, 6)
-    finish(fig, output, f"{prefix}_02_quantile_nav", portfolio_note, dpi)
+    finish(fig, output, "02_quantile_nav", portfolio_note, dpi)
 
     fig, (ax,) = canvas("相对基准净值", context)
     for i in edges:
@@ -203,7 +202,7 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     ax.axhline(1, color=GRAY, linewidth=1, linestyle="--")
     date_axis(ax, dates, "相对净值")
     legend(ax)
-    finish(fig, output, f"{prefix}_03_relative_nav",
+    finish(fig, output, "03_relative_nav",
            "相对净值 = 组合净值 ÷ 基准净值。大于 1 表示累计表现优于基准；虚线为比较基线 1。", dpi)
 
     factor = select(ic, horizon=horizon)
@@ -221,7 +220,7 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     ax.axhline(0, color=GRAY, linewidth=0.8)
     date_axis(ax, factor["signal_date"], "秩相关系数")
     legend(ax)
-    finish(fig, output, f"{prefix}_04_rank_ic",
+    finish(fig, output, "04_rank_ic",
            f"均值 {mean:.4f}  |  信息比率 {icir:.3f}（未年化）  |  正值比例 {positive:.1%}  |  有效天数 {len(valid)}\n"
            "因子值与未来收益的秩相关系数；缺失值保持为空。滚动均值要求连续 20 个交易日均有效。", dpi)
 
@@ -239,7 +238,7 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     ax.axhline(0, color=GRAY, linewidth=0.8)
     ax.margins(y=0.22)
     ax.grid(axis="x", visible=False)
-    finish(fig, output, f"{prefix}_05_forward_returns",
+    finish(fig, output, "05_forward_returns",
            "按信号日等权平均，未扣交易费用。未来持有期收益存在重叠，不用于复利构造组合净值。", dpi)
 
     years, yearly = annual_returns(dates, returns)
@@ -253,7 +252,7 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
         ax.text(col, row, f"{value:.1%}", ha="center", va="center", fontsize=9,
                 color="white" if abs(value) > limit * 0.55 else "#243247")
     fig.colorbar(mesh, ax=ax, shrink=0.8, pad=0.02, format=PercentFormatter(1))
-    finish(fig, output, f"{prefix}_06_annual_returns",
+    finish(fig, output, "06_annual_returns",
            "按每日收益复利计算，包含每年首个交易日收益。* 首尾年份仅覆盖实际回测日期，未作年化。", dpi)
 
     quality = select(coverage, horizon=horizon)
@@ -272,7 +271,7 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     date_axis(axes[1], dates, "现金比例", True)
     date_axis(axes[2], dates, "缺价持仓数量")
     legend(axes[1], 5)
-    finish(fig, output, f"{prefix}_07_diagnostics",
+    finish(fig, output, "07_diagnostics",
            "覆盖率以信号日股票池数量为分母。缺价持仓指当日缺少有效收盘价、沿用最近已知价格估值的持仓。\n"
            "现金比例与缺价数量展示全部分组，并突出首尾两组。股票池数量为零时，覆盖率保持为空。", dpi)
 
@@ -280,7 +279,7 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path, help="回测结果目录")
-    parser.add_argument("--output-dir", type=Path, help="输出目录，默认为回测目录下的 plots")
+    parser.add_argument("--output-dir", type=Path, help="输出根目录，默认为回测目录下的 plots；每个周期写入 h1/h5/h10 子目录")
     parser.add_argument("--horizon", type=int, nargs="+", choices=[1, 5, 10], default=[1, 5, 10])
     parser.add_argument("--log-nav", action="store_true", help="净值图使用对数坐标")
     parser.add_argument("--dpi", type=int, default=200)
@@ -299,7 +298,9 @@ def main():
         output.mkdir(parents=True, exist_ok=True)
         configure_style()
         for horizon in dict.fromkeys(args.horizon):
-            plot_horizon(args.input, output, (daily, benchmark, ic, groups, coverage), metadata, horizon, args.log_nav, args.dpi)
+            horizon_output = output / f"h{horizon}"
+            horizon_output.mkdir(parents=True, exist_ok=True)
+            plot_horizon(args.input, horizon_output, (daily, benchmark, ic, groups, coverage), metadata, horizon, args.log_nav, args.dpi)
     except (OSError, ValueError, csv.Error) as error:
         parser.exit(1, f"绘图失败：{error}\n")
 
