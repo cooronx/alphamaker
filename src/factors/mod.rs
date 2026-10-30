@@ -1,9 +1,12 @@
-//! 因子查找表：名字到计算函数、所需面板列与可选校验。
+//! 因子模块：因子实现与查找表。
+//! 因子查找表把名字映射到计算函数、所需面板列与可选校验。
 //! 因子数量少时用 match 保持接口最小；扩展到插件式注册前先证明有第二个实现。
+
+pub mod alpha101;
 
 use polars::prelude::*;
 
-use crate::alpha101::{alpha001, alpha003};
+use self::alpha101::{alpha001, alpha003};
 
 pub struct FactorSpec {
     pub name: &'static str,

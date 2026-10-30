@@ -1,6 +1,3 @@
-//! 单因子运行编排：面板 -> 因子 -> 标签 -> backtest::run -> 结果与审计文本。
-//! run 是纯函数，不写盘；execute 负责数据库加载；write 负责落盘。
-
 use std::{
     collections::HashSet,
     fs::{self, File},
@@ -21,11 +18,12 @@ use crate::{
         config::DatabaseConfig,
         types::{DailyBar, StockStEvent},
     },
+    factors,
 };
 
 use super::{
     config::ResearchConfig,
-    during, factors, labels, panel,
+    during, labels, panel,
     portfolio::{self, PortfolioOutput},
 };
 

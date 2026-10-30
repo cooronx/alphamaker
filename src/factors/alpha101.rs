@@ -1,4 +1,24 @@
-//! Alpha101 因子；仅依赖计算算子，不访问数据源或回测模块。
+//! Alpha101 因子
+//!
+//! # 输入数据
+//!
+//!
+//! | 列 | 类型 | 含义 |
+//! | --- | --- | --- |
+//! | `date` | `Date` | 交易日 |
+//! | `symbol_id` | `String` | 证券代码 |
+//! | `market` | `String` | 市场 |
+//! | `instrument_type` | `UInt32` | 证券类型 |
+//! | `open` | `Float64` | 开盘价 |
+//! | `high` | `Float64` | 最高价 |
+//! | `low` | `Float64` | 最低价 |
+//! | `close` | `Float64` | 收盘价 |
+//! | `volume` | `Float64` | 成交量（非成交额） |
+//! | `vwap` | `Float64` | 成交量加权平均价 |
+//! | `returns` | `Float64` | 日简单收益率：`close / delay(close, 1) - 1` |
+//! | `cap` | `Float64` | 总市值 |
+//! | `adv{d}` | `Float64` | 过去 d 日日均成交额；d 取 5、10、15、20、30、40、50、60、81、120、150、180 |
+//! | `IndClass` | `String` | 行业分类代码，用于行业中性化 |
 
 use polars::prelude::*;
 
@@ -10,12 +30,6 @@ use crate::operators as op;
 /// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
 ///
 /// 输入列：date、symbol_id、market、instrument_type、close、returns。
-/// returns 为当日收盘到收盘的简单收益率（小数），由上游按一致的复权口径准备。
-/// 每个证券每个交易日必须唯一，标识及日期不可空；缺失交易日由上游补空行。
-/// 函数按证券和日期排序，输出四个标识列及 Float64 的 alpha001 列。
-/// 时序按 (symbol_id, market, instrument_type) 分组，截面按 date 分组。
-/// 使用现有算子口径：标准差 ddof=1，最大值并列取最早位置，截面并列取平均秩/N。
-/// returns 缺失或非有限时不选择价格分支；所选分支或五日窗口不完整时结果为空。
 pub fn alpha001(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let security = [col("symbol_id"), col("market"), col("instrument_type")];
     let returns = col("returns");
@@ -61,11 +75,6 @@ pub fn alpha001(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
 ///
 /// 输入列：date、symbol_id、market、instrument_type、open、volume。
-/// open 为开盘价，volume 为成交量（非成交额），数据口径由上游统一。
-/// 每个证券每个交易日必须唯一，标识及日期不可空；缺失交易日由上游补空行。
-/// 先按 date 分别计算 open、volume 的截面平均秩/N，再按证券计算十日 Pearson 相关并取负。
-/// 窗口包含当天；不足十个完整样本、窗口含缺失值或任一排名序列为常数时返回 null。
-/// NaN、无穷大按空值处理。输出按证券和日期排序的四个标识列及 Float64 的 alpha003。
 pub fn alpha003(data: LazyFrame) -> PolarsResult<LazyFrame> {
     Ok(data
         .select([

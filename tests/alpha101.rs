@@ -1,5 +1,5 @@
 use polars::prelude::*;
-use prismalpha::alpha101::{alpha001, alpha003};
+use prismalpha::factors::alpha101::{alpha001, alpha003};
 
 #[test]
 fn alpha001_matches_hand_calculated_windows_and_cross_section() -> PolarsResult<()> {

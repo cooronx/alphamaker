@@ -1,8 +1,3 @@
-//! 面板加载与构建：数据库是唯一数据入口，build 为纯函数并把两种视图分开。
-//!
-//! 因子输入视图：`apply_st_mask` 只把 ST 当日的因子输入列置空，保留日历行。
-//! 标签视图：复权价（adjusted_open/adjusted_close）永不屏蔽，收益区间跨 ST 仍然可用。
-
 use std::collections::{BTreeMap, HashMap};
 
 use anyhow::{Context, Result, ensure};
@@ -387,7 +382,7 @@ mod tests {
             )
             .collect()?;
         assert_eq!(ranks.column("rank")?.f64()?.get(60), Some(0.5));
-        let factors = crate::alpha101::alpha003(filtered.clone().lazy())?.collect()?;
+        let factors = crate::factors::alpha101::alpha003(filtered.clone().lazy())?.collect()?;
         let values = factors.column("alpha003")?.f64()?;
         assert!(values.get(9).is_some());
         for i in 10..23 {
