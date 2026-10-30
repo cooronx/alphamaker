@@ -58,6 +58,9 @@ struct BacktestArgs {
     /// 双边手续费率，默认 0；卖出另加固定万分之五印花税
     #[arg(long)]
     fee_rate: Option<f64>,
+    /// 因子行业去均值层级；none 关闭
+    #[arg(long, value_parser = ["none", "industry_l1", "industry_l2", "industry_l3"])]
+    industry_neutralization: Option<String>,
 }
 
 #[tokio::main]
@@ -99,6 +102,9 @@ fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig)> 
     }
     if let Some(fee_rate) = args.fee_rate {
         config.fee_rate = fee_rate;
+    }
+    if let Some(column) = &args.industry_neutralization {
+        config.industry_neutralization = (column != "none").then(|| column.clone());
     }
     config.validate()?;
     let db = DatabaseConfig::load(&args.config)?;
@@ -178,6 +184,8 @@ pass = "test-password"
             path.to_str().unwrap(),
             "--factor",
             "alpha001",
+            "--industry-neutralization",
+            "industry_l1",
             "--fee-rate",
             "0.0002",
             "--benchmark",
@@ -187,6 +195,10 @@ pass = "test-password"
         let (config, _) = load_config(&args)?;
         assert_eq!(config.factor, "alpha001");
         assert_eq!(config.fee_rate, 0.0002);
+        assert_eq!(
+            config.industry_neutralization.as_deref(),
+            Some("industry_l1")
+        );
         assert_eq!(config.benchmark, "399001.XSHE");
         std::fs::remove_file(path)?;
         Ok(())

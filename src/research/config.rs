@@ -49,6 +49,9 @@ pub struct ResearchConfig {
     /// 双边手续费率；卖出另加固定万分之五印花税。
     #[serde(default)]
     pub fee_rate: f64,
+    /// 因子后处理：按信号日同行业去均值；省略关闭，可选 industry_l1/l2/l3。
+    #[serde(default)]
+    pub industry_neutralization: Option<String>,
 }
 
 pub fn default_benchmark() -> String {
@@ -84,8 +87,13 @@ impl ResearchConfig {
 
     pub fn output_dir(&self) -> PathBuf {
         self.output_dir.clone().unwrap_or_else(|| {
+            let suffix = self
+                .industry_neutralization
+                .as_ref()
+                .map(|column| format!("_{column}_neutral"))
+                .unwrap_or_default();
             PathBuf::from(format!(
-                ".data/backtests/{}_{}_{}",
+                ".data/backtests/{}_{}_{}{suffix}",
                 self.factor,
                 self.start.format("%Y%m%d"),
                 self.end.format("%Y%m%d")
@@ -107,6 +115,15 @@ impl ResearchConfig {
 
     /// 结构校验；命令行与运行入口共用，保证不会带无效配置启动长查询。
     pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.industry_neutralization
+                .as_deref()
+                .is_none_or(|column| matches!(
+                    column,
+                    "industry_l1" | "industry_l2" | "industry_l3"
+                )),
+            "industry_neutralization must be industry_l1, industry_l2 or industry_l3 (omit to disable)"
+        );
         ensure!(
             self.fee_rate.is_finite()
                 && self.fee_rate >= 0.0
@@ -194,6 +211,7 @@ yearly = true
 label_lag = 2
 benchmark = "399001.XSHE"
 fee_rate = 0.001
+industry_neutralization = "industry_l2"
 
 [universe]
 exclude_st = false
@@ -204,11 +222,15 @@ exclude_st = false
         assert_eq!(config.label_lag, 2);
         assert_eq!(config.benchmark, "399001.XSHE");
         assert_eq!(config.fee_rate, 0.001);
+        assert_eq!(
+            config.industry_neutralization.as_deref(),
+            Some("industry_l2")
+        );
         assert!(!config.universe.exclude_st);
         assert!(config.yearly);
         assert_eq!(
             config.output_dir().to_string_lossy(),
-            ".data/backtests/alpha003_20100101_20190430"
+            ".data/backtests/alpha003_20100101_20190430_industry_l2_neutral"
         );
         config.validate()?;
         Ok(())
@@ -226,6 +248,7 @@ end = "2025-12-31"
         assert_eq!(config.label_lag, 1);
         assert_eq!(config.benchmark, "000300.XSHG");
         assert_eq!(config.fee_rate, 0.0);
+        assert!(config.industry_neutralization.is_none());
         assert_eq!(config.universe.prefixes, DEFAULT_PREFIXES);
         assert_eq!(
             config.universe.active_prefixes().len(),
@@ -233,6 +256,21 @@ end = "2025-12-31"
         );
         assert!(config.universe.exclude_st && config.universe.include_star);
         config.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_industry_neutralization_is_rejected() -> Result<()> {
+        let config = ResearchConfig::parse(
+            "factor='alpha001'\nstart='2025-01-01'\nend='2025-01-31'\nindustry_neutralization='industry_l4'",
+        )?;
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .to_string()
+                .contains("industry_neutralization")
+        );
         Ok(())
     }
 

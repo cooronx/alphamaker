@@ -8,8 +8,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate};
 use polars::prelude::{
-    ChunkAgg, CsvWriter, DataFrame, DataType, IntoLazy, PolarsResult, SerWriter, UnionArgs, col,
-    concat, lit,
+    ChunkAgg, CsvWriter, DataFrame, DataType, IntoLazy, JoinArgs, JoinType, PolarsResult,
+    SerWriter, UnionArgs, col, concat, lit,
 };
 
 use crate::{
@@ -53,6 +53,7 @@ struct RunStats {
     excluded_count: u64,
     star_securities: usize,
     star_factor_rows: usize,
+    industry_missing_factor_rows: usize,
 }
 
 fn factor_spec(config: &ResearchConfig) -> Result<&'static factors::FactorSpec> {
@@ -151,7 +152,7 @@ pub fn run(
         ])
         .collect()?;
     ensure!(universe.height() > 0, "empty universe");
-    let factor_frame = (spec.compute)(masked.clone().lazy())?
+    let mut factor_frame = (spec.compute)(masked.clone().lazy())?
         .filter(during(
             schema::PanelColumn::Date.name(),
             config.start,
@@ -166,6 +167,13 @@ pub fn run(
         .collect()?;
     if let Some(check) = spec.check {
         check(&factor_frame)?;
+    }
+    
+    // 因子的市值中性化
+    let mut industry_missing_factor_rows = 0;
+    if let Some(column) = &config.industry_neutralization {
+        (factor_frame, industry_missing_factor_rows) =
+            neutralize_factor(factor_frame, &masked, column)?;
     }
     eprintln!(
         "[backtest] Factor computed in {:.1}s; building return labels...",
@@ -263,6 +271,7 @@ pub fn run(
             excluded_count,
             star_securities,
             star_factor_rows,
+            industry_missing_factor_rows,
         },
     )?;
     Ok(RunResult {
@@ -273,6 +282,61 @@ pub fn run(
         st_exclusions,
         audit,
     })
+}
+
+/// 使用面板内按历史日期对齐的行业；只让信号日可入池股票参与均值。
+fn neutralize_factor(
+    values: DataFrame,
+    panel: &DataFrame,
+    industry: &str,
+) -> Result<(DataFrame, usize)> {
+    schema::ensure_column(
+        panel,
+        match industry {
+            "industry_l1" => schema::PanelColumn::IndustryL1,
+            "industry_l2" => schema::PanelColumn::IndustryL2,
+            "industry_l3" => schema::PanelColumn::IndustryL3,
+            _ => anyhow::bail!("invalid industry column: {industry}"),
+        },
+    )?;
+    let keys = [col("signal_date"), col("symbol_id"), col("market")];
+    let joined = values
+        .lazy()
+        .join(
+            panel.clone().lazy().filter(panel::eligible()).select([
+                col("date").alias("signal_date"),
+                col("symbol_id"),
+                col("market"),
+                polars::prelude::when(col(industry).neq(lit("")))
+                    .then(col(industry))
+                    .otherwise(lit(polars::prelude::NULL))
+                    .alias(industry),
+            ]),
+            keys.clone(),
+            keys,
+            JoinArgs::new(JoinType::Inner),
+        )
+        .collect()?;
+    let missing = joined
+        .clone()
+        .lazy()
+        .filter(col(industry).is_null().and(col("value").is_finite()))
+        .collect()?
+        .height();
+    let result = joined
+        .lazy()
+        .with_column(
+            crate::operators::indneutralize(col("value"), &[col("signal_date"), col(industry)])?
+                .alias("value"),
+        )
+        .select([
+            col("signal_date"),
+            col("symbol_id"),
+            col("market"),
+            col("value"),
+        ])
+        .collect()?;
+    Ok((result, missing))
 }
 
 fn run_yearly(
@@ -328,6 +392,9 @@ fn audit_text(
     let lines = vec![
         "source=sources adapters (CQuote + Gildata); no local market files".to_owned(),
         format!("factor={}", config.factor),
+        format!("industry_neutralization={}", config.industry_neutralization.as_deref().unwrap_or("none")),
+        format!("industry_missing_factor_rows={}", stats.industry_missing_factor_rows),
+        "industry_neutralization_policy=after raw factor check, before IC and quantiles; demean finite eligible factors by signal date and Shenwan industry; missing industry gives null; original universe retained for coverage; no portfolio industry-weight constraint".to_owned(),
         format!("signal_period={}..{}", config.start, config.end),
         format!("warmup_start={}", config.warmup_start()),
         format!("label_data_end={}", config.label_data_end()),
@@ -450,6 +517,7 @@ mod tests {
         domain::{DailyQuote, InstrumentType, Market, SecurityId, TradingLimits},
         research::config::UniversePolicy,
     };
+    use polars::prelude::NamedFrom;
 
     fn date(year: i32, month: u32, day: u32) -> NaiveDate {
         NaiveDate::from_ymd_opt(year, month, day).unwrap()
@@ -503,6 +571,7 @@ mod tests {
             output_dir: None,
             benchmark: super::super::config::default_benchmark(),
             fee_rate: 0.0,
+            industry_neutralization: None,
         };
         let source = SourceStats {
             source_rows: 3 * days,
@@ -568,6 +637,93 @@ mod tests {
         assert!(dir.join("2025/summary.csv").is_file());
         assert!(dir.join("yearly_summary.csv").is_file());
         fs::remove_dir_all(dir)?;
+        let mut neutral_config = config.clone();
+        neutral_config.industry_neutralization = Some("industry_l1".into());
+        let mut neutral_panel = panel.clone();
+        let industries: Vec<_> = neutral_panel
+            .column("symbol_id")?
+            .str()?
+            .iter()
+            .map(|symbol| {
+                if symbol == Some("000003") {
+                    None
+                } else {
+                    Some("X")
+                }
+            })
+            .collect();
+        neutral_panel
+            .with_column(polars::prelude::Series::new("industry_l1".into(), industries).into())?;
+        let neutral = run(&neutral_config, &neutral_panel, &[], &source, &benchmark)?;
+        assert!(
+            neutral
+                .audit
+                .contains("industry_neutralization=industry_l1")
+        );
+        assert!(!neutral.audit.contains("industry_missing_factor_rows=0\n"));
+        assert!(
+            neutral
+                .overall
+                .coverage
+                .column("universe_count")?
+                .u64()?
+                .into_no_null_iter()
+                .all(|v| v == 3)
+        );
+        assert!(
+            neutral
+                .overall
+                .coverage
+                .column("factor_count")?
+                .u64()?
+                .into_no_null_iter()
+                .all(|v| v <= 2)
+        );
+        assert!(
+            neutral
+                .overall
+                .coverage
+                .column("factor_count")?
+                .u64()?
+                .into_no_null_iter()
+                .any(|v| v == 2)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn industry_demeaning_uses_eligible_daily_peers_and_preserves_missing_values() -> Result<()> {
+        let dates = vec![date(2025, 1, 1); 6]
+            .into_iter()
+            .chain([date(2025, 1, 2); 2])
+            .collect::<Vec<_>>();
+        let symbols = ["A", "B", "C", "D", "E", "F", "A", "B"];
+        let values = polars::prelude::df!("signal_date" => dates.clone(), "symbol_id" => symbols,
+            "market" => ["XSHE"; 8], "value" => [1.0, 3.0, 9.0, 1000.0, 5.0, f64::NAN, 10.0, 14.0])?;
+        for industry in ["industry_l1", "industry_l2", "industry_l3"] {
+            let panel = polars::prelude::df!("date" => dates.clone(), "symbol_id" => symbols,
+                "market" => ["XSHE"; 8], "open" => [Some(1.0), Some(1.0), Some(1.0), None, Some(1.0), Some(1.0), Some(1.0), Some(1.0)],
+                industry => [Some("X"), Some("X"), Some("Y"), Some("X"), None, Some("X"), Some("X"), Some("X")])?;
+            let (neutral, missing) = neutralize_factor(values.clone(), &panel, industry)?;
+            assert_eq!(missing, 1);
+            let neutral = neutral
+                .lazy()
+                .sort(["signal_date", "symbol_id"], Default::default())
+                .collect()?;
+            let actual: Vec<_> = neutral.column("value")?.f64()?.iter().collect();
+            assert_eq!(
+                actual,
+                [
+                    Some(-1.0),
+                    Some(1.0),
+                    Some(0.0),
+                    None,
+                    None,
+                    Some(-2.0),
+                    Some(2.0)
+                ]
+            );
+        }
         Ok(())
     }
 
@@ -586,6 +742,7 @@ mod tests {
             output_dir: None,
             benchmark: super::super::config::default_benchmark(),
             fee_rate: 0.0,
+            industry_neutralization: None,
         };
         let source = SourceStats {
             source_rows: 15,

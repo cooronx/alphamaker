@@ -51,12 +51,13 @@ pub async fn load(
     eprintln!("[data] Loading ST history...");
     let st_events = query_stock_st_history(&mut conn, end)?;
     let needs_market_cap = required_columns.contains(&PanelColumn::MarketCap);
-    let needs_industry = required_columns.iter().any(|column| {
-        matches!(
-            column,
-            PanelColumn::IndustryL1 | PanelColumn::IndustryL2 | PanelColumn::IndustryL3
-        )
-    });
+    let needs_industry = config.industry_neutralization.is_some()
+        || required_columns.iter().any(|column| {
+            matches!(
+                column,
+                PanelColumn::IndustryL1 | PanelColumn::IndustryL2 | PanelColumn::IndustryL3
+            )
+        });
     let market_caps = if needs_market_cap {
         eprintln!("[data] Loading market caps...");
         query_stock_market_caps(&mut conn, start, end)?

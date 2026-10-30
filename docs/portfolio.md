@@ -14,6 +14,8 @@ start = "2024-01-01"
 end = "2024-12-31"
 benchmark = "000300.XSHG"
 fee_rate = 0.0001
+# 可选：省略关闭；支持 industry_l1、industry_l2、industry_l3
+industry_neutralization = "industry_l1"
 
 # 下方保留现有的 [db_gildata] 和 [ckdb_cquote] 数据库连接配置。
 ```
@@ -26,6 +28,10 @@ cargo run --release -- backtest --factor alpha001 --fee-rate 0.0001 \
 ```
 
 `config.local.toml` 包含连接口令，继续由 Git 忽略。
+
+行业中性在原始因子计算及校验后、IC 和分组前执行，使用信号日有效股票池中有限因子值的申万行业均值。行业来自已有历史行业面板，缺失或空行业的因子值置空；股票池分母保持不变，覆盖率体现损失，`data_audit.txt` 记录 `industry_missing_factor_rows`。单股票行业去均值后为零。不额外标准化，也不约束组合行业权重。普通股票历史行业以公告日生效，科创板取生效日与公告日较晚者；不保证供应商历史回填数据的实际入库时间。
+
+命令行可用 `--industry-neutralization industry_l1` 开启，或 `--industry-neutralization none` 关闭。启用时默认结果目录增加 `_industry_l1_neutral` 等后缀；显式 `output_dir` 仍按指定目录写入。省略配置时保留原行为。
 
 ## 计算口径
 
