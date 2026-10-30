@@ -14,16 +14,15 @@ use polars::prelude::{
 
 use crate::{
     backtest::{self, FactorBacktestInput, FactorBacktestOutput, PREDICTION_HORIZONS},
-    common::{
-        config::DatabaseConfig,
-        types::{DailyBar, StockStEvent},
-    },
+    data::{loader, panel, schema},
+    domain::{DailyQuote, StEvent},
     factors,
+    sources::config::DatabaseConfig,
 };
 
 use super::{
     config::ResearchConfig,
-    during, labels, panel,
+    during, labels,
     portfolio::{self, PortfolioOutput},
 };
 
@@ -60,17 +59,21 @@ struct RunStats {
 pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<RunResult> {
     let started = Instant::now();
     eprintln!("[backtest] Loading market data...");
-    let loaded = panel::load(config, db)
+    let loaded = loader::load(config, db)
         .await
         .context("failed to load research data")?;
-    let source_rows = loaded.bars.len();
+    let source_rows = loaded.quotes.len();
     eprintln!(
         "[backtest] Loaded {source_rows} bars in {:.1}s; building panel...",
         started.elapsed().as_secs_f64()
     );
     let started = Instant::now();
-    let (frame, stats) = panel::build(&loaded.calendar, loaded.bars, loaded.adjustments)
-        .context("failed to build research panel")?;
+    let (frame, stats) = panel::build(
+        loaded.calendar.as_slice(),
+        loaded.quotes,
+        loaded.adjustments,
+    )
+    .context("failed to build research panel")?;
     eprintln!(
         "[backtest] Built {} panel rows in {:.1}s",
         frame.height(),
@@ -96,9 +99,9 @@ pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Run
 pub fn run(
     config: &ResearchConfig,
     panel: &DataFrame,
-    st_events: &[StockStEvent],
+    st_events: &[StEvent],
     source: &SourceStats,
-    benchmark: &[DailyBar],
+    benchmark: &[DailyQuote],
 ) -> Result<RunResult> {
     config.validate()?;
     let spec = factors::lookup(&config.factor).with_context(|| {
@@ -108,13 +111,14 @@ pub fn run(
             factors::names().join(", ")
         )
     })?;
-    for column in spec.required_columns {
-        ensure!(
-            panel.column(column).is_ok(),
-            "factor {} requires panel column {}",
-            spec.name,
-            column
-        );
+    for &column in spec.required_columns {
+        schema::ensure_column(panel, column).with_context(|| {
+            format!(
+                "factor {} requires panel column {}",
+                spec.name,
+                column.name()
+            )
+        })?;
     }
     let started = Instant::now();
     eprintln!(
@@ -129,20 +133,27 @@ pub fn run(
     let universe = masked
         .clone()
         .lazy()
-        .filter(during("date", config.start, config.end).and(panel::eligible()))
+        .filter(
+            during(schema::PanelColumn::Date.name(), config.start, config.end)
+                .and(panel::eligible()),
+        )
         .select([
-            col("date").alias("signal_date"),
-            col("symbol_id"),
-            col("market"),
+            col(schema::PanelColumn::Date.name()).alias("signal_date"),
+            col(schema::PanelColumn::SymbolId.name()),
+            col(schema::PanelColumn::Market.name()),
         ])
         .collect()?;
     ensure!(universe.height() > 0, "empty universe");
     let factor_frame = (spec.compute)(masked.clone().lazy())?
-        .filter(during("date", config.start, config.end))
+        .filter(during(
+            schema::PanelColumn::Date.name(),
+            config.start,
+            config.end,
+        ))
         .select([
-            col("date").alias("signal_date"),
-            col("symbol_id"),
-            col("market"),
+            col(schema::PanelColumn::Date.name()).alias("signal_date"),
+            col(schema::PanelColumn::SymbolId.name()),
+            col(schema::PanelColumn::Market.name()),
             col(spec.name).alias("value"),
         ])
         .collect()?;
@@ -173,19 +184,23 @@ pub fn run(
     );
     let st_exclusions = masked
         .lazy()
-        .filter(during("date", config.start, config.end))
-        .group_by([col("date")])
+        .filter(during(
+            schema::PanelColumn::Date.name(),
+            config.start,
+            config.end,
+        ))
+        .group_by([col(schema::PanelColumn::Date.name())])
         .agg([
-            col("excluded_st")
+            col(schema::PanelColumn::ExcludedSt.name())
                 .cast(DataType::UInt64)
                 .sum()
                 .alias("excluded_count"),
-            col("open")
+            col(schema::PanelColumn::Open.name())
                 .count()
                 .cast(DataType::UInt64)
                 .alias("eligible_count"),
         ])
-        .sort(["date"], Default::default())
+        .sort([schema::PanelColumn::Date.name()], Default::default())
         .collect()?;
     let excluded_count = st_exclusions
         .column("excluded_count")?
@@ -193,7 +208,7 @@ pub fn run(
         .sum()
         .unwrap_or(0);
     let star_securities = universe
-        .column("symbol_id")?
+        .column(schema::PanelColumn::SymbolId.name())?
         .str()?
         .iter()
         .flatten()
@@ -201,7 +216,7 @@ pub fn run(
         .collect::<HashSet<_>>()
         .len();
     let star_factor_rows = factor_frame
-        .column("symbol_id")?
+        .column(schema::PanelColumn::SymbolId.name())?
         .str()?
         .iter()
         .zip(factor_frame.column("value")?.f64()?.iter())
@@ -293,18 +308,18 @@ fn audit_text(
     config: &ResearchConfig,
     source: &SourceStats,
     panel: &DataFrame,
-    factor_inputs: &[&str],
+    factor_inputs: &[schema::PanelColumn],
     input: &FactorBacktestInput,
     stats: &RunStats,
 ) -> PolarsResult<String> {
-    let calendar_days = panel.column("date")?.n_unique()?;
+    let calendar_days = panel.column(schema::PanelColumn::Date.name())?.n_unique()?;
     let st_policy = if config.universe.exclude_st {
-        "mask open/close/volume/returns before cross-sectional ranks; retain calendar rows and all label prices"
+        "mask all factor input columns before cross-sectional ranks; retain calendar rows and all label prices"
     } else {
         "no ST masking"
     };
     let lines = vec![
-        "source=common database queries; no local market files".to_owned(),
+        "source=sources adapters (CQuote + Gildata); no local market files".to_owned(),
         format!("factor={}", config.factor),
         format!("signal_period={}..{}", config.start, config.end),
         format!("warmup_start={}", config.warmup_start()),
@@ -321,7 +336,14 @@ fn audit_text(
         format!("st_excluded_stock_days={}", stats.excluded_count),
         "st_source=LC_SpecialTrade + LC_STIBSpecialNotice; effective date and publication date <= signal date; STAR state from explicit historical name changes, not warning announcements".to_owned(),
         format!("st_policy={st_policy}"),
-        format!("factor_inputs={}", factor_inputs.join(" + ")),
+        format!(
+            "factor_inputs={}",
+            factor_inputs
+                .iter()
+                .map(|column| column.name())
+                .collect::<Vec<_>>()
+                .join(" + ")
+        ),
         "label_adjustment=asof cumulative factor / warmup-start factor".to_owned(),
         format!("label_lag={}", config.label_lag),
         "return=adjusted open(K+lag) -> adjusted open(K+lag+horizon)".to_owned(),
@@ -418,7 +440,7 @@ fn write_csv(frame: &mut DataFrame, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use crate::{
-        common::types::{DailyBar, InstrumentType, Market},
+        domain::{DailyQuote, InstrumentType, Market, SecurityId, TradingLimits},
         research::config::UniversePolicy,
     };
 
@@ -434,21 +456,21 @@ mod tests {
         for j in 0..securities {
             for (i, &day) in calendar.iter().enumerate() {
                 let price = 10.0 + ((i * 7 + j * 5) % 13) as f64;
-                bars.push(DailyBar {
-                    symbol_id: format!("0000{:02}", j + 1),
-                    market: Market::Shenzhen,
-                    instrument_type: InstrumentType::Stock,
+                bars.push(DailyQuote {
+                    security: SecurityId::new(
+                        format!("0000{:02}", j + 1),
+                        Market::Shenzhen,
+                        InstrumentType::Stock,
+                    ),
                     date: day,
-                    open: price,
-                    close: price,
-                    high: price,
-                    low: price,
-                    prev_close: price,
-                    volume: 100.0 + ((i * 5 + j * 3) % 7) as f64,
-                    turnover: 1000.0 + i as f64,
-                    limit_up: None,
-                    limit_down: None,
-                    trade_count: None,
+                    open: Some(price),
+                    high: Some(price),
+                    low: Some(price),
+                    close: Some(price),
+                    volume: Some(100.0 + ((i * 5 + j * 3) % 7) as f64),
+                    amount: Some(1000.0 + i as f64),
+                    vwap: None,
+                    limits: TradingLimits::default(),
                 });
             }
         }
@@ -481,21 +503,17 @@ mod tests {
             securities_without_events: 3,
         };
         let benchmark: Vec<_> = (0..days)
-            .map(|i| DailyBar {
-                symbol_id: "000300".into(),
-                market: Market::Shanghai,
-                instrument_type: InstrumentType::Index,
+            .map(|i| DailyQuote {
+                security: SecurityId::new("000300", Market::Shanghai, InstrumentType::Index),
                 date: date(2025, 1, 1) + chrono::Duration::days(i as i64),
-                open: 100.0,
-                close: 100.0,
-                high: 100.0,
-                low: 100.0,
-                prev_close: 100.0,
-                volume: 1.0,
-                turnover: 100.0,
-                limit_up: None,
-                limit_down: None,
-                trade_count: None,
+                open: Some(100.0),
+                close: Some(100.0),
+                high: Some(100.0),
+                low: Some(100.0),
+                volume: Some(1.0),
+                amount: Some(100.0),
+                vwap: None,
+                limits: TradingLimits::default(),
             })
             .collect();
         let mut result = run(&config, &panel, &[], &source, &benchmark)?;

@@ -2,7 +2,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
-use super::types::{Market, StockMarketCap};
+use crate::domain::{InstrumentType, MarketCap, SecurityId};
+
+use super::market::from_juyuan;
 
 const SQL: &str = r#"
 SELECT sm.SecuCode AS symbol_id, sm.SecuMarket AS market,
@@ -37,7 +39,7 @@ pub fn query_stock_market_caps(
     conn: &mut impl Queryable,
     start: NaiveDate,
     end: NaiveDate,
-) -> Result<Vec<StockMarketCap>> {
+) -> Result<Vec<MarketCap>> {
     ensure!(start <= end, "start date must not be after end date");
     // MySQL 5.6 直接关联时只用 InnerCode 索引前缀，扫描每只股票的全部历史。
     // 先取得整数编码，让市值表按 (InnerCode, TradingDay) 做范围扫描。
@@ -60,13 +62,14 @@ pub fn query_stock_market_caps(
     conn.exec_iter(sql, params! { "start" => start, "end" => end })
         .context("failed to query stock market caps")?
         .map(|row| {
-            let (symbol_id, market, date, total_market_cap) = mysql::from_row_opt(row?)?;
-            Ok(StockMarketCap {
-                symbol_id,
-                market: Market::from_juyuan(market)
-                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
+            let (symbol_id, market, date, total): (String, i32, NaiveDate, f64) =
+                mysql::from_row_opt(row?)?;
+            let market = from_juyuan(market)
+                .with_context(|| format!("unknown Juyuan market code: {market}"))?;
+            Ok(MarketCap {
+                security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
                 date,
-                total_market_cap,
+                total,
             })
         })
         .collect::<Result<_>>()
@@ -76,6 +79,8 @@ pub fn query_stock_market_caps(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::Market;
+    use crate::sources::gildata::market::to_juyuan;
     use mysql::{Conn, Opts};
     use std::collections::HashSet;
 
@@ -92,32 +97,34 @@ mod tests {
         ] {
             let row = rows
                 .iter()
-                .find(|r| r.symbol_id == symbol && r.market == market && r.date == start)
+                .find(|r| {
+                    r.security.code == symbol && r.security.market == market && r.date == start
+                })
                 .unwrap();
-            assert!((row.total_market_cap - expected).abs() < 0.01);
+            assert!((row.total - expected).abs() < 0.01);
         }
-        assert!(rows.iter().any(|r| r.market == Market::Beijing));
+        assert!(rows.iter().any(|r| r.security.market == Market::Beijing));
         assert!(rows.iter().any(|r| r.date == end));
         assert!(rows.iter().all(|r| r.date >= start && r.date <= end));
         assert_eq!(
             rows.len(),
             rows.iter()
-                .map(|r| (r.date, &r.symbol_id, r.market))
+                .map(|r| (r.date, &r.security.code, r.security.market))
                 .collect::<HashSet<_>>()
                 .len()
         );
         assert!(
             rows.iter()
-                .map(|r| (r.date, &r.symbol_id, r.market.to_juyuan()))
+                .map(|r| (r.date, &r.security.code, to_juyuan(r.security.market)))
                 .is_sorted()
         );
         let date = NaiveDate::from_ymd_opt(2024, 4, 25).unwrap();
         let historical = query_stock_market_caps(&mut conn, date, date)?;
         let delisted = historical
             .iter()
-            .find(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)
+            .find(|r| r.security.code == "000005" && r.security.market == Market::Shenzhen)
             .unwrap();
-        assert!((delisted.total_market_cap - 878_585_578.86).abs() < 0.01);
+        assert!((delisted.total - 878_585_578.86).abs() < 0.01);
         assert_eq!(
             query_stock_market_caps(&mut conn, end, start)
                 .unwrap_err()

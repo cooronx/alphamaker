@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
-use super::types::{AdjustingFactor, Market};
+use crate::domain::{AdjustmentEvent, InstrumentType, SecurityId};
+
+use super::market::from_juyuan;
 
 const SQL: &str = r#"
 SELECT sm.SecuCode AS symbol_id, sm.SecuMarket AS market,
@@ -31,17 +33,18 @@ ORDER BY event_date, symbol_id, market
 pub fn query_adjusting_factors(
     conn: &mut impl Queryable,
     end: NaiveDate,
-) -> Result<Vec<AdjustingFactor>> {
+) -> Result<Vec<AdjustmentEvent>> {
     conn.exec_iter(SQL, params! { "end" => end })
         .context("failed to query adjusting factors")?
         .map(|row| {
-            let (symbol_id, market, date, factor) = mysql::from_row_opt(row?)?;
-            Ok(AdjustingFactor {
-                symbol_id,
-                market: Market::from_juyuan(market)
-                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
-                date,
-                factor,
+            let (symbol_id, market, date, factor): (String, i32, NaiveDate, f64) =
+                mysql::from_row_opt(row?)?;
+            let market = from_juyuan(market)
+                .with_context(|| format!("unknown Juyuan market code: {market}"))?;
+            Ok(AdjustmentEvent {
+                security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
+                ex_date: date,
+                cumulative_factor: factor,
             })
         })
         .collect::<Result<_>>()
@@ -51,7 +54,8 @@ pub fn query_adjusting_factors(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::common::config::DatabaseConfig;
+    use crate::sources::config::DatabaseConfig;
+    use crate::sources::gildata::market::to_juyuan;
     use mysql::{Conn, Opts};
     use std::collections::HashSet;
 
@@ -77,45 +81,50 @@ mod tests {
             let latest = rows
                 .iter()
                 .rev()
-                .find(|r| r.symbol_id == "000001" && r.market == Market::Shenzhen)
+                .find(|r| {
+                    r.security.code == "000001"
+                        && r.security.market == crate::domain::Market::Shenzhen
+                })
                 .unwrap();
             assert_eq!(
-                latest.date,
+                latest.ex_date,
                 NaiveDate::from_ymd_opt(expected_date.0, expected_date.1, expected_date.2).unwrap()
             );
-            assert!((latest.factor - expected_factor).abs() < 1e-6);
-            assert!(rows.iter().all(|r| r.date <= end));
-            assert!(rows.iter().all(|r| r.factor.is_finite() && r.factor > 0.0));
-            assert!(rows.iter().all(|r| r.market != Market::Beijing));
+            assert!((latest.cumulative_factor - expected_factor).abs() < 1e-6);
+            assert!(rows.iter().all(|r| r.ex_date <= end));
             assert!(
                 rows.iter()
-                    .any(|r| r.symbol_id == "688001" && r.market == Market::Shanghai)
+                    .all(|r| r.cumulative_factor.is_finite() && r.cumulative_factor > 0.0)
             );
+            assert!(
+                rows.iter()
+                    .all(|r| r.security.market != crate::domain::Market::Beijing)
+            );
+            assert!(rows.iter().any(|r| r.security.code == "688001"
+                && r.security.market == crate::domain::Market::Shanghai));
             let star_event = rows.iter().find(|r| {
-                r.symbol_id == "688001" && r.market == Market::Shanghai && r.date == star_event_date
+                r.security.code == "688001"
+                    && r.security.market == crate::domain::Market::Shanghai
+                    && r.ex_date == star_event_date
             });
             assert_eq!(star_event.is_some(), end >= star_event_date);
             if let Some(event) = star_event {
-                assert!((event.factor - 1.031803).abs() < 1e-6);
+                assert!((event.cumulative_factor - 1.031803).abs() < 1e-6);
             }
-            assert!(
-                rows.iter()
-                    .any(|r| r.symbol_id == "601899" && r.market == Market::Shanghai)
-            );
-            assert!(
-                rows.iter()
-                    .any(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)
-            );
+            assert!(rows.iter().any(|r| r.security.code == "601899"
+                && r.security.market == crate::domain::Market::Shanghai));
+            assert!(rows.iter().any(|r| r.security.code == "000005"
+                && r.security.market == crate::domain::Market::Shenzhen));
             assert_eq!(
                 rows.len(),
                 rows.iter()
-                    .map(|r| (r.date, &r.symbol_id, r.market))
+                    .map(|r| (r.ex_date, &r.security.code, r.security.market))
                     .collect::<HashSet<_>>()
                     .len()
             );
             assert!(
                 rows.iter()
-                    .map(|r| (r.date, &r.symbol_id, r.market.to_juyuan()))
+                    .map(|r| (r.ex_date, &r.security.code, to_juyuan(r.security.market)))
                     .is_sorted()
             );
         }

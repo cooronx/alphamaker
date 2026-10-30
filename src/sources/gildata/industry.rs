@@ -2,10 +2,9 @@ use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
-use super::{
-    stock_universe::STOCK_UNIVERSE_FILTER,
-    types::{Market, StockIndustry},
-};
+use crate::domain::{IndustryMembership, IndustryScheme, InstrumentType, SecurityId};
+
+use super::{market::from_juyuan, universe::STOCK_UNIVERSE_FILTER};
 
 const SQL: &str = r#"
 SELECT sm.SecuCode, sm.SecuMarket,
@@ -33,35 +32,37 @@ WHERE {stock_universe}
 ORDER BY sm.SecuCode, sm.SecuMarket
 "#;
 
-/// 返回指定日结束时的申万行业归属，每个 symbol_id/market 一条，按代码、市场排序。
+/// 返回指定日结束时的申万行业归属，每个证券一条，按代码、市场排序。
 /// 采用与股票风险查询相同的历史上市范围；没有有效行业记录的股票不返回。
-/// Standard 固定为 38，不筛当前 IfPerformed/IfExecuted，也不跨分类标准补值。
+/// Standard 固定为 38，映射为 `IndustryScheme::Shenwan`；不筛当前
+/// IfPerformed/IfExecuted，也不跨分类标准补值。
 /// 取消日不再有效；先取最新记录再检查取消日，避免回退到更旧的记录。
 /// ponytail: 普通表缺少生效日，暂按 InfoPublDate 还原区间；确认供应商生效日口径后替换。
 /// 两张表均含历史回填，本接口不保证分类在查询日已发布或已入库。
 pub fn query_stock_industries(
     conn: &mut impl Queryable,
     date: NaiveDate,
-) -> Result<Vec<StockIndustry>> {
+) -> Result<Vec<IndustryMembership>> {
     let sql = SQL.replace("{stock_universe}", STOCK_UNIVERSE_FILTER);
-    conn.exec_iter(sql, params! { "date" => date }).context("failed to query stock industries")?
+    conn.exec_iter(sql, params! { "date" => date })
+        .context("failed to query stock industries")?
         .map(|row| {
-            let (
-                symbol_id,
-                market,
-                first_industry_code,
-                second_industry_code,
-                third_industry_code,
+            let (symbol_id, market, level1, level2, level3): (
+                String,
+                i32,
+                Option<String>,
+                Option<String>,
+                Option<String>,
             ) = mysql::from_row_opt(row?)?;
-            Ok(StockIndustry {
-                symbol_id,
-                market: Market::from_juyuan(market)
-                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
-                date,
-                standard: 38,
-                first_industry_code,
-                second_industry_code,
-                third_industry_code,
+            let market = from_juyuan(market)
+                .with_context(|| format!("unknown Juyuan market code: {market}"))?;
+            Ok(IndustryMembership {
+                security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
+                as_of: date,
+                scheme: IndustryScheme::Shenwan,
+                level1,
+                level2,
+                level3,
             })
         })
         .collect::<Result<_>>()
@@ -71,6 +72,7 @@ pub fn query_stock_industries(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::domain::{IndustryScheme, Market};
     use mysql::{Conn, Opts};
     use std::collections::HashSet;
 
@@ -83,14 +85,17 @@ mod tests {
             let rows = query_stock_industries(&mut conn, date)?;
             let row = rows
                 .iter()
-                .find(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)
+                .find(|r| r.security.code == "000005" && r.security.market == Market::Shenzhen)
                 .unwrap();
-            assert_eq!(row.third_industry_code.as_deref(), Some(expected));
-            assert!(rows.iter().all(|r| r.date == date && r.standard == 38));
+            assert_eq!(row.level3.as_deref(), Some(expected));
+            assert!(
+                rows.iter()
+                    .all(|r| r.as_of == date && r.scheme == IndustryScheme::Shenwan)
+            );
             assert_eq!(
                 rows.len(),
                 rows.iter()
-                    .map(|r| (&r.symbol_id, r.market))
+                    .map(|r| (&r.security.code, r.security.market))
                     .collect::<HashSet<_>>()
                     .len()
             );
@@ -104,14 +109,14 @@ mod tests {
             let rows = query_stock_industries(&mut conn, date)?;
             let ordinary = rows
                 .iter()
-                .find(|r| r.symbol_id == "601899" && r.market == Market::Shanghai)
+                .find(|r| r.security.code == "601899" && r.security.market == Market::Shanghai)
                 .unwrap();
             let star = rows
                 .iter()
-                .find(|r| r.symbol_id == "688001" && r.market == Market::Shanghai)
+                .find(|r| r.security.code == "688001" && r.security.market == Market::Shanghai)
                 .unwrap();
-            assert_eq!(ordinary.third_industry_code.as_deref(), Some(ordinary_code));
-            assert_eq!(star.third_industry_code.as_deref(), Some(star_code));
+            assert_eq!(ordinary.level3.as_deref(), Some(ordinary_code));
+            assert_eq!(star.level3.as_deref(), Some(star_code));
         }
 
         // 科创板行业记录早于上市，不能提前把股票放进历史股票池。
@@ -119,13 +124,13 @@ mod tests {
         assert!(
             !query_stock_industries(&mut conn, before_listing)?
                 .iter()
-                .any(|r| r.symbol_id == "688001" && r.market == Market::Shanghai)
+                .any(|r| r.security.code == "688001" && r.security.market == Market::Shanghai)
         );
         let delisted = NaiveDate::from_ymd_opt(2024, 4, 26).unwrap();
         assert!(
             !query_stock_industries(&mut conn, delisted)?
                 .iter()
-                .any(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)
+                .any(|r| r.security.code == "000005" && r.security.market == Market::Shenzhen)
         );
         Ok(())
     }

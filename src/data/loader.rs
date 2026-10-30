@@ -1,0 +1,77 @@
+use anyhow::{Context, Result, ensure};
+
+use crate::domain::{
+    AdjustmentEvent, DailyQuote, InstrumentType, Market, SecurityId, StEvent, TradingCalendar,
+};
+use crate::research::config::ResearchConfig;
+use crate::sources::{
+    config::DatabaseConfig,
+    cquote::{query_index_daily, query_stock_daily, query_stock_symbols},
+    gildata::{query_adjusting_factors, query_stock_st_history, query_trading_days},
+};
+
+/// 原始数据加载结果，尚未按交易日历铺开。
+pub struct LoadedData {
+    pub calendar: TradingCalendar,
+    pub quotes: Vec<DailyQuote>,
+    pub adjustments: Vec<AdjustmentEvent>,
+    pub st_events: Vec<StEvent>,
+    pub benchmark: Vec<DailyQuote>,
+}
+
+/// 通过数据源适配器加载日历、复权事件、ST 历史和日线；不读取本地行情文件。
+pub async fn load(config: &ResearchConfig, db: &DatabaseConfig) -> Result<LoadedData> {
+    config.validate()?;
+    let start = config.warmup_start();
+    let end = config.label_data_end();
+    eprintln!("[data] Loading trading calendars...");
+    let mut conn = mysql::Conn::new(db.gildata_opts()).context("failed to connect to Gildata")?;
+    let shanghai = query_trading_days(&mut conn, Market::Shanghai, start, end)?;
+    let shenzhen = query_trading_days(&mut conn, Market::Shenzhen, start, end)?;
+    ensure!(
+        !shanghai.is_empty() && shanghai == shenzhen,
+        "Shanghai/Shenzhen calendars disagree or are empty"
+    );
+    let calendar = TradingCalendar::new(shanghai)?;
+    eprintln!("[data] Loading adjustment events...");
+    let adjustments = query_adjusting_factors(&mut conn, end)?;
+    eprintln!("[data] Loading ST history...");
+    let st_events = query_stock_st_history(&mut conn, end)?;
+    drop(conn);
+    let client = db.cquote_client();
+    let prefixes = config.universe.active_prefixes();
+    eprintln!("[data] Loading stock universe...");
+    let symbols: Vec<SecurityId> = query_stock_symbols(&client, start, end)
+        .await?
+        .into_iter()
+        .filter(|security| {
+            prefixes
+                .iter()
+                .any(|prefix| security.code.starts_with(prefix))
+        })
+        .collect();
+    let mut quotes = Vec::new();
+    eprintln!(
+        "[data] Loading daily bars for {} securities...",
+        symbols.len()
+    );
+    for (batch, chunk) in symbols.chunks(256).enumerate() {
+        quotes.extend(query_stock_daily(&client, chunk, start, end).await?);
+        eprintln!(
+            "[data] Daily bars: {}/{} batches, {} rows",
+            batch + 1,
+            symbols.len().div_ceil(256),
+            quotes.len()
+        );
+    }
+    eprintln!("[data] Loading benchmark... ");
+    let benchmark_id = SecurityId::parse_with_type(&config.benchmark, InstrumentType::Index)?;
+    let benchmark = query_index_daily(&client, &[benchmark_id], config.start, config.end).await?;
+    Ok(LoadedData {
+        calendar,
+        quotes,
+        adjustments,
+        st_events,
+        benchmark,
+    })
+}

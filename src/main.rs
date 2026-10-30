@@ -6,8 +6,8 @@ use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use prismalpha::{
-    common::config::DatabaseConfig,
     research::{self, ResearchConfig},
+    sources::config::DatabaseConfig,
 };
 
 #[derive(Parser)]

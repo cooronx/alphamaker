@@ -114,11 +114,11 @@ impl ResearchConfig {
             "fee_rate must be finite and nonnegative; fee_rate + sell stamp tax must be below 1"
         );
         ensure!(
-            self.benchmark
-                .split_once('.')
-                .is_some_and(|(code, market)| code.len() == 6
-                    && code.bytes().all(|b| b.is_ascii_digit())
-                    && crate::common::types::Market::from_suffix(market).is_some()),
+            crate::domain::SecurityId::parse_with_type(
+                &self.benchmark,
+                crate::domain::InstrumentType::Index
+            )
+            .is_ok(),
             "benchmark must be a full index code, e.g. 000300.XSHG"
         );
         ensure!(!self.factor.trim().is_empty(), "factor must not be empty");
@@ -291,7 +291,7 @@ end = "2025-12-31"
     fn config_read_errors_keep_path_and_io_cause() {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml/missing.toml");
         let research_error = ResearchConfig::load(&path).unwrap_err();
-        let database_error = crate::common::config::DatabaseConfig::load(&path)
+        let database_error = crate::sources::config::DatabaseConfig::load(&path)
             .err()
             .unwrap();
         for error in [research_error, database_error] {

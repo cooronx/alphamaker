@@ -11,7 +11,8 @@ use polars::prelude::{DataFrame, df};
 use super::{ResearchConfig, config::SELL_STAMP_TAX_RATE};
 use crate::{
     backtest::{FactorBacktestInput, PREDICTION_HORIZONS, assign_quantiles},
-    common::types::{DailyBar, InstrumentType, Market},
+    data::schema::PanelColumn,
+    domain::{DailyQuote, InstrumentType, SecurityId},
 };
 
 /// 可直接供 Python 绘制净值、回撤、基准对比，并追溯调仓。
@@ -77,18 +78,23 @@ pub fn run(
     config: &ResearchConfig,
     prices: &DataFrame,
     input: &FactorBacktestInput,
-    benchmark: &[DailyBar],
+    benchmark: &[DailyQuote],
 ) -> Result<PortfolioOutput> {
     config.validate()?;
     input.validate()?;
     let mut quotes = BTreeMap::<NaiveDate, BTreeMap<Security<'_>, Quote>>::new();
-    let symbols = prices.column("symbol_id")?.str()?;
-    let markets = prices.column("market")?.str()?;
-    let opens = prices.column("execution_open")?.f64()?;
-    let closes = prices.column("adjusted_close")?.f64()?;
-    let buys = prices.column("can_buy")?.bool()?;
-    let sells = prices.column("can_sell")?.bool()?;
-    for (i, date) in prices.column("date")?.date()?.as_date_iter().enumerate() {
+    let symbols = prices.column(PanelColumn::SymbolId.name())?.str()?;
+    let markets = prices.column(PanelColumn::Market.name())?.str()?;
+    let opens = prices.column(PanelColumn::ExecutionOpen.name())?.f64()?;
+    let closes = prices.column(PanelColumn::AdjustedClose.name())?.f64()?;
+    let buys = prices.column(PanelColumn::CanBuy.name())?.bool()?;
+    let sells = prices.column(PanelColumn::CanSell.name())?.bool()?;
+    for (i, date) in prices
+        .column(PanelColumn::Date.name())?
+        .date()?
+        .as_date_iter()
+        .enumerate()
+    {
         let date = date.context("null price date")?;
         if date < config.start || date > config.end {
             continue;
@@ -427,19 +433,15 @@ fn rebalance<'a>(
 fn benchmark_nav(
     config: &ResearchConfig,
     dates: &[NaiveDate],
-    bars: &[DailyBar],
+    bars: &[DailyQuote],
 ) -> Result<Vec<f64>> {
-    let (symbol, suffix) = config
-        .benchmark
-        .split_once('.')
-        .context("invalid benchmark")?;
-    let market = Market::from_suffix(suffix).context("invalid benchmark market")?;
+    let benchmark = SecurityId::parse_with_type(&config.benchmark, InstrumentType::Index)?;
     let mut quotes = BTreeMap::new();
     for bar in bars {
         ensure!(
-            bar.instrument_type == InstrumentType::Index
-                && bar.symbol_id == symbol
-                && bar.market == market,
+            bar.security.instrument_type == InstrumentType::Index
+                && bar.security.code == benchmark.code
+                && bar.security.market == benchmark.market,
             "unexpected benchmark instrument"
         );
         ensure!(
@@ -452,7 +454,8 @@ fn benchmark_nav(
     let entry = quotes
         .get(&dates[lag])
         .with_context(|| format!("missing benchmark entry on {}", dates[lag]))?
-        .open;
+        .open
+        .with_context(|| format!("missing benchmark entry price on {}", dates[lag]))?;
     ensure!(
         entry.is_finite() && entry > 0.0,
         "invalid benchmark entry price"
@@ -467,7 +470,8 @@ fn benchmark_nav(
             let close = quotes
                 .get(date)
                 .with_context(|| format!("missing benchmark close on {date}"))?
-                .close;
+                .close
+                .with_context(|| format!("missing benchmark close price on {date}"))?;
             ensure!(
                 close.is_finite() && close > 0.0,
                 "invalid benchmark close on {date}"

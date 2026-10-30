@@ -3,7 +3,9 @@
 use chrono::NaiveDate;
 use polars::prelude::*;
 
-use super::{during, panel::eligible};
+use crate::data::{panel::eligible, schema::PanelColumn};
+
+use super::during;
 
 /// 生成一个期限的收益标签：复权开盘价 K+lag 建仓、K+lag+horizon 退出。
 /// 建仓日必须是入池样本；退出价缺失时收益为空但保留行，由回测引擎成对剔除。
@@ -14,40 +16,43 @@ pub fn labels(
     start: NaiveDate,
     end: NaiveDate,
 ) -> PolarsResult<DataFrame> {
-    let keys = [col("symbol_id"), col("market")];
+    let keys = [
+        col(PanelColumn::SymbolId.name()),
+        col(PanelColumn::Market.name()),
+    ];
     let lag = i64::from(lag);
     let exit_shift = i64::from(horizon) + lag;
     panel
         .clone()
         .lazy()
         .with_columns([
-            col("adjusted_open")
+            col(PanelColumn::AdjustedOpen.name())
                 .shift(lit(-lag))
                 .over(keys.clone())?
                 .alias("entry_price"),
-            col("adjusted_open")
+            col(PanelColumn::AdjustedOpen.name())
                 .shift(lit(-exit_shift))
                 .over(keys.clone())?
                 .alias("exit_price"),
-            col("date")
+            col(PanelColumn::Date.name())
                 .shift(lit(-lag))
                 .over(keys.clone())?
                 .alias("entry_date"),
-            col("date")
+            col(PanelColumn::Date.name())
                 .shift(lit(-exit_shift))
                 .over(keys)?
                 .alias("exit_date"),
         ])
-        .filter(during("date", start, end).and(eligible()))
+        .filter(during(PanelColumn::Date.name(), start, end).and(eligible()))
         .filter(
             col("entry_date")
                 .is_not_null()
                 .and(col("exit_date").is_not_null()),
         )
         .select([
-            col("date").alias("signal_date"),
-            col("symbol_id"),
-            col("market"),
+            col(PanelColumn::Date.name()).alias("signal_date"),
+            col(PanelColumn::SymbolId.name()),
+            col(PanelColumn::Market.name()),
             lit(horizon).cast(DataType::UInt32).alias("horizon"),
             col("entry_date"),
             col("exit_date"),

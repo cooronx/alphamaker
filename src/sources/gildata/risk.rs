@@ -5,9 +5,10 @@ use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
 use super::{
-    stock_universe::STOCK_UNIVERSE_FILTER,
-    types::{Market, StockRisk, StockStEvent},
+    market::{from_juyuan, to_juyuan},
+    universe::STOCK_UNIVERSE_FILTER,
 };
+use crate::domain::{InstrumentType, Market, SecurityId, StEvent, StockRisk};
 
 // 叠加/部分撤销风险及撤销 PT 后，需结合该事件的历史简称判断剩余状态。
 const ST_FLAGS: &str = r#"
@@ -47,7 +48,12 @@ pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<V
     let star_history = query_star_st_history(conn, date)?;
     let star_states: HashMap<_, _> = star_history
         .iter()
-        .map(|e| ((e.symbol_id.as_str(), e.market), (e.is_st, e.is_star_st)))
+        .map(|e| {
+            (
+                (e.security.code.as_str(), e.security.market),
+                (e.is_st, e.is_star_st),
+            )
+        })
         .collect();
     let sql = STOCK_RISKS_SQL
         .replace("{stock_universe}", STOCK_UNIVERSE_FILTER)
@@ -64,15 +70,14 @@ pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<V
                 bool,
                 bool,
             ) = mysql::from_row_opt(row?)?;
-            let market = Market::from_juyuan(market)
+            let market = from_juyuan(market)
                 .with_context(|| format!("unknown Juyuan market code: {market}"))?;
             if let Some(&(st, star_st)) = star_states.get(&(symbol_id.as_str(), market)) {
                 is_st = st;
                 is_star_st = star_st;
             }
             Ok(StockRisk {
-                symbol_id,
-                market,
+                security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
                 date,
                 is_st,
                 is_star_st,
@@ -124,7 +129,7 @@ fn star_notice_state(notice_type: i32, content: &str) -> Result<Option<(bool, bo
     )))
 }
 
-fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Vec<StockStEvent>> {
+fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Vec<StEvent>> {
     // NoticeEndDate 是该提示事项的日期，不是 ST 状态结束日；状态持续到后续变更。
     // 同一变更常同时有简称变更和风险实施两条，排序后再去重。
     let sql = r#"SELECT sm.SecuCode, DATE(n.NoticeStartDate), DATE(n.InfoPublDate),
@@ -161,10 +166,9 @@ fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Ve
         if let Some((is_st, is_star_st)) = star_notice_state(kind, &content)
             .with_context(|| format!("failed to parse STAR risk event: {symbol_id}, notice {id}"))?
         {
-            events.push(StockStEvent {
-                symbol_id,
-                market: Market::Shanghai,
-                date,
+            events.push(StEvent {
+                security: SecurityId::new(symbol_id, Market::Shanghai, InstrumentType::Stock),
+                effective_date: date,
                 published_date,
                 is_st,
                 is_star_st,
@@ -180,10 +184,7 @@ fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Ve
 /// 每只证券按实施日、公告时间、ID 排序；同日最后一条为准。
 /// 使用时仅选择实施日和公告日均不晚于信号日的最近事件。
 /// 普通股票使用 lc_specialtrade；科创板补充 lc_stibspecialnotice 历史简称变更。
-pub fn query_stock_st_history(
-    conn: &mut impl Queryable,
-    end: NaiveDate,
-) -> Result<Vec<StockStEvent>> {
+pub fn query_stock_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Vec<StEvent>> {
     let sql = format!(
         r#"SELECT sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime),
                   DATE(st.InfoPublDate), {ST_FLAGS}
@@ -194,17 +195,23 @@ pub fn query_stock_st_history(
              AND st.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
            ORDER BY sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime), st.InfoPublDate, st.ID"#
     );
-    let mut history: Vec<StockStEvent> = conn
+    let mut history: Vec<StEvent> = conn
         .exec_iter(sql, params! { "end" => end })
         .context("failed to query stock ST history")?
         .map(|row| {
-            let (symbol_id, market, date, published_date, is_st, is_star_st) =
-                mysql::from_row_opt(row?)?;
-            Ok(StockStEvent {
-                symbol_id,
-                market: Market::from_juyuan(market)
-                    .with_context(|| format!("unknown Juyuan market code: {market}"))?,
-                date,
+            let (symbol_id, market, date, published_date, is_st, is_star_st): (
+                String,
+                i32,
+                NaiveDate,
+                NaiveDate,
+                bool,
+                bool,
+            ) = mysql::from_row_opt(row?)?;
+            let market = from_juyuan(market)
+                .with_context(|| format!("unknown Juyuan market code: {market}"))?;
+            Ok(StEvent {
+                security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
+                effective_date: date,
                 published_date,
                 is_st,
                 is_star_st,
@@ -215,12 +222,18 @@ pub fn query_stock_st_history(
     history.extend(query_star_st_history(conn, end)?);
     // 稳定排序保留同日公告时间、ID 顺序，供下游逆序查找最近已知事件。
     history.sort_by(|a, b| {
-        (&a.symbol_id, a.market.to_juyuan(), a.date, a.published_date).cmp(&(
-            &b.symbol_id,
-            b.market.to_juyuan(),
-            b.date,
-            b.published_date,
-        ))
+        (
+            &a.security.code,
+            to_juyuan(a.security.market),
+            a.effective_date,
+            a.published_date,
+        )
+            .cmp(&(
+                &b.security.code,
+                to_juyuan(b.security.market),
+                b.effective_date,
+                b.published_date,
+            ))
     });
     Ok(history)
 }
@@ -296,7 +309,7 @@ mod tests {
     #[test]
     #[ignore = "requires config.local.toml; reads STAR risk history without database writes"]
     fn star_st_history_filters_known_risk_stocks() -> Result<()> {
-        let db = crate::common::config::DatabaseConfig::load("config.local.toml")?;
+        let db = crate::sources::config::DatabaseConfig::load("config.local.toml")?;
         let mut conn = Conn::new(db.gildata_opts())?;
         let day = NaiveDate::from_ymd_opt(2026, 9, 22).unwrap();
         let history = query_stock_st_history(&mut conn, day)?;
@@ -305,15 +318,14 @@ mod tests {
             "688022", "688033", "688053", "688066", "688076", "688089", "688121", "688184",
             "688189", "688201", "688270", "688496", "688622",
         ] {
-            let event = history
-                .iter()
-                .rev()
-                .find(|e| e.symbol_id == symbol && e.date <= day && e.published_date <= day);
+            let event = history.iter().rev().find(|e| {
+                e.security.code == symbol && e.effective_date <= day && e.published_date <= day
+            });
             assert!(
                 event.is_some_and(|e| e.is_st || e.is_star_st),
                 "missing STAR ST: {symbol}"
             );
-            let risk = risks.iter().find(|r| r.symbol_id == symbol).unwrap();
+            let risk = risks.iter().find(|r| r.security.code == symbol).unwrap();
             let event = event.unwrap();
             assert_eq!(
                 (risk.is_st, risk.is_star_st),
@@ -325,9 +337,9 @@ mod tests {
             history
                 .iter()
                 .map(|e| (
-                    &e.symbol_id,
-                    e.market,
-                    e.date,
+                    &e.security.code,
+                    e.security.market,
+                    e.effective_date,
                     e.published_date,
                     e.is_st,
                     e.is_star_st
@@ -352,14 +364,18 @@ mod tests {
             let expected_state = history
                 .iter()
                 .rev()
-                .find(|e| e.symbol_id == symbol && e.date <= date && e.published_date <= date)
+                .find(|e| {
+                    e.security.code == symbol
+                        && e.effective_date <= date
+                        && e.published_date <= date
+                })
                 .map(|e| (e.is_st, e.is_star_st))
                 .unwrap_or((false, false));
             assert_eq!(expected_state, expected, "{symbol} on {date}");
             let point = query_stock_risks(&mut conn, date)?;
             let point_state = point
                 .iter()
-                .find(|r| r.symbol_id == symbol)
+                .find(|r| r.security.code == symbol)
                 .map(|r| (r.is_st, r.is_star_st))
                 .unwrap_or((false, false));
             assert_eq!(point_state, expected, "point query {symbol} on {date}");
@@ -370,7 +386,7 @@ mod tests {
             "symbol_id" => ["688033", "688053", "688066", "688121", "688001"],
             "market" => ["XSHG"; 5], "open" => [10.0; 5], "volume" => [100.0; 5],
             "adjusted_open" => [10.0; 5])?;
-        let masked = crate::research::panel::apply_st_mask(panel, &history)?;
+        let masked = crate::data::panel::apply_st_mask(panel, &history)?;
         assert_eq!(
             masked.column("open")?.f64()?.iter().collect::<Vec<_>>(),
             [None, None, None, None, Some(10.0)]
@@ -384,7 +400,7 @@ mod tests {
     fn historical_risk_regression() -> Result<()> {
         let opts = match std::env::var("GILDATA_URL") {
             Ok(url) => Opts::from_url(&url)?,
-            Err(_) => crate::common::config::DatabaseConfig::load("config.local.toml")?
+            Err(_) => crate::sources::config::DatabaseConfig::load("config.local.toml")?
                 .gildata_opts()
                 .into(),
         };
@@ -401,9 +417,9 @@ mod tests {
                 .iter()
                 .rev()
                 .find(|e| {
-                    e.symbol_id == "600145"
-                        && e.market == Market::Shanghai
-                        && e.date <= day
+                    e.security.code == "600145"
+                        && e.security.market == Market::Shanghai
+                        && e.effective_date <= day
                         && e.published_date <= day
                 })
                 .unwrap();
@@ -416,30 +432,30 @@ mod tests {
                 .iter()
                 .rev()
                 .find(|e| {
-                    e.symbol_id == row.symbol_id
-                        && e.market == row.market
-                        && e.date <= before_delisting
+                    e.security.code == row.security.code
+                        && e.security.market == row.security.market
+                        && e.effective_date <= before_delisting
                         && e.published_date <= before_delisting
                 })
                 .map(|e| (e.is_st, e.is_star_st))
                 .unwrap_or((false, false));
-            assert_eq!((row.is_st, row.is_star_st), state, "{}", row.symbol_id);
+            assert_eq!((row.is_st, row.is_star_st), state, "{}", row.security.code);
         }
         let star_source = rows
             .iter()
-            .find(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)
+            .find(|r| r.security.code == "000005" && r.security.market == Market::Shenzhen)
             .unwrap();
         assert!(star_source.is_st);
         assert!(!star_source.is_star_st && !star_source.is_new && !star_source.is_suspended);
         let star_st = rows
             .iter()
-            .find(|r| r.symbol_id == "000038" && r.market == Market::Shenzhen)
+            .find(|r| r.security.code == "000038" && r.security.market == Market::Shenzhen)
             .unwrap();
         assert!(star_st.is_star_st && !star_st.is_st);
         assert_eq!(
             rows.len(),
             rows.iter()
-                .map(|r| (&r.symbol_id, r.market))
+                .map(|r| (&r.security.code, r.security.market))
                 .collect::<HashSet<_>>()
                 .len()
         );
@@ -449,7 +465,7 @@ mod tests {
         // 上市历史在科创板专表中，且已失效的历史事件也必须参与查询。
         let star_market = rows
             .iter()
-            .find(|r| r.symbol_id == "688287" && r.market == Market::Shanghai)
+            .find(|r| r.security.code == "688287" && r.security.market == Market::Shanghai)
             .unwrap();
         assert!(star_market.is_new);
 
@@ -461,8 +477,9 @@ mod tests {
             let date = NaiveDate::from_ymd_opt(date.0, date.1, date.2).unwrap();
             let rows = query_stock_risks(&mut conn, date)?;
             assert_eq!(
-                rows.iter()
-                    .any(|r| r.symbol_id == "688287" && r.market == Market::Shanghai && r.is_new),
+                rows.iter().any(|r| r.security.code == "688287"
+                    && r.security.market == Market::Shanghai
+                    && r.is_new),
                 expected_new,
                 "new-stock boundary on {date}"
             );
@@ -472,7 +489,7 @@ mod tests {
         let rows = query_stock_risks(&mut conn, suspended_date)?;
         let star_source = rows
             .iter()
-            .find(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)
+            .find(|r| r.security.code == "000005" && r.security.market == Market::Shenzhen)
             .unwrap();
         assert!(star_source.is_st && star_source.is_suspended);
 
@@ -480,7 +497,7 @@ mod tests {
         assert!(
             !query_stock_risks(&mut conn, delisting_date)?
                 .iter()
-                .any(|r| r.symbol_id == "000005" && r.market == Market::Shenzhen)
+                .any(|r| r.security.code == "000005" && r.security.market == Market::Shenzhen)
         );
         Ok(())
     }

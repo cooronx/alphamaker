@@ -3,7 +3,7 @@ use chrono::NaiveDate;
 use polars::prelude::*;
 use prismalpha::{
     backtest::FactorBacktestInput,
-    common::types::{DailyBar, InstrumentType, Market},
+    domain::{DailyQuote, InstrumentType, Market, SecurityId, TradingLimits},
     research::{ResearchConfig, portfolio},
 };
 
@@ -13,7 +13,7 @@ fn fixture(
     ResearchConfig,
     DataFrame,
     FactorBacktestInput,
-    Vec<DailyBar>,
+    Vec<DailyQuote>,
 )> {
     let dates: Vec<_> = (0..days)
         .map(|i| NaiveDate::from_ymd_opt(2025, 1, 1).unwrap() + chrono::Duration::days(i as i64))
@@ -38,21 +38,17 @@ fn fixture(
     input.quantiles = 2;
     let benchmark = dates
         .iter()
-        .map(|&date| DailyBar {
+        .map(|&date| DailyQuote {
             date,
-            symbol_id: "000300".into(),
-            market: Market::Shanghai,
-            instrument_type: InstrumentType::Index,
-            open: 100.0,
-            close: 100.0,
-            high: 100.0,
-            low: 100.0,
-            prev_close: 100.0,
-            volume: 1.0,
-            turnover: 100.0,
-            limit_up: None,
-            limit_down: None,
-            trade_count: None,
+            security: SecurityId::new("000300", Market::Shanghai, InstrumentType::Index),
+            open: Some(100.0),
+            close: Some(100.0),
+            high: Some(100.0),
+            low: Some(100.0),
+            volume: Some(1.0),
+            amount: Some(100.0),
+            vwap: None,
+            limits: TradingLimits::default(),
         })
         .collect();
     Ok((config, prices, input, benchmark))
@@ -86,11 +82,11 @@ fn fixed_shares_calendar_rebalances_and_benchmark_match_hand_calculation() -> Re
     }
     prices.with_column(Series::new("execution_open".into(), open).into())?;
     prices.with_column(Series::new("adjusted_close".into(), close).into())?;
-    benchmark[0].close = 999.0; // 建仓前的价格不参与收益。
-    benchmark[1].open = 200.0;
-    benchmark[1].close = 220.0;
+    benchmark[0].close = Some(999.0); // 建仓前的价格不参与收益。
+    benchmark[1].open = Some(200.0);
+    benchmark[1].close = Some(220.0);
     for bar in &mut benchmark[2..] {
-        bar.close = 240.0;
+        bar.close = Some(240.0);
     }
     let output = portfolio::run(&config, &prices, &input, &benchmark)?;
     let five = select(&output.daily, 5, 1)?;

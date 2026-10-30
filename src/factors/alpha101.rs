@@ -1,7 +1,10 @@
-//! Alpha101 因子
+//! Alpha101 因子；仅依赖计算算子，不访问数据源或回测模块。
 //!
 //! # 输入数据
 //!
+//! 下表是 Alpha101 公式使用的原始字段，列名对应 `crate::data::schema::PanelColumn`。
+//! 当前已实现的因子只声明各自实际读取的列；`high`、`low`、`amount`、`vwap`、
+//! `market_cap` 和行业列已纳入 schema 目录，待面板构建器接入后供后续因子使用。
 //!
 //! | 列 | 类型 | 含义 |
 //! | --- | --- | --- |
@@ -14,11 +17,14 @@
 //! | `low` | `Float64` | 最低价 |
 //! | `close` | `Float64` | 收盘价 |
 //! | `volume` | `Float64` | 成交量（非成交额） |
+//! | `amount` | `Float64` | 成交额；`adv{d}` 由它的 d 日滚动均值派生 |
 //! | `vwap` | `Float64` | 成交量加权平均价 |
-//! | `returns` | `Float64` | 日简单收益率：`close / delay(close, 1) - 1` |
-//! | `cap` | `Float64` | 总市值 |
-//! | `adv{d}` | `Float64` | 过去 d 日日均成交额；d 取 5、10、15、20、30、40、50、60、81、120、150、180 |
-//! | `IndClass` | `String` | 行业分类代码，用于行业中性化 |
+//! | `returns` | `Float64` | 复权收盘价的日简单收益率 |
+//! | `market_cap` | `Float64` | 总市值（公式中的 `cap`） |
+//! | `industry_l1/l2/l3` | `String` | 行业分类（公式中的 `IndClass`） |
+//!
+//! 价格类字段使用一致的复权口径，`volume`、`amount`、`market_cap` 不复权。
+//! `vwap` 缺失时保持空值，不在因子层静默用 `(high + low + close) / 3` 代替。
 
 use polars::prelude::*;
 

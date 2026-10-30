@@ -6,12 +6,14 @@ pub mod alpha101;
 
 use polars::prelude::*;
 
+use crate::data::schema::PanelColumn;
+
 use self::alpha101::{alpha001, alpha003};
 
 pub struct FactorSpec {
     pub name: &'static str,
     /// 计算所需的面板列；缺列时运行入口直接报错，避免 schema 漂移。
-    pub required_columns: &'static [&'static str],
+    pub required_columns: &'static [PanelColumn],
     pub compute: fn(LazyFrame) -> PolarsResult<LazyFrame>,
     /// 对 signal_date/symbol_id/market/value 四列结果的可选校验。
     pub check: Option<fn(&DataFrame) -> PolarsResult<()>>,
@@ -19,14 +21,14 @@ pub struct FactorSpec {
 
 pub const ALPHA001: FactorSpec = FactorSpec {
     name: "alpha001",
-    required_columns: &["close", "returns"],
+    required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha001,
     check: None,
 };
 
 pub const ALPHA003: FactorSpec = FactorSpec {
     name: "alpha003",
-    required_columns: &["open", "volume"],
+    required_columns: &[PanelColumn::Open, PanelColumn::Volume],
     compute: alpha003,
     check: Some(check_correlation_range),
 };

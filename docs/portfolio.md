@@ -120,7 +120,7 @@ cargo test --release rebalance_large_universe --lib -- --ignored --nocapture
 风控查询的数据库回归可使用现有 `config.local.toml` 执行，只读数据库：
 
 ```sh
-cargo test --release common::stock_risk_query::tests --lib -- --ignored --nocapture
+cargo test --release sources::gildata::risk::tests --lib -- --ignored --nocapture
 ```
 
 检查普通股票风控，以及科创板 ST 实施、摘帽、状态升级、两种查询入口一致性和回测面板屏蔽。旧回测结果仍使用旧风控口径，需要重新回测后再评价因子表现。

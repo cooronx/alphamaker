@@ -2,7 +2,9 @@ use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use mysql::{params, prelude::Queryable};
 
-use super::types::Market;
+use crate::domain::Market;
+
+use super::market::to_juyuan;
 
 /// 返回指定市场在 [start, end] 内的交易日，按日期升序排列。
 /// 非交易日不返回；范围内无交易日时返回空列表；start > end 时返回错误。
@@ -18,7 +20,7 @@ pub fn query_trading_days(
          WHERE SecuMarket = :market AND IfTradingDay = 1
            AND TradingDate >= :start AND TradingDate < DATE_ADD(:end, INTERVAL 1 DAY)
          ORDER BY TradingDate",
-        params! { "market" => market.to_juyuan(), "start" => start, "end" => end },
+        params! { "market" => to_juyuan(market), "start" => start, "end" => end },
     )
     .with_context(|| format!("failed to query {market:?} trading days for {start}..{end}"))?
     .map(|row| Ok(mysql::from_row_opt(row?)?))
