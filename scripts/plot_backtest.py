@@ -128,7 +128,16 @@ def date_axis(ax, dates, ylabel, percent=False):
 
 
 def legend(ax, columns=3):
-    ax.legend(loc="lower left", bbox_to_anchor=(0, 1.01), ncol=columns, borderaxespad=0)
+    labels = ax.legend(loc="lower left", bbox_to_anchor=(0, 1.01), ncol=columns, borderaxespad=0)
+    fig = ax.figure
+    fig.canvas.draw()
+    renderer = fig.canvas.get_renderer()
+    header_bottom = min(text.get_window_extent(renderer).y0 for text in fig.texts)
+    overlap = labels.get_window_extent(renderer).y1 + fig.dpi / 9 - header_bottom
+    if overlap > 0:
+        position = ax.get_position()
+        ax.set_position([position.x0, position.y0, position.width,
+                         position.height - overlap / fig.bbox.height])
 
 
 def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):

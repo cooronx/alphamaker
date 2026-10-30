@@ -1,5 +1,6 @@
 use polars::prelude::*;
-use prismalpha::factors::alpha101::{alpha001, alpha003};
+use prismalpha::factors;
+use prismalpha::factors::alpha101::{alpha001, alpha003, alpha006};
 
 #[test]
 fn alpha001_matches_hand_calculated_windows_and_cross_section() -> PolarsResult<()> {
@@ -198,5 +199,129 @@ fn alpha003_ranks_cross_sections_before_correlating_each_security() -> PolarsRes
     }
     let prefix = alpha003(input.lazy().filter(day.clone().lt(lit(10))))?.collect()?;
     assert!(prefix.equals_missing(&output.lazy().filter(day.lt(lit(10))).collect()?));
+    Ok(())
+}
+
+#[test]
+fn alpha006_is_negative_of_each_security_correlation() -> PolarsResult<()> {
+    let mut dates = Vec::new();
+    let mut symbols = Vec::new();
+    let mut opens = Vec::new();
+    let mut volumes = Vec::new();
+    for day in 0..10 {
+        dates.extend([day, day]);
+        symbols.extend(["000001", "000002"]);
+        opens.extend([day as f64 + 1.0, 10.0 - day as f64]);
+        volumes.extend([day as f64 + 1.0, day as f64 + 1.0]);
+    }
+    let input = df!(
+        "date" => dates, "symbol_id" => symbols, "market" => ["SH"; 20],
+        "instrument_type" => [1u32; 20], "open" => opens, "volume" => volumes
+    )?
+    .lazy()
+    .with_column(col("date").cast(DataType::Date));
+    let output = alpha006(input)?.collect()?;
+    let last = output
+        .clone()
+        .lazy()
+        .filter(col("date").cast(DataType::Int32).eq(lit(9)))
+        .sort(["symbol_id"], Default::default())
+        .collect()?;
+    let values = last.column("alpha006")?.f64()?;
+    assert!((values.get(0).unwrap() + 1.0).abs() < 1e-12);
+    assert!((values.get(1).unwrap() - 1.0).abs() < 1e-12);
+    let warmup = output
+        .lazy()
+        .filter(col("date").cast(DataType::Int32).lt(lit(9)))
+        .collect()?;
+    assert_eq!(warmup.column("alpha006")?.null_count(), warmup.height());
+    Ok(())
+}
+
+#[test]
+fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
+    const DAYS: usize = 260;
+    let securities = [
+        ("000001", "SH", 1),
+        ("000002", "SH", 1),
+        ("000003", "SZ", 1),
+        ("000004", "SZ", 2),
+        ("000005", "BJ", 1),
+    ];
+    let mut dates = Vec::new();
+    let mut symbols = Vec::new();
+    let mut markets = Vec::new();
+    let mut kinds = Vec::new();
+    let mut opens = Vec::new();
+    let mut highs = Vec::new();
+    let mut lows = Vec::new();
+    let mut closes = Vec::new();
+    let mut volumes = Vec::new();
+    let mut amounts = Vec::new();
+    let mut vwaps = Vec::new();
+    let mut returns = Vec::new();
+    // 逆序输入，覆盖 prepare 的排序；数据保持非恒定，避免所有因子都因常数截面为空。
+    for day in (0..DAYS).rev() {
+        for (i, &(symbol, market, kind)) in securities.iter().enumerate() {
+            let base = 10.0 + ((i * 3 + day * 5) % 11) as f64 * 0.5 + day as f64 * 0.01;
+            let volume = 1_000.0
+                + day as f64 * 3.0
+                + i as f64 * 17.0
+                + ((day * 5 + i * 7) % 13) as f64 * 20.0;
+            let close = base + 0.2 + ((day * 3 + i * 5) % 11) as f64 * 0.05;
+            dates.push(day as i32);
+            symbols.push(symbol);
+            markets.push(market);
+            kinds.push(kind);
+            opens.push(base);
+            highs.push(base + 0.5);
+            lows.push(base - 0.5);
+            closes.push(close);
+            volumes.push(volume);
+            amounts.push(close * volume);
+            vwaps.push((base + 0.5 + base - 0.5 + close) / 3.0);
+            returns.push(((day + i) % 7) as f64 / 1_000.0 - 0.002);
+        }
+    }
+    let input = df!(
+        "date" => dates,
+        "symbol_id" => symbols,
+        "market" => markets,
+        "instrument_type" => kinds,
+        "open" => opens,
+        "high" => highs,
+        "low" => lows,
+        "close" => closes,
+        "volume" => volumes,
+        "amount" => amounts,
+        "vwap" => vwaps,
+        "returns" => returns,
+    )?
+    .lazy()
+    .with_column(col("date").cast(DataType::Date));
+
+    for &name in factors::names() {
+        let spec = factors::lookup(name).unwrap();
+        let output = (spec.compute)(input.clone())?.collect()?;
+        assert_eq!(output.height(), DAYS * securities.len(), "{name}");
+        assert_eq!(output.width(), 5, "{name}");
+        assert_eq!(
+            output
+                .get_column_names()
+                .iter()
+                .map(|name| name.as_str())
+                .collect::<Vec<_>>(),
+            ["date", "symbol_id", "market", "instrument_type", name],
+        );
+        assert!(
+            output
+                .column(name)?
+                .f64()?
+                .iter()
+                .flatten()
+                .any(f64::is_finite),
+            "{name} produced no finite values"
+        );
+    }
     Ok(())
 }

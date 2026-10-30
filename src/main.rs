@@ -28,7 +28,7 @@ struct BacktestArgs {
     /// 数据库连接与回测参数共用的 TOML；命令行参数覆盖回测配置
     #[arg(long, default_value = "config.local.toml")]
     config: PathBuf,
-    /// 因子名，例如 alpha003
+    /// 因子名，例如 alpha001；当前支持 alpha001–alpha020
     #[arg(long)]
     factor: Option<String>,
     /// 信号区间起点，含当天

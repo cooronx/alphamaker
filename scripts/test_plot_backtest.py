@@ -39,6 +39,7 @@ def test_calculations():
 
 
 def test_multiple_benchmarks():
+    plot_backtest.configure_style()
     dates = np.array(["2024-01-02", "2024-01-03"], dtype="datetime64[D]")
     daily = {"date": np.tile(dates, 2), "horizon": np.ones(4),
              "quantile": np.repeat([1, 2], 2), "nav": np.array([1., 1.1, 1., 0.9]),
@@ -77,7 +78,25 @@ def test_multiple_benchmarks():
             raise AssertionError("Duplicate benchmark dates must be rejected")
 
 
+def test_legend_leaves_room_for_header():
+    plot_backtest.configure_style()
+    for count in (11, 13):
+        fig, (ax,) = plot_backtest.canvas("各分组净值与基准对比",
+            "因子：alpha003  |  2022-01-04 至 2026-09-24  |  调仓周期：5 个交易日\n"
+            "基准：沪深300、中证500、中证1000（价格指数）  |  手续费：买卖各 0.01%  |  印花税：卖出 0.05%")
+        for i in range(count):
+            ax.plot([0, 1], [1, 1.1], label=f"第{i + 1}组" if i < 10 else ["沪深300", "中证500", "中证1000"][i - 10])
+        plot_backtest.legend(ax, 6)
+        fig.canvas.draw()
+        renderer = fig.canvas.get_renderer()
+        box = ax.get_legend().get_window_extent(renderer)
+        assert not any(box.overlaps(text.get_window_extent(renderer)) for text in fig.texts), "图例与标题说明重叠"
+        assert fig.bbox.contains(box.x0, box.y0) and fig.bbox.contains(box.x1, box.y1)
+        plt.close(fig)
+
+
 if __name__ == "__main__":
     test_calculations()
     test_multiple_benchmarks()
+    test_legend_leaves_room_for_header()
     print("Plot calculation checks passed")
