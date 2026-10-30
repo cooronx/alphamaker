@@ -4,8 +4,7 @@
 
 use polars::prelude::*;
 
-/// 面板列。`ALL` 是完整的 schema 目录；尚未由面板构建器产出的列标记为可选，
-/// 等对应数据接入后再提升为必需列。
+/// 面板列。`required` 表示面板构建器必须产出；`ExcludedSt` 在 ST 屏蔽阶段补齐。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PanelColumn {
     Date,
@@ -103,18 +102,20 @@ impl PanelColumn {
             Self::SymbolId | Self::Market => (DataType::String, false, true),
             Self::InstrumentType => (DataType::UInt32, false, true),
             Self::Open
+            | Self::High
+            | Self::Low
             | Self::Close
             | Self::Volume
+            | Self::Amount
+            | Self::Vwap
             | Self::Returns
             | Self::AdjustedOpen
             | Self::AdjustedClose
-            | Self::ExecutionOpen => (DataType::Float64, true, true),
+            | Self::ExecutionOpen
+            | Self::MarketCap => (DataType::Float64, true, true),
             Self::CanBuy | Self::CanSell => (DataType::Boolean, false, true),
-            Self::High | Self::Low | Self::Amount | Self::Vwap | Self::MarketCap => {
-                (DataType::Float64, true, false)
-            }
             Self::IndustryL1 | Self::IndustryL2 | Self::IndustryL3 => {
-                (DataType::String, true, false)
+                (DataType::String, true, true)
             }
             Self::ExcludedSt => (DataType::Boolean, false, false),
         };
@@ -192,14 +193,22 @@ mod tests {
             "market" => ["XSHE"],
             "instrument_type" => [1u32],
             "open" => [Some(10.0)],
+            "high" => [Some(10.0)],
+            "low" => [Some(10.0)],
             "close" => [Some(10.0)],
             "volume" => [Some(100.0)],
+            "amount" => [Some(1000.0)],
+            "vwap" => [Some(10.0)],
             "adjusted_open" => [Some(10.0)],
             "adjusted_close" => [Some(10.0)],
             "execution_open" => [Some(10.0)],
             "can_buy" => [true],
             "can_sell" => [true],
             "returns" => [Some(0.0)],
+            "market_cap" => [Some(1_000_000.0)],
+            "industry_l1" => [Some("银行")],
+            "industry_l2" => [Some("银行")],
+            "industry_l3" => [Some("国有银行")],
         )
     }
 

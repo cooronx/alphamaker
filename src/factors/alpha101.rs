@@ -23,7 +23,10 @@
 //! | `market_cap` | `Float64` | 总市值（公式中的 `cap`） |
 //! | `industry_l1/l2/l3` | `String` | 行业分类（公式中的 `IndClass`） |
 //!
-//! 价格类字段使用一致的复权口径，`volume`、`amount`、`market_cap` 不复权。
+//! 价格类字段（`open`、`high`、`low`、`close`、`vwap`）当前为未复权行情；
+//! `returns` 由复权收盘价派生。面板同时保留 `adjusted_open`/`adjusted_close`
+//! 供标签与执行使用。因子若需要价格水平的复权序列，应显式使用 adjusted 列，
+//! 不能把未复权价格和复权收益混用。`volume`、`amount`、`market_cap` 不复权。
 //! `vwap` 缺失时保持空值，不在因子层静默用 `(high + low + close) / 3` 代替。
 
 use polars::prelude::*;

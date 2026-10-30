@@ -55,11 +55,22 @@ struct RunStats {
     star_factor_rows: usize,
 }
 
+fn factor_spec(config: &ResearchConfig) -> Result<&'static factors::FactorSpec> {
+    factors::lookup(&config.factor).with_context(|| {
+        format!(
+            "unknown factor: {} (available: {})",
+            config.factor,
+            factors::names().join(", ")
+        )
+    })
+}
+
 /// 从数据库加载并完成一次运行；结果留在内存，由调用方决定是否 write。
 pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<RunResult> {
+    let spec = factor_spec(config)?;
     let started = Instant::now();
     eprintln!("[backtest] Loading market data...");
-    let loaded = loader::load(config, db)
+    let loaded = loader::load(config, db, spec.required_columns)
         .await
         .context("failed to load research data")?;
     let source_rows = loaded.quotes.len();
@@ -72,6 +83,8 @@ pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Run
         loaded.calendar.as_slice(),
         loaded.quotes,
         loaded.adjustments,
+        loaded.market_caps,
+        loaded.industries,
     )
     .context("failed to build research panel")?;
     eprintln!(
@@ -104,13 +117,7 @@ pub fn run(
     benchmark: &[DailyQuote],
 ) -> Result<RunResult> {
     config.validate()?;
-    let spec = factors::lookup(&config.factor).with_context(|| {
-        format!(
-            "unknown factor: {} (available: {})",
-            config.factor,
-            factors::names().join(", ")
-        )
-    })?;
+    let spec = factor_spec(config)?;
     for &column in spec.required_columns {
         schema::ensure_column(panel, column).with_context(|| {
             format!(
@@ -474,7 +481,8 @@ mod tests {
                 });
             }
         }
-        let (panel, stats) = panel::build(&calendar, bars, Vec::new()).unwrap();
+        let (panel, stats) =
+            panel::build(&calendar, bars, Vec::new(), Vec::new(), Vec::new()).unwrap();
         assert_eq!(stats.securities, securities);
         panel
     }

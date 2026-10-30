@@ -3,7 +3,9 @@ use std::collections::{BTreeMap, HashMap};
 use chrono::NaiveDate;
 use polars::prelude::*;
 
-use crate::domain::{AdjustmentEvent, DailyQuote, SecurityId, StEvent};
+use crate::domain::{
+    AdjustmentEvent, DailyQuote, IndustryMembership, MarketCap, SecurityId, StEvent,
+};
 
 use super::schema::{self, MASKABLE_FACTOR_INPUTS, PanelColumn};
 
@@ -16,11 +18,14 @@ pub struct PanelStats {
 
 /// 把日线铺到完整交易日历上；缺失行情保留空行，不跳过停牌日。
 /// close 仅在自身为正时写入；open/volume/adjusted_open 需要开高低收量同时有效。
+/// high/low/amount/vwap 从行情保留；market_cap/industry_* 按日期对齐参考数据。
 /// returns 为复权收盘价的日频简单收益率，首日为空。
 pub fn build(
     calendar: &[NaiveDate],
     quotes: Vec<DailyQuote>,
     events: Vec<AdjustmentEvent>,
+    market_caps: Vec<MarketCap>,
+    industries: Vec<IndustryMembership>,
 ) -> PolarsResult<(DataFrame, PanelStats)> {
     polars_ensure!(
         !calendar.is_empty() && calendar.windows(2).all(|window| window[0] < window[1]),
@@ -44,6 +49,23 @@ pub fn build(
         );
         records.push((event.ex_date, event.cumulative_factor));
     }
+    let mut market_caps_by_security: HashMap<SecurityId, HashMap<NaiveDate, f64>> = HashMap::new();
+    for market_cap in market_caps {
+        market_caps_by_security
+            .entry(market_cap.security)
+            .or_default()
+            .insert(market_cap.date, market_cap.total);
+    }
+    let mut industries_by_security: HashMap<SecurityId, Vec<IndustryMembership>> = HashMap::new();
+    for industry in industries {
+        industries_by_security
+            .entry(industry.security.clone())
+            .or_default()
+            .push(industry);
+    }
+    for history in industries_by_security.values_mut() {
+        history.sort_by_key(|membership| membership.as_of);
+    }
     let mut securities_by_id: BTreeMap<SecurityId, Vec<DailyQuote>> = BTreeMap::new();
     let mut off_calendar = 0;
     for quote in quotes {
@@ -62,13 +84,21 @@ pub fn build(
     let mut markets = Vec::new();
     let mut instrument_types = Vec::new();
     let mut opens = Vec::new();
+    let mut highs = Vec::new();
+    let mut lows = Vec::new();
     let mut volumes = Vec::new();
+    let mut amounts = Vec::new();
+    let mut vwaps = Vec::new();
     let mut closes = Vec::new();
     let mut adjusted_opens = Vec::new();
     let mut adjusted_closes = Vec::new();
     let mut execution_opens = Vec::new();
     let mut can_buy = Vec::new();
     let mut can_sell = Vec::new();
+    let mut market_cap_values = Vec::new();
+    let mut industry_l1 = Vec::new();
+    let mut industry_l2 = Vec::new();
+    let mut industry_l3 = Vec::new();
     let mut without_events = 0;
     for (security, rows) in securities_by_id {
         let events = adjustments.get(&security).map(Vec::as_slice).unwrap_or(&[]);
@@ -78,6 +108,10 @@ pub fn build(
         let anchor = adjustment(events, calendar[0]);
         let mut prices = vec![None; calendar.len()];
         let mut volume = vec![None; calendar.len()];
+        let mut high_values = vec![None; calendar.len()];
+        let mut low_values = vec![None; calendar.len()];
+        let mut amount_values = vec![None; calendar.len()];
+        let mut vwap_values = vec![None; calendar.len()];
         let mut adjusted_open = vec![None; calendar.len()];
         let mut close_prices = vec![None; calendar.len()];
         let mut adjusted_close = vec![None; calendar.len()];
@@ -97,6 +131,12 @@ pub fn build(
             let open = row.open.filter(|value| value.is_finite() && *value > 0.0);
             let close = row.close.filter(|value| value.is_finite() && *value > 0.0);
             let volume_value = row.volume.filter(|value| value.is_finite() && *value > 0.0);
+            high_values[i] = row.high.filter(|value| value.is_finite() && *value > 0.0);
+            low_values[i] = row.low.filter(|value| value.is_finite() && *value > 0.0);
+            amount_values[i] = row
+                .amount
+                .filter(|value| value.is_finite() && *value >= 0.0);
+            vwap_values[i] = derived_vwap(&row);
             // 成交价独立于当天收盘价；零成交量日视为停牌。
             if let (Some(open), Some(_)) = (open, volume_value) {
                 execution_open[i] = Some(open * adjustment(events, row.date) / anchor);
@@ -119,27 +159,49 @@ pub fn build(
                 adjusted_close[i] = Some(close * adjustment(events, row.date) / anchor);
             }
         }
+        let market_caps = market_caps_by_security.get(&security);
+        let industry_history = industries_by_security.get(&security);
         for (i, &day) in calendar.iter().enumerate() {
             days.push(day);
             symbols.push(security.code.clone());
             markets.push(security.market.code());
             instrument_types.push(security.instrument_type as u32);
             opens.push(prices[i]);
+            highs.push(high_values[i]);
+            lows.push(low_values[i]);
             volumes.push(volume[i]);
+            amounts.push(amount_values[i]);
+            vwaps.push(vwap_values[i]);
             closes.push(close_prices[i]);
             adjusted_opens.push(adjusted_open[i]);
             adjusted_closes.push(adjusted_close[i]);
             execution_opens.push(execution_open[i]);
             can_buy.push(buy[i]);
             can_sell.push(sell[i]);
+            market_cap_values.push(
+                market_caps
+                    .and_then(|caps| caps.get(&day))
+                    .copied()
+                    .filter(|value| value.is_finite() && *value > 0.0),
+            );
+            let industry = industry_history
+                .map(Vec::as_slice)
+                .and_then(|history| industry_at(history, day));
+            industry_l1.push(industry.and_then(|membership| membership.level1.clone()));
+            industry_l2.push(industry.and_then(|membership| membership.level2.clone()));
+            industry_l3.push(industry.and_then(|membership| membership.level3.clone()));
         }
     }
     let panel = df!(
         "date" => days, "symbol_id" => symbols, "market" => markets,
         "instrument_type" => instrument_types, "open" => opens,
-        "volume" => volumes, "close" => closes,
+        "high" => highs, "low" => lows, "close" => closes,
+        "volume" => volumes, "amount" => amounts, "vwap" => vwaps,
         "adjusted_open" => adjusted_opens, "adjusted_close" => adjusted_closes,
         "execution_open" => execution_opens, "can_buy" => can_buy, "can_sell" => can_sell,
+        "market_cap" => market_cap_values,
+        "industry_l1" => industry_l1, "industry_l2" => industry_l2,
+        "industry_l3" => industry_l3,
     )?
     .lazy()
     .with_column(
@@ -231,6 +293,29 @@ pub(crate) fn eligible() -> Expr {
     col(PanelColumn::Open.name()).is_not_null()
 }
 
+fn derived_vwap(quote: &DailyQuote) -> Option<f64> {
+    let valid = |value: f64| value.is_finite() && value > 0.0;
+    quote.vwap.filter(|value| valid(*value)).or_else(|| {
+        let amount = quote.amount?;
+        let volume = quote.volume?;
+        (amount.is_finite() && amount >= 0.0 && volume.is_finite() && volume > 0.0)
+            .then_some(amount / volume)
+            .filter(|value| valid(*value))
+    })
+}
+
+/// 取不晚于当天的最近一条行业归属；最新记录被取消时不再回退到旧记录。
+fn industry_at(history: &[IndustryMembership], day: NaiveDate) -> Option<&IndustryMembership> {
+    let latest = history
+        .iter()
+        .rev()
+        .find(|membership| membership.as_of <= day)?;
+    latest
+        .valid_to
+        .is_none_or(|valid_to| day < valid_to)
+        .then_some(latest)
+}
+
 fn adjustment(events: &[(NaiveDate, f64)], day: NaiveDate) -> f64 {
     let index = events.partition_point(|&(date, _)| date <= day);
     if index == 0 { 1.0 } else { events[index - 1].1 }
@@ -240,7 +325,10 @@ fn adjustment(events: &[(NaiveDate, f64)], day: NaiveDate) -> f64 {
 mod tests {
     use super::*;
     use crate::{
-        domain::{DailyQuote, InstrumentType, Market, SecurityId, StEvent, TradingLimits},
+        domain::{
+            DailyQuote, IndustryMembership, IndustryScheme, InstrumentType, Market, MarketCap,
+            SecurityId, StEvent, TradingLimits,
+        },
         research::{during, labels::labels},
     };
 
@@ -375,7 +463,7 @@ mod tests {
             ex_date: days[2],
             cumulative_factor: 2.0,
         }];
-        let (data, stats) = build(&days, bars, events)?;
+        let (data, stats) = build(&days, bars, events, Vec::new(), Vec::new())?;
         assert_eq!(stats.securities, 1);
         assert_eq!(data.column("open")?.f64()?.get(2), Some(7.0));
         assert_eq!(data.column("adjusted_open")?.f64()?.get(2), Some(14.0));
@@ -420,7 +508,7 @@ mod tests {
                 bar
             })
             .collect();
-        let (frame, _) = build(&days, bars, vec![])?;
+        let (frame, _) = build(&days, bars, vec![], Vec::new(), Vec::new())?;
         assert_eq!(frame.column("execution_open")?.f64()?.get(0), Some(10.0));
         assert_eq!(frame.column("adjusted_close")?.f64()?.get(0), None);
         assert_eq!(frame.column("can_buy")?.bool()?.get(1), Some(false));
@@ -430,6 +518,104 @@ mod tests {
         assert_eq!(frame.column("execution_open")?.f64()?.get(3), None);
         assert_eq!(frame.column("can_buy")?.bool()?.get(3), Some(false));
         assert_eq!(frame.column("can_sell")?.bool()?.get(3), Some(false));
+        Ok(())
+    }
+
+    #[test]
+    fn panel_carries_alpha_inputs_and_aligns_reference_data() -> PolarsResult<()> {
+        let days = [2, 3, 6].map(|day| date(2025, 1, day));
+        let security = stock("000001");
+        let quotes = vec![
+            DailyQuote {
+                security: security.clone(),
+                date: days[0],
+                open: Some(10.0),
+                high: Some(11.0),
+                low: Some(9.0),
+                close: Some(10.5),
+                volume: Some(100.0),
+                amount: Some(1050.0),
+                vwap: None,
+                limits: TradingLimits::default(),
+            },
+            DailyQuote {
+                security: security.clone(),
+                date: days[1],
+                open: Some(11.0),
+                high: Some(12.0),
+                low: Some(10.0),
+                close: Some(11.5),
+                volume: Some(200.0),
+                amount: Some(2040.0),
+                vwap: Some(10.1),
+                limits: TradingLimits::default(),
+            },
+            DailyQuote {
+                security: security.clone(),
+                date: days[2],
+                open: Some(12.0),
+                high: Some(13.0),
+                low: Some(11.0),
+                close: Some(12.5),
+                volume: Some(300.0),
+                amount: Some(3750.0),
+                vwap: None,
+                limits: TradingLimits::default(),
+            },
+        ];
+        let market_caps = vec![
+            MarketCap {
+                security: security.clone(),
+                date: days[0],
+                total: 1_000.0,
+            },
+            MarketCap {
+                security: security.clone(),
+                date: days[1],
+                total: 2_000.0,
+            },
+        ];
+        let industries = vec![
+            IndustryMembership {
+                security: security.clone(),
+                as_of: days[0],
+                valid_to: Some(days[1]),
+                scheme: IndustryScheme::Shenwan,
+                level1: Some("A".into()),
+                level2: Some("A1".into()),
+                level3: Some("A11".into()),
+            },
+            IndustryMembership {
+                security: security.clone(),
+                as_of: days[1],
+                valid_to: None,
+                scheme: IndustryScheme::Shenwan,
+                level1: Some("B".into()),
+                level2: Some("B1".into()),
+                level3: Some("B11".into()),
+            },
+            IndustryMembership {
+                security,
+                as_of: days[2],
+                valid_to: Some(days[2]),
+                scheme: IndustryScheme::Shenwan,
+                level1: Some("C".into()),
+                level2: Some("C1".into()),
+                level3: Some("C11".into()),
+            },
+        ];
+        let (panel, _) = build(&days, quotes, Vec::new(), market_caps, industries)?;
+        assert_eq!(panel.column("high")?.f64()?.get(0), Some(11.0));
+        assert_eq!(panel.column("low")?.f64()?.get(1), Some(10.0));
+        assert_eq!(panel.column("amount")?.f64()?.get(2), Some(3750.0));
+        assert!((panel.column("vwap")?.f64()?.get(0).unwrap() - 10.5).abs() < 1e-12);
+        assert_eq!(panel.column("vwap")?.f64()?.get(1), Some(10.1));
+        assert!((panel.column("vwap")?.f64()?.get(2).unwrap() - 12.5).abs() < 1e-12);
+        assert_eq!(panel.column("market_cap")?.f64()?.get(0), Some(1_000.0));
+        assert_eq!(panel.column("market_cap")?.f64()?.get(2), None);
+        assert_eq!(panel.column("industry_l1")?.str()?.get(0), Some("A"));
+        assert_eq!(panel.column("industry_l1")?.str()?.get(1), Some("B"));
+        assert_eq!(panel.column("industry_l1")?.str()?.get(2), None);
         Ok(())
     }
 

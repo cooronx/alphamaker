@@ -32,6 +32,44 @@ WHERE {stock_universe}
 ORDER BY sm.SecuCode, sm.SecuMarket
 "#;
 
+const HISTORY_SQL: &str = r#"
+SELECT sm.SecuCode AS symbol_id, sm.SecuMarket AS market,
+       DATE(i.InfoPublDate) AS effective_date,
+       DATE(i.InfoPublDate) AS published_date,
+       i.FirstIndustryCode, i.SecondIndustryCode, i.ThirdIndustryCode,
+       DATE(i.CancelDate) AS cancel_date, i.ID AS record_id
+FROM secumain sm
+JOIN lc_exgindustry i ON i.CompanyCode = sm.CompanyCode
+WHERE sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90, 18)
+  AND sm.ListedSector <> 7
+  AND i.Standard = 38
+  AND i.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
+UNION ALL
+SELECT sm.SecuCode, sm.SecuMarket,
+       DATE(k.EffectiveDate), DATE(k.InfoPublDate),
+       k.FirstIndustryCode, k.SecondIndustryCode, k.ThirdIndustryCode,
+       DATE(k.CancelDate), k.ID
+FROM secumain sm
+JOIN lc_stibexgindustry k ON k.CompanyCode = sm.CompanyCode
+WHERE sm.SecuCategory = 1 AND sm.SecuMarket = 83 AND sm.ListedSector = 7
+  AND k.Standard = 38
+  AND k.EffectiveDate < DATE_ADD(:end, INTERVAL 1 DAY)
+  AND k.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
+ORDER BY 1, 2, 3, 4, 9
+"#;
+
+type IndustryHistoryRow = (
+    String,
+    i32,
+    Option<NaiveDate>,
+    Option<NaiveDate>,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    Option<NaiveDate>,
+    i64,
+);
+
 /// 返回指定日结束时的申万行业归属，每个证券一条，按代码、市场排序。
 /// 采用与股票风险查询相同的历史上市范围；没有有效行业记录的股票不返回。
 /// Standard 固定为 38，映射为 `IndustryScheme::Shenwan`；不筛当前
@@ -59,6 +97,7 @@ pub fn query_stock_industries(
             Ok(IndustryMembership {
                 security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
                 as_of: date,
+                valid_to: None,
                 scheme: IndustryScheme::Shenwan,
                 level1,
                 level2,
@@ -67,6 +106,49 @@ pub fn query_stock_industries(
         })
         .collect::<Result<_>>()
         .context("failed to decode stock industries")
+}
+
+/// 读取截至 end 的申万行业变更历史，按证券、生效日期排序。
+/// 每条记录描述从 `as_of` 起生效的行业归属；`valid_to` 为源数据的取消日。
+/// 普通股票以 InfoPublDate 作为生效日；科创板取 EffectiveDate 与 InfoPublDate
+/// 的较晚者，避免在公告前使用行业分类。
+pub fn query_stock_industry_history(
+    conn: &mut impl Queryable,
+    end: NaiveDate,
+) -> Result<Vec<IndustryMembership>> {
+    let sentinel = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
+    conn.exec_iter(HISTORY_SQL, params! { "end" => end })
+        .context("failed to query stock industry history")?
+        .map(|row| {
+            let (
+                symbol_id,
+                market,
+                effective_date,
+                published_date,
+                level1,
+                level2,
+                level3,
+                cancel_date,
+                _record_id,
+            ): IndustryHistoryRow = mysql::from_row_opt(row?)?;
+            let effective_date = effective_date
+                .with_context(|| format!("missing industry effective date: {symbol_id}"))?;
+            let published_date = published_date
+                .with_context(|| format!("missing industry publication date: {symbol_id}"))?;
+            let market = from_juyuan(market)
+                .with_context(|| format!("unknown Juyuan market code: {market}"))?;
+            Ok(IndustryMembership {
+                security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
+                as_of: effective_date.max(published_date),
+                valid_to: cancel_date.filter(|date| *date > sentinel),
+                scheme: IndustryScheme::Shenwan,
+                level1,
+                level2,
+                level3,
+            })
+        })
+        .collect::<Result<_>>()
+        .context("failed to decode stock industry history")
 }
 
 #[cfg(test)]

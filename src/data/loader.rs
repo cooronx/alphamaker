@@ -1,14 +1,20 @@
 use anyhow::{Context, Result, ensure};
 
 use crate::domain::{
-    AdjustmentEvent, DailyQuote, InstrumentType, Market, SecurityId, StEvent, TradingCalendar,
+    AdjustmentEvent, DailyQuote, IndustryMembership, InstrumentType, Market, MarketCap, SecurityId,
+    StEvent, TradingCalendar,
 };
 use crate::research::config::ResearchConfig;
 use crate::sources::{
     config::DatabaseConfig,
     cquote::{query_index_daily, query_stock_daily, query_stock_symbols},
-    gildata::{query_adjusting_factors, query_stock_st_history, query_trading_days},
+    gildata::{
+        query_adjusting_factors, query_stock_industry_history, query_stock_market_caps,
+        query_stock_st_history, query_trading_days,
+    },
 };
+
+use super::schema::PanelColumn;
 
 /// 原始数据加载结果，尚未按交易日历铺开。
 pub struct LoadedData {
@@ -17,10 +23,17 @@ pub struct LoadedData {
     pub adjustments: Vec<AdjustmentEvent>,
     pub st_events: Vec<StEvent>,
     pub benchmark: Vec<DailyQuote>,
+    pub market_caps: Vec<MarketCap>,
+    pub industries: Vec<IndustryMembership>,
 }
 
 /// 通过数据源适配器加载日历、复权事件、ST 历史和日线；不读取本地行情文件。
-pub async fn load(config: &ResearchConfig, db: &DatabaseConfig) -> Result<LoadedData> {
+/// `required_columns` 决定是否加载可选的市值/行业数据。
+pub async fn load(
+    config: &ResearchConfig,
+    db: &DatabaseConfig,
+    required_columns: &[PanelColumn],
+) -> Result<LoadedData> {
     config.validate()?;
     let start = config.warmup_start();
     let end = config.label_data_end();
@@ -37,6 +50,25 @@ pub async fn load(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Loaded
     let adjustments = query_adjusting_factors(&mut conn, end)?;
     eprintln!("[data] Loading ST history...");
     let st_events = query_stock_st_history(&mut conn, end)?;
+    let needs_market_cap = required_columns.contains(&PanelColumn::MarketCap);
+    let needs_industry = required_columns.iter().any(|column| {
+        matches!(
+            column,
+            PanelColumn::IndustryL1 | PanelColumn::IndustryL2 | PanelColumn::IndustryL3
+        )
+    });
+    let market_caps = if needs_market_cap {
+        eprintln!("[data] Loading market caps...");
+        query_stock_market_caps(&mut conn, start, end)?
+    } else {
+        Vec::new()
+    };
+    let industries = if needs_industry {
+        eprintln!("[data] Loading industry history...");
+        query_stock_industry_history(&mut conn, end)?
+    } else {
+        Vec::new()
+    };
     drop(conn);
     let client = db.cquote_client();
     let prefixes = config.universe.active_prefixes();
@@ -73,5 +105,7 @@ pub async fn load(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Loaded
         adjustments,
         st_events,
         benchmark,
+        market_caps,
+        industries,
     })
 }
