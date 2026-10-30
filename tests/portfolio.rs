@@ -317,3 +317,47 @@ fn empty_groups_blocked_buys_and_invalid_inputs_are_explicit() -> Result<()> {
     assert!(error.to_string().contains("missing benchmark close"));
     Ok(())
 }
+
+#[test]
+fn multiple_benchmarks_keep_independent_nav_and_primary_summary() -> Result<()> {
+    let (config, prices, input, mut bars) = fixture(3)?;
+    let original = bars.clone();
+    for (code, close) in [("000905", 110.0), ("000852", 90.0)] {
+        bars.extend(original.iter().cloned().map(|mut bar| {
+            bar.security.code = code.into();
+            bar.close = Some(close);
+            bar
+        }));
+    }
+    let output = portfolio::run(&config, &prices, &input, &bars)?;
+    assert_eq!(output.benchmark.height(), 9);
+    for (code, expected) in [
+        ("000300.XSHG", 1.0),
+        ("000905.XSHG", 1.1),
+        ("000852.XSHG", 0.9),
+    ] {
+        let series = output
+            .benchmark
+            .clone()
+            .lazy()
+            .filter(col("benchmark").eq(lit(code)))
+            .collect()?;
+        near(series.column("nav")?.f64()?.get(0).unwrap(), 1.0);
+        near(series.column("nav")?.f64()?.get(1).unwrap(), expected);
+        near(
+            series.column("daily_return")?.f64()?.get(1).unwrap(),
+            expected - 1.0,
+        );
+    }
+    for value in output
+        .summary
+        .column("benchmark_return")?
+        .f64()?
+        .into_no_null_iter()
+    {
+        near(value, 0.0);
+    }
+    bars.pop();
+    assert!(portfolio::run(&config, &prices, &input, &bars).is_err());
+    Ok(())
+}

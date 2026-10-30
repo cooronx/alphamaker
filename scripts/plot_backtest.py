@@ -138,25 +138,25 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     if not len(quantiles):
         raise ValueError(f"缺少 {horizon} 日调仓组合数据")
     portfolios = [select(part, quantile=q) for q in quantiles]
-    dates = benchmark["date"]
-    if len(np.unique(dates)) != len(dates) or len(np.unique(benchmark["benchmark"])) != 1:
-        raise ValueError("benchmark_daily.csv 必须仅含一个基准，且日期不可重复")
-    for portfolio in portfolios:
-        if not np.array_equal(portfolio["date"], dates):
-            raise ValueError(f"{horizon} 日周期：组合与基准日期必须完全一致")
-    nav = np.column_stack([p["nav"] for p in portfolios] + [benchmark["nav"]])
-    returns = np.column_stack([p["daily_return"] for p in portfolios] + [benchmark["daily_return"]])
+    dates = portfolios[0]["date"]
+    benchmark_codes = list(dict.fromkeys(benchmark["benchmark"]))
+    benchmarks = [select(benchmark, benchmark=code) for code in benchmark_codes]
+    for series in portfolios + benchmarks:
+        if len(np.unique(series["date"])) != len(series["date"]) or not np.array_equal(series["date"], dates):
+            raise ValueError(f"{horizon} 日周期：各组合及各基准日期必须唯一且完全一致")
+    nav = np.column_stack([p["nav"] for p in portfolios + benchmarks])
+    returns = np.column_stack([p["daily_return"] for p in portfolios + benchmarks])
     if (nav <= 0).any():
         raise ValueError("相对净值与回撤图要求净值大于零")
     if not np.allclose(nav[1:] / nav[:-1] - 1, returns[1:], rtol=1e-7, atol=1e-10):
         raise ValueError("每日收益与净值变化不一致")
-    benchmark_code = benchmark["benchmark"][0]
-    benchmark_name = {"000300.XSHG": "沪深300"}.get(benchmark_code, benchmark_code)
-    names = [f"第{q:g}组" for q in quantiles] + [benchmark_name]
+    benchmark_names = {"000300.XSHG": "沪深300", "000905.XSHG": "中证500", "000852.XSHG": "中证1000"}
+    names = [f"第{q:g}组" for q in quantiles] + [benchmark_names.get(code, code) for code in benchmark_codes]
     edges = list(dict.fromkeys([0, len(quantiles) - 1]))
+    benchmark_indices = list(range(len(quantiles), len(names)))
     colors = [plt.get_cmap("cividis")(v) for v in np.linspace(0.15, 0.8, len(quantiles))]
     colors[0], colors[-1] = BLUE, ORANGE
-    colors.append(GRAY)
+    colors.extend(plt.get_cmap("tab10")(i + 2) for i in range(len(benchmarks)))
     fee = metadata.get("portfolio_fee_rate")
     fee_label = f"买卖各 {float(fee):.2%}" if fee is not None else "未记录"
     stamp_tax = metadata.get("portfolio_sell_stamp_tax_rate")
@@ -167,14 +167,14 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     else:
         tax_label = "未记录"
     context = (f"因子：{metadata.get('factor', root.name)}  |  {dates[0]} 至 {dates[-1]}  |  调仓周期：{horizon} 个交易日\n"
-               f"基准：{names[-1]}（价格指数）  |  手续费：{fee_label}  |  印花税：{tax_label}")
+               f"基准：{'、'.join(names[len(quantiles):])}（价格指数）  |  手续费：{fee_label}  |  印花税：{tax_label}")
     factor_context = context.replace(f"调仓周期：{horizon} 个交易日", f"未来收益期限：{horizon} 个交易日")
     portfolio_note = f"历史模拟，组合净值已扣回测记录的交易费用，基准不扣费。第1组因子值最低，第{quantiles[-1]:g}组最高。"
 
     fig, axes = canvas("组合净值与回撤", context, 2, 8, [2.2, 1])
     drawdowns = nav / np.maximum.accumulate(nav, axis=0) - 1
-    for i in edges + [len(quantiles)]:
-        style = "--" if i == len(quantiles) else "-"
+    for i in edges + benchmark_indices:
+        style = "--" if i in benchmark_indices else "-"
         axes[0].plot(dates, nav[:, i], style, color=colors[i], label=names[i])
         axes[1].plot(dates, drawdowns[:, i], style, color=colors[i])
     if log_nav:
@@ -187,21 +187,22 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     fig, (ax,) = canvas("各分组净值与基准对比", context)
     for i, name in enumerate(names):
         ax.plot(dates, nav[:, i], color=colors[i], label=name,
-                linestyle="--" if i == len(quantiles) else "-",
-                linewidth=2 if i in edges + [len(quantiles)] else 1,
-                alpha=1 if i in edges + [len(quantiles)] else 0.65)
+                linestyle="--" if i in benchmark_indices else "-",
+                linewidth=2 if i in edges + benchmark_indices else 1,
+                alpha=1 if i in edges + benchmark_indices else 0.65)
     if log_nav:
         ax.set_yscale("log")
     date_axis(ax, dates, "净值（对数坐标）" if log_nav else "净值")
     legend(ax, 6)
     finish(fig, output, "02_quantile_nav", portfolio_note, dpi)
 
-    fig, (ax,) = canvas("相对基准净值", context)
-    for i in edges:
-        ax.plot(dates, nav[:, i] / nav[:, -1], color=colors[i], label=names[i])
-    ax.axhline(1, color=GRAY, linewidth=1, linestyle="--")
-    date_axis(ax, dates, "相对净值")
-    legend(ax)
+    fig, axes = canvas("相对基准净值", context, len(benchmarks), max(7, 3 + 3 * len(benchmarks)))
+    for ax, j in zip(axes, benchmark_indices):
+        for i in edges:
+            ax.plot(dates, nav[:, i] / nav[:, j], color=colors[i], label=f"{names[i]} / {names[j]}")
+        ax.axhline(1, color=GRAY, linewidth=1, linestyle="--")
+        date_axis(ax, dates, "相对净值")
+        legend(ax)
     finish(fig, output, "03_relative_nav",
            "相对净值 = 组合净值 ÷ 基准净值。大于 1 表示累计表现优于基准；虚线为比较基线 1。", dpi)
 
@@ -230,9 +231,9 @@ def plot_horizon(root, output, tables, metadata, horizon, log_nav, dpi):
     order = np.argsort(group["quantile"])
     values = group["mean_return"][order]
     fig, (ax,) = canvas("各分组平均未来收益", factor_context)
-    bars = ax.bar(np.arange(len(quantiles)), values, color=colors[:-1], width=0.66)
+    bars = ax.bar(np.arange(len(quantiles)), values, color=colors[:len(quantiles)], width=0.66)
     ax.bar_label(bars, labels=[f"{v:.2%}" if np.isfinite(v) else "无数据" for v in values], padding=5, fontsize=9)
-    ax.set_xticks(np.arange(len(quantiles)), names[:-1])
+    ax.set_xticks(np.arange(len(quantiles)), names[:len(quantiles)])
     ax.set_ylabel(f"未来 {horizon} 日平均收益")
     ax.yaxis.set_major_formatter(PercentFormatter(1))
     ax.axhline(0, color=GRAY, linewidth=0.8)

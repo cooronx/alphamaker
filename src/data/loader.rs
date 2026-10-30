@@ -97,8 +97,21 @@ pub async fn load(
         );
     }
     eprintln!("[data] Loading benchmark... ");
-    let benchmark_id = SecurityId::parse_with_type(&config.benchmark, InstrumentType::Index)?;
-    let benchmark = query_index_daily(&client, &[benchmark_id], config.start, config.end).await?;
+    let mut benchmark_codes = vec![config.benchmark.as_str(), "000905.XSHG", "000852.XSHG"];
+    benchmark_codes.sort_unstable();
+    benchmark_codes.dedup();
+    let benchmark_ids = benchmark_codes
+        .iter()
+        .map(|code| SecurityId::parse_with_type(code, InstrumentType::Index))
+        .collect::<Result<Vec<_>>>()?;
+    let benchmark = query_index_daily(&client, &benchmark_ids, config.start, config.end).await?;
+    for security in &benchmark_ids {
+        ensure!(
+            benchmark.iter().any(|bar| &bar.security == security),
+            "missing benchmark data for {}",
+            security.full_code()
+        );
+    }
     Ok(LoadedData {
         calendar,
         quotes,

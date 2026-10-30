@@ -135,7 +135,7 @@ pub fn run(
         dates.len() > lag,
         "portfolio period must contain more than lag trading days"
     );
-    let benchmark_nav = benchmark_nav(config, &dates, benchmark)?;
+    let primary_benchmark_nav = benchmark_nav(config, &config.benchmark, &dates, benchmark)?;
 
     let assigned = assign_quantiles(input)?;
     let symbols = assigned.column("symbol_id")?.str()?;
@@ -228,7 +228,10 @@ pub fn run(
                 });
                 previous_nav = nav;
             }
-            summaries.push(summary(&daily[begin..], *benchmark_nav.last().unwrap())?);
+            summaries.push(summary(
+                &daily[begin..],
+                *primary_benchmark_nav.last().unwrap(),
+            )?);
         }
         eprintln!(
             "[portfolio] {horizon}-day portfolios finished in {:.1}s",
@@ -254,13 +257,29 @@ pub fn run(
         "stale_price_count" => daily.iter().map(|r| r.stale_price_count).collect::<Vec<_>>()
     )?
     .sort(["date", "horizon", "quantile"], Default::default())?;
-    let returns: Vec<_> = benchmark_nav
-        .iter()
-        .enumerate()
-        .map(|(i, nav)| nav / if i == 0 { 1.0 } else { benchmark_nav[i - 1] } - 1.0)
-        .collect();
-    let benchmark = df!("date" => dates, "benchmark" => vec![config.benchmark.as_str(); benchmark_nav.len()],
-        "daily_return" => returns, "nav" => benchmark_nav)?;
+    let mut benchmark_codes = vec![config.benchmark.clone()];
+    for bar in benchmark {
+        ensure!(
+            bar.security.instrument_type == InstrumentType::Index,
+            "unexpected benchmark instrument"
+        );
+        let code = bar.security.full_code();
+        if !benchmark_codes.contains(&code) {
+            benchmark_codes.push(code);
+        }
+    }
+    let mut benchmark_output = DataFrame::default();
+    for code in benchmark_codes {
+        let nav = benchmark_nav(config, &code, &dates, benchmark)?;
+        let returns: Vec<_> = nav
+            .iter()
+            .enumerate()
+            .map(|(i, value)| value / if i == 0 { 1.0 } else { nav[i - 1] } - 1.0)
+            .collect();
+        benchmark_output.vstack_mut(&df!("date" => dates.clone(),
+            "benchmark" => vec![code.as_str(); nav.len()], "daily_return" => returns, "nav" => nav)?)?;
+    }
+    let benchmark = benchmark_output;
     let rebalance = df!(
         "date" => rebalances.iter().map(|r| r.date).collect::<Vec<_>>(),
         "signal_date" => rebalances.iter().map(|r| r.signal_date).collect::<Vec<_>>(),
@@ -432,18 +451,13 @@ fn rebalance<'a>(
 
 fn benchmark_nav(
     config: &ResearchConfig,
+    code: &str,
     dates: &[NaiveDate],
     bars: &[DailyQuote],
 ) -> Result<Vec<f64>> {
-    let benchmark = SecurityId::parse_with_type(&config.benchmark, InstrumentType::Index)?;
+    let benchmark = SecurityId::parse_with_type(code, InstrumentType::Index)?;
     let mut quotes = BTreeMap::new();
-    for bar in bars {
-        ensure!(
-            bar.security.instrument_type == InstrumentType::Index
-                && bar.security.code == benchmark.code
-                && bar.security.market == benchmark.market,
-            "unexpected benchmark instrument"
-        );
+    for bar in bars.iter().filter(|bar| bar.security == benchmark) {
         ensure!(
             quotes.insert(bar.date, bar).is_none(),
             "duplicate benchmark date {}",
