@@ -1,0 +1,33 @@
+# 所有相对路径均相对于本配置文件；运行前按实际数据覆盖修改日期。
+[dataset]
+snapshot_dir = "../.data/portfolio_maker/snapshot"
+cache_dir = "../.data/portfolio_maker/dataset"
+database_config = "../config.local.toml"
+factors = [
+  "alpha001", "alpha002", "alpha003", "alpha004", "alpha005",
+  "alpha006", "alpha007", "alpha008", "alpha009", "alpha010",
+  "alpha011", "alpha012", "alpha013", "alpha014", "alpha015",
+  "alpha016", "alpha017", "alpha018", "alpha019", "alpha020",
+]
+
+[training]
+output_dir = "../.data/portfolio_maker/run_5d"
+test_start = "2024-07-01"
+test_end = "2026-09-26"
+train_months = 24
+valid_months = 6
+test_months = 3
+num_boost_round = 1000
+early_stopping_rounds = 50
+num_threads = 8
+
+[lightgbm]
+learning_rate = 0.03
+num_leaves = 31
+min_data_in_leaf = 200
+feature_fraction = 0.8
+bagging_fraction = 0.8
+bagging_freq = 1
+lambda_l2 = 10.0
+max_bin = 63
+seed = 42
