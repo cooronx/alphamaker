@@ -27,6 +27,28 @@ cargo run --release -- backtest --factor alpha001 --fee-rate 0.0001 \
   --output-dir .data/backtests/alpha001_2024
 ```
 
+回测完成后写入 ClickHouse 因子库：
+
+```sh
+cargo run --release -- backtest --save
+```
+
+`--save` 使用独立的 `[ckdb_factor]` 连接，写入 `factordb.factor_meta` 和
+`factordb.factor_data`；数据库和表由 `init.sql` 创建。`factor_id` 为 ClickHouse
+`UUID`，新因子由 `generateUUIDv4()` 生成，同名因子复用已有 id。`factor_data.symbol`
+保存带市场后缀的完整代码（例如 `000001.XSHE`），只写入有限因子值，空值不写入。
+入库的是行业中性化前的原始因子值，因此 `--industry-neutralization` 不会改变写入内容。
+未配置 `[ckdb_factor]` 时普通回测仍可运行，只有 `--save` 会报错。
+
+```toml
+[ckdb_factor]
+host = "localhost"
+http_port = 8123
+dbname = "factordb"
+username = "default"
+pass = ""
+```
+
 `config.local.toml` 包含连接口令，继续由 Git 忽略。
 
 行业中性在原始因子计算及校验后、IC 和分组前执行，使用信号日有效股票池中有限因子值的申万行业均值。行业来自已有历史行业面板，缺失或空行业的因子值置空；股票池分母保持不变，覆盖率体现损失，`data_audit.txt` 记录 `industry_missing_factor_rows`。单股票行业去均值后为零。不额外标准化，也不约束组合行业权重。普通股票历史行业以公告日生效，科创板取生效日与公告日较晚者；不保证供应商历史回填数据的实际入库时间。

@@ -8,7 +8,10 @@ use serde::Deserialize;
 #[derive(Deserialize)]
 pub struct DatabaseConfig {
     db_gildata: GildataConfig,
-    ckdb_cquote: CquoteConfig,
+    ckdb_cquote: CkdbConfig,
+    /// 因子库；仅 `backtest --save` 需要，普通回测可以省略。
+    #[serde(default)]
+    ckdb_factor: Option<CkdbConfig>,
 }
 
 #[derive(Deserialize)]
@@ -21,7 +24,7 @@ struct GildataConfig {
 }
 
 #[derive(Deserialize)]
-struct CquoteConfig {
+struct CkdbConfig {
     host: String,
     http_port: u16,
     dbname: String,
@@ -57,6 +60,15 @@ impl DatabaseConfig {
                 .all(|value| !value.trim().is_empty()),
             "invalid database host, name or port"
         );
+        if let Some(factor) = &config.ckdb_factor {
+            ensure!(
+                factor.http_port != 0
+                    && [&factor.host, &factor.dbname, &factor.username]
+                        .iter()
+                        .all(|value| !value.trim().is_empty()),
+                "invalid [ckdb_factor] host, name or port"
+            );
+        }
         Ok(config)
     }
 
@@ -74,7 +86,19 @@ impl DatabaseConfig {
 
     /// clickhouse Rust 客户端使用 HTTP；原生协议 port 保留给其他客户端。
     pub fn cquote_client(&self) -> clickhouse::Client {
-        let config = &self.ckdb_cquote;
+        Self::ck_client(&self.ckdb_cquote)
+    }
+
+    /// 因子库客户端；只有显式配置 `[ckdb_factor]` 时可用。
+    pub fn factor_client(&self) -> Result<clickhouse::Client> {
+        let config = self
+            .ckdb_factor
+            .as_ref()
+            .context("missing [ckdb_factor] config required by --save")?;
+        Ok(Self::ck_client(config))
+    }
+
+    fn ck_client(config: &CkdbConfig) -> clickhouse::Client {
         clickhouse::Client::default()
             .with_url(format!("http://{}:{}", config.host, config.http_port))
             .with_database(&config.dbname)
@@ -107,6 +131,7 @@ pass = 'private'
         let config = DatabaseConfig::parse(text).unwrap();
         assert_eq!(config.db_gildata.pass, "a$b+c(d)*e=f");
         assert_eq!(config.ckdb_cquote.http_port, 8123);
+        assert!(config.factor_client().is_err());
         for bad in [
             text.replace("3306", "0"),
             text.replace("8123", "70000"),
@@ -123,6 +148,52 @@ pass = 'private'
             ] {
                 assert!(!rendered.contains("private") && !rendered.contains("a$b"));
             }
+        }
+    }
+
+    #[test]
+    fn factor_connection_is_optional_and_validated_when_present() {
+        let base = r#"
+[db_gildata]
+host = "localhost"
+port = 3306
+database = "gildata"
+name = "test"
+pass = "test"
+[ckdb_cquote]
+host = "localhost"
+http_port = 8123
+dbname = "cquote"
+username = "test"
+pass = "test"
+"#;
+        assert!(
+            DatabaseConfig::parse(base)
+                .unwrap()
+                .factor_client()
+                .is_err()
+        );
+        let text = format!(
+            r#"{base}
+[ckdb_factor]
+host = "localhost"
+http_port = 8123
+dbname = "factordb"
+username = "default"
+pass = ""
+"#
+        );
+        assert!(
+            DatabaseConfig::parse(&text)
+                .unwrap()
+                .factor_client()
+                .is_ok()
+        );
+        for bad in [
+            text.replace("factordb", " "),
+            text.replace("username = \"default\"", "username = \" \""),
+        ] {
+            assert!(DatabaseConfig::parse(&bad).is_err());
         }
     }
 }

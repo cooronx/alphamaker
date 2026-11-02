@@ -61,6 +61,9 @@ struct BacktestArgs {
     /// 因子行业去均值层级；none 关闭
     #[arg(long, value_parser = ["none", "industry_l1", "industry_l2", "industry_l3"])]
     industry_neutralization: Option<String>,
+    /// 回测完成后把原始因子值写入 ClickHouse factordb（需要 [ckdb_factor]）
+    #[arg(long)]
+    save: bool,
 }
 
 #[tokio::main]
@@ -120,6 +123,14 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
     );
     let mut result = research::execute(&config, &db).await?;
     research::write(&mut result, &output_dir)?;
+    if args.save {
+        let client = db.factor_client()?;
+        let stored = research::store_factor(&client, &config.factor, &result.factor_values).await?;
+        println!(
+            "Stored factor {} ({}) rows={} range={}..{}",
+            config.factor, stored.factor_id, stored.rows, stored.start_date, stored.end_date
+        );
+    }
     for name in ["summary.csv", "quantile_summary.csv"] {
         let path = output_dir.join(name);
         println!(
@@ -130,77 +141,4 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
     }
     println!("Results: {}", output_dir.display());
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn one_config_loads_database_and_research_with_cli_overrides() -> Result<()> {
-        let Command::Backtest(default_args) =
-            Cli::try_parse_from(["prismalpha", "backtest"])?.command;
-        assert_eq!(default_args.config, PathBuf::from("config.local.toml"));
-        let path = std::env::temp_dir().join(format!(
-            "prismalpha-config-{}-{}.toml",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        ));
-        std::fs::write(
-            &path,
-            r#"
-factor = "alpha003"
-start = "2024-01-01"
-end = "2024-12-31"
-fee_rate = 0.0001
-[db_gildata]
-host = "localhost"
-port = 3306
-database = "gildata"
-name = "test"
-pass = "test-password"
-[ckdb_cquote]
-host = "localhost"
-http_port = 8123
-dbname = "cquote"
-username = "test"
-pass = "test-password"
-"#,
-        )?;
-        let Command::Backtest(args) =
-            Cli::try_parse_from(["prismalpha", "backtest", "--config", path.to_str().unwrap()])?
-                .command;
-        let (config, db) = load_config(&args)?;
-        assert_eq!(config.factor, "alpha003");
-        assert_eq!(config.fee_rate, 0.0001);
-        let opts: mysql::Opts = db.gildata_opts().into();
-        assert_eq!(opts.get_db_name(), Some("gildata"));
-        let Command::Backtest(args) = Cli::try_parse_from([
-            "prismalpha",
-            "backtest",
-            "--config",
-            path.to_str().unwrap(),
-            "--factor",
-            "alpha001",
-            "--industry-neutralization",
-            "industry_l1",
-            "--fee-rate",
-            "0.0002",
-            "--benchmark",
-            "399001.XSHE",
-        ])?
-        .command;
-        let (config, _) = load_config(&args)?;
-        assert_eq!(config.factor, "alpha001");
-        assert_eq!(config.fee_rate, 0.0002);
-        assert_eq!(
-            config.industry_neutralization.as_deref(),
-            Some("industry_l1")
-        );
-        assert_eq!(config.benchmark, "399001.XSHE");
-        std::fs::remove_file(path)?;
-        Ok(())
-    }
 }

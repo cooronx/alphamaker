@@ -528,6 +528,7 @@ dependencies = [
  "tokio",
  "tracing",
  "url",
+ "uuid",
 ]
 
 [[package]]
@@ -2565,6 +2566,7 @@ dependencies = [
  "serde",
  "tokio",
  "toml",
+ "uuid",
 ]
 
 [[package]]

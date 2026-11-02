@@ -46,6 +46,8 @@ pub struct RunResult {
     pub yearly_summary: Option<DataFrame>,
     pub st_exclusions: DataFrame,
     pub audit: String,
+    /// 行业中性化前的原始因子值；供 `--save` 写入因子库，不写入 CSV。
+    pub factor_values: DataFrame,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -168,7 +170,12 @@ pub fn run(
     if let Some(check) = spec.check {
         check(&factor_frame)?;
     }
-    
+
+    // 入库保留行业中性化前的原始因子值；只有开启中性化时才多留一份。
+    let raw_factor_values = config
+        .industry_neutralization
+        .as_ref()
+        .map(|_| factor_frame.clone());
     // 因子的市值中性化
     let mut industry_missing_factor_rows = 0;
     if let Some(column) = &config.industry_neutralization {
@@ -274,6 +281,8 @@ pub fn run(
             industry_missing_factor_rows,
         },
     )?;
+    let FactorBacktestInput { factor_values, .. } = input;
+    let factor_values = raw_factor_values.unwrap_or(factor_values);
     Ok(RunResult {
         overall,
         portfolio,
@@ -281,6 +290,7 @@ pub fn run(
         yearly_summary,
         st_exclusions,
         audit,
+        factor_values,
     })
 }
 

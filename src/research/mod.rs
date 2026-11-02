@@ -6,9 +6,11 @@ pub mod config;
 pub mod labels;
 pub mod portfolio;
 pub mod runner;
+pub mod store;
 
 pub use config::{ResearchConfig, UniversePolicy};
 pub use runner::{RunResult, SourceStats, YearlyRun, execute, run, write};
+pub use store::{StoreStats, store_factor};
 
 use chrono::NaiveDate;
 use polars::prelude::*;
