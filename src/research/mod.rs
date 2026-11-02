@@ -9,7 +9,10 @@ pub mod runner;
 pub mod store;
 
 pub use config::{ResearchConfig, UniversePolicy};
-pub use runner::{RunResult, SourceStats, YearlyRun, execute, run, write};
+pub use runner::{
+    PreparedBatch, RunResult, SourceStats, YearlyRun, execute, prepare_batch, run, write,
+    write_batch_failures, write_batch_summary,
+};
 pub use store::{StoreStats, store_factor};
 
 use chrono::NaiveDate;

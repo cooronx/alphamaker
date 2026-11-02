@@ -17,11 +17,18 @@ pub const DEFAULT_PREFIXES: &[&str] = &[
 /// 所有回测日期统一使用的卖出印花税率，不按历史日期切换。
 pub const SELL_STAMP_TAX_RATE: f64 = 0.0005;
 
-/// 单因子研究的一次运行参数。
+/// 因子回测的运行参数；同一结构既可从 TOML 读取，也可由命令行覆盖。
 #[derive(Debug, Clone, Deserialize)]
 pub struct ResearchConfig {
-    /// alpha101 因子名，例如 alpha003；未知名字在运行时报错。
-    pub factor: String,
+    /// 兼容旧版单因子字段；与 `factors` 同时出现时报错。
+    #[serde(default)]
+    pub factor: Option<String>,
+    /// 具体因子列表；非空时覆盖 `factor_group` 的默认全选。
+    #[serde(default)]
+    pub factors: Vec<String>,
+    /// 因子组名；仅在 `factors` 为空时生效。
+    #[serde(default)]
+    pub factor_group: Option<String>,
     /// 信号区间起点（含）。
     pub start: NaiveDate,
     /// 信号区间终点（含）。
@@ -88,16 +95,38 @@ impl ResearchConfig {
         toml::from_str(text).map_err(|_| anyhow!("invalid research TOML config"))
     }
 
-    pub fn output_dir(&self) -> PathBuf {
+    /// 解析本次要运行的因子；显式 `factors` 优先于 `factor_group`。
+    pub fn resolve_selection(&self) -> Result<crate::factors::ResolvedSelection> {
+        let explicit = match (&self.factor, self.factors.is_empty()) {
+            (Some(factor), true) => vec![factor.clone()],
+            (Some(_), false) => {
+                anyhow::bail!("factor and factors cannot be used together")
+            }
+            (None, false) => self.factors.clone(),
+            (None, true) => Vec::new(),
+        };
+        crate::factors::resolve(self.factor_group.as_deref(), &explicit)
+    }
+
+    /// 结果目录。单因子显式选择保持旧版平铺目录；组和批量选择返回父目录。
+    pub fn output_dir(&self, selection: &crate::factors::ResolvedSelection) -> PathBuf {
         self.output_dir.clone().unwrap_or_else(|| {
             let suffix = self
                 .industry_neutralization
                 .as_ref()
                 .map(|column| format!("_{column}_neutral"))
                 .unwrap_or_default();
+            let label = if selection.uses_batch_layout() {
+                selection.label.as_str()
+            } else {
+                selection
+                    .factors
+                    .first()
+                    .map(|spec| spec.name)
+                    .unwrap_or("all")
+            };
             PathBuf::from(format!(
-                ".data/backtests/{}_{}_{}{suffix}",
-                self.factor,
+                ".data/backtests/{label}_{}_{}{suffix}",
                 self.start.format("%Y%m%d"),
                 self.end.format("%Y%m%d")
             ))
@@ -141,7 +170,23 @@ impl ResearchConfig {
             .is_ok(),
             "benchmark must be a full index code, e.g. 000300.XSHG"
         );
-        ensure!(!self.factor.trim().is_empty(), "factor must not be empty");
+        if let Some(factor) = &self.factor {
+            ensure!(!factor.trim().is_empty(), "factor must not be empty");
+            ensure!(
+                self.factors.is_empty(),
+                "factor and factors cannot be used together"
+            );
+        }
+        ensure!(
+            self.factors.iter().all(|factor| !factor.trim().is_empty()),
+            "factors must not contain empty names"
+        );
+        ensure!(
+            self.factor_group
+                .as_deref()
+                .is_none_or(|group| !group.trim().is_empty()),
+            "factor_group must not be empty"
+        );
         ensure!(self.start <= self.end, "start must not be after end");
         ensure!(self.label_lag >= 1, "label lag must be positive");
         ensure!(
@@ -233,11 +278,50 @@ exclude_st = false
         assert!(!config.universe.exclude_st);
         assert!(config.yearly);
         assert!(config.write_trades);
+        let selection = config.resolve_selection()?;
+        assert_eq!(selection.factor_names(), ["alpha003"]);
         assert_eq!(
-            config.output_dir().to_string_lossy(),
+            config.output_dir(&selection).to_string_lossy(),
             ".data/backtests/alpha003_20100101_20190430_industry_l2_neutral"
         );
         config.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn factor_group_and_explicit_factors_parse() -> Result<()> {
+        let group = ResearchConfig::parse(
+            r#"
+factor_group = "alpha101"
+start = "2025-01-01"
+end = "2025-12-31"
+"#,
+        )?;
+        let selection = group.resolve_selection()?;
+        assert_eq!(selection.group.as_deref(), Some("alpha101"));
+        assert_eq!(selection.factor_names(), crate::factors::names().to_vec());
+        assert_eq!(
+            group.output_dir(&selection).to_string_lossy(),
+            ".data/backtests/alpha101_20250101_20251231"
+        );
+
+        let explicit = ResearchConfig::parse(
+            r#"
+factor_group = "alpha101"
+factors = ["alpha003", "alpha005"]
+start = "2025-01-01"
+end = "2025-12-31"
+"#,
+        )?;
+        let selection = explicit.resolve_selection()?;
+        assert!(selection.group.is_none());
+        assert_eq!(selection.label, "custom_alpha003_alpha005");
+        assert_eq!(selection.factor_names(), ["alpha003", "alpha005"]);
+        assert_eq!(
+            explicit.output_dir(&selection).to_string_lossy(),
+            ".data/backtests/custom_alpha003_alpha005_20250101_20251231"
+        );
+        explicit.validate()?;
         Ok(())
     }
 
@@ -261,6 +345,11 @@ end = "2025-12-31"
             DEFAULT_PREFIXES.len()
         );
         assert!(config.universe.exclude_st && config.universe.include_star);
+        let selection = config.resolve_selection()?;
+        assert_eq!(
+            config.output_dir(&selection).to_string_lossy(),
+            ".data/backtests/alpha001_20250101_20251231"
+        );
         config.validate()?;
         Ok(())
     }
@@ -282,11 +371,25 @@ end = "2025-12-31"
 
     #[test]
     fn invalid_configs_are_rejected() {
-        let missing_factor =
-            ResearchConfig::parse("start = \"2025-01-01\"\nend = \"2025-12-31\"\n");
-        let error = missing_factor.unwrap_err();
-        assert_eq!(error.to_string(), "invalid research TOML config");
-        assert_eq!(error.chain().count(), 1);
+        let no_selector =
+            ResearchConfig::parse("start = \"2025-01-01\"\nend = \"2025-12-31\"\n").unwrap();
+        assert_eq!(
+            no_selector.resolve_selection().unwrap().factor_names(),
+            crate::factors::names().to_vec()
+        );
+        assert!(no_selector.validate().is_ok());
+
+        let unknown_factor = ResearchConfig::parse(
+            "factor = \"alpha999\"\nstart = \"2025-01-01\"\nend = \"2025-12-31\"\n",
+        )
+        .unwrap();
+        assert!(unknown_factor.resolve_selection().is_err());
+        let unknown_group = ResearchConfig::parse(
+            "factor_group = \"alpha999\"\nstart = \"2025-01-01\"\nend = \"2025-12-31\"\n",
+        )
+        .unwrap();
+        assert!(unknown_group.resolve_selection().is_err());
+
         let mut config = ResearchConfig::parse(
             "factor = \"alpha003\"\nstart = \"2019-04-30\"\nend = \"2010-01-01\"\n",
         )
@@ -303,6 +406,25 @@ end = "2025-12-31"
             DEFAULT_PREFIXES[..DEFAULT_PREFIXES.len() - 2]
         );
         assert!(config.validate().is_ok());
+
+        config.factor = Some("alpha001".into());
+        config.factors = vec!["alpha003".into()];
+        assert!(config.validate().is_err());
+        assert!(config.resolve_selection().is_err());
+
+        config.factors.clear();
+        config.factor = Some("".into());
+        assert!(config.validate().is_err());
+
+        config.factor = None;
+        config.factors = vec!["".into()];
+        assert!(config.validate().is_err());
+
+        config.factors.clear();
+        config.factor_group = Some("".into());
+        assert!(config.validate().is_err());
+        config.factor_group = None;
+
         for fee in [-0.001, 0.9995, 1.0, f64::NAN, f64::INFINITY] {
             config.fee_rate = fee;
             assert!(config.validate().is_err());

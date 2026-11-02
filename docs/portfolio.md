@@ -61,6 +61,64 @@ pass = ""
 
 命令行可用 `--industry-neutralization industry_l1` 开启，或 `--industry-neutralization none` 关闭。启用时默认结果目录增加 `_industry_l1_neutral` 等后缀；显式 `output_dir` 仍按指定目录写入。省略配置时保留原行为。
 
+## 批量因子与因子组
+
+一次运行可以回测多个因子。因子组定义在代码中（当前为 `alpha101`），配置文件只负责选择：
+
+```toml
+# 可选：运行该组的全部因子
+factor_group = "alpha101"
+
+# 可选：显式列出因子；非空时覆盖 factor_group 的默认全选
+factors = ["alpha003", "alpha005"]
+
+start = "2022-01-01"
+end = "2026-09-26"
+```
+
+解析规则：
+
+- 不写 `factor_group`、也不写 `factors`：运行全部已注册因子。
+- 只写 `factor_group`：运行该组全部因子。
+- 写 `factors`：只运行列出的因子，`factor_group` 只作为默认集合，不限制列表成员。
+- 旧字段 `factor = "alpha003"` 仍可用，等价于单元素 `factors`；不能与 `factors` 同时出现。
+
+命令行可覆盖配置：
+
+```sh
+# 运行 alpha101 组全部因子
+cargo run --release -- backtest --group alpha101
+
+# 只运行组内两个因子；--factor 可重复，也可用逗号分隔
+cargo run --release -- backtest --group alpha101 \
+  --factor alpha003 --factor alpha005
+cargo run --release -- backtest --factor alpha003,alpha005
+```
+
+显式指定单个因子时，输出目录仍与旧版一致，例如
+`.data/backtests/alpha003_20240101_20241231/`，原有画图命令可直接使用。组或
+多因子运行把 `output_dir` 当作父目录，每个因子写入独立子目录：
+
+```text
+.data/backtests/alpha101_20220101_20260926/
+  batch_summary.csv
+  batch_audit.txt
+  batch_failures.csv        # 仅在有因子失败时生成
+  alpha001/
+    summary.csv
+    ic.csv
+    quantile_returns.csv
+    ...
+  alpha003/
+    ...
+```
+
+`batch_summary.csv` 追加 `factor`、`factor_group` 两列，每个因子每个期限一行。
+数据加载、标准面板、ST 屏蔽、股票池和 1/5/10 日收益标签只准备一次，各因子共享；
+因子值、指标和组合模拟仍按因子分别计算。单个因子失败不会中断其余因子，失败原因写入
+`batch_failures.csv`，命令最终返回非零状态。`--save` 在批量模式下逐因子写入
+`factordb`，不会把所有因子值同时留在内存。
+
 ## 计算口径
 
 - `exclude_st=true` 同时读取普通股票的 `lc_specialtrade` 与科创板的 `lc_stibspecialnotice`。科创板采用明确的简称变更、风险实施和撤销事件（`101011/101319/101320/101327/101328`），按变更后的简称恢复历史 ST／*ST 状态，不使用当前证券简称倒推历史。

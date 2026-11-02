@@ -9,7 +9,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate};
 use polars::prelude::{
     ChunkAgg, CsvWriter, DataFrame, DataType, IntoLazy, JoinArgs, JoinType, PolarsResult,
-    SerWriter, UnionArgs, col, concat, lit,
+    SerWriter, UnionArgs, col, concat, df, lit,
 };
 
 use crate::{
@@ -58,21 +58,63 @@ struct RunStats {
     industry_missing_factor_rows: usize,
 }
 
-fn factor_spec(config: &ResearchConfig) -> Result<&'static factors::FactorSpec> {
-    factors::lookup(&config.factor).with_context(|| {
-        format!(
-            "unknown factor: {} (available: {})",
-            config.factor,
-            factors::names().join(", ")
-        )
-    })
+/// 一批因子共享的输入；构建一次后每个因子只重算因子值与组合。
+struct PreparedPanel {
+    masked: DataFrame,
+    universe: DataFrame,
+    forward_returns: DataFrame,
+    st_exclusions: DataFrame,
+    excluded_count: u64,
+    star_securities: usize,
 }
 
-/// 从数据库加载并完成一次运行；结果留在内存，由调用方决定是否 write。
+/// 已完成数据加载和面板准备的一批因子。
+pub struct PreparedBatch {
+    config: ResearchConfig,
+    selection: factors::ResolvedSelection,
+    panel: DataFrame,
+    prepared: PreparedPanel,
+    source: SourceStats,
+    benchmark: Vec<DailyQuote>,
+}
+
+impl PreparedBatch {
+    pub fn selection(&self) -> &factors::ResolvedSelection {
+        &self.selection
+    }
+
+    pub fn factors(&self) -> &[&'static factors::FactorSpec] {
+        &self.selection.factors
+    }
+
+    /// 运行一个属于本批次的因子；结果由调用方立即写盘或入库后释放。
+    pub fn run(&self, spec: &'static factors::FactorSpec) -> Result<RunResult> {
+        run_prepared(
+            &self.config,
+            &self.panel,
+            spec,
+            &self.prepared,
+            &self.source,
+            &self.benchmark,
+        )
+    }
+}
+
+fn single_spec(config: &ResearchConfig) -> Result<&'static factors::FactorSpec> {
+    let selection = config.resolve_selection()?;
+    ensure!(
+        selection.factors.len() == 1,
+        "this entry point runs exactly one factor, got {}; use prepare_batch for a factor selection",
+        selection.factors.len()
+    );
+    Ok(selection.factors[0])
+}
+
+/// 从数据库加载并完成一次单因子运行；结果留在内存，由调用方决定是否 write。
 pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<RunResult> {
-    let spec = factor_spec(config)?;
+    let spec = single_spec(config)?;
     let started = Instant::now();
-    eprintln!("[backtest] Loading market data...");
+    eprintln!("[backtest] Loading market data for {}...", spec.name);
     let loaded = loader::load(config, db, spec.required_columns)
         .await
         .context("failed to load research data")?;
@@ -101,14 +143,78 @@ pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Run
         off_calendar: stats.off_calendar,
         securities_without_events: stats.securities_without_events,
     };
-    run(
-        config,
-        &frame,
-        &loaded.st_events,
-        &source,
-        &loaded.benchmark,
+    let prepared = prepare_panel(config, &frame, &loaded.st_events)?;
+    run_prepared(config, &frame, spec, &prepared, &source, &loaded.benchmark)
+        .with_context(|| format!("failed to run factor {}", spec.name))
+}
+
+/// 为一批因子加载一次数据，并准备共享面板、股票池和收益标签。
+///
+/// 返回的对象只保留共享输入；调用方应逐个运行因子、立即写盘并释放结果。
+pub async fn prepare_batch(config: &ResearchConfig, db: &DatabaseConfig) -> Result<PreparedBatch> {
+    config.validate()?;
+    let selection = config.resolve_selection()?;
+    let mut required_columns = Vec::new();
+    for spec in &selection.factors {
+        for &column in spec.required_columns {
+            if !required_columns.contains(&column) {
+                required_columns.push(column);
+            }
+        }
+    }
+    let started = Instant::now();
+    eprintln!(
+        "[backtest] Loading market data for {} factor(s)...",
+        selection.factors.len()
+    );
+    let loaded = loader::load(config, db, &required_columns)
+        .await
+        .context("failed to load research data")?;
+    let source_rows = loaded.quotes.len();
+    eprintln!(
+        "[backtest] Loaded {source_rows} bars in {:.1}s; building panel...",
+        started.elapsed().as_secs_f64()
+    );
+    let started = Instant::now();
+    let (frame, stats) = panel::build(
+        loaded.calendar.as_slice(),
+        loaded.quotes,
+        loaded.adjustments,
+        loaded.market_caps,
+        loaded.industries,
     )
-    .with_context(|| format!("failed to run factor {}", config.factor))
+    .context("failed to build research panel")?;
+    eprintln!(
+        "[backtest] Built {} panel rows in {:.1}s",
+        frame.height(),
+        started.elapsed().as_secs_f64()
+    );
+    for spec in &selection.factors {
+        for &column in spec.required_columns {
+            schema::ensure_column(&frame, column).with_context(|| {
+                format!(
+                    "factor {} requires panel column {}",
+                    spec.name,
+                    column.name()
+                )
+            })?;
+        }
+    }
+    let source = SourceStats {
+        source_rows,
+        securities: stats.securities,
+        off_calendar: stats.off_calendar,
+        securities_without_events: stats.securities_without_events,
+    };
+    let prepared = prepare_panel(config, &frame, &loaded.st_events)?;
+    Ok(PreparedBatch {
+        config: config.clone(),
+        selection,
+        panel: frame,
+        prepared,
+        source,
+        benchmark: loaded.benchmark,
+    })
 }
 
 /// 在给定面板上运行一个因子；不访问数据库、不写盘。
@@ -120,21 +226,19 @@ pub fn run(
     benchmark: &[DailyQuote],
 ) -> Result<RunResult> {
     config.validate()?;
-    let spec = factor_spec(config)?;
-    for &column in spec.required_columns {
-        schema::ensure_column(panel, column).with_context(|| {
-            format!(
-                "factor {} requires panel column {}",
-                spec.name,
-                column.name()
-            )
-        })?;
-    }
+    let spec = single_spec(config)?;
+    let prepared = prepare_panel(config, panel, st_events)?;
+    run_prepared(config, panel, spec, &prepared, source, benchmark)
+}
+
+/// ST 屏蔽、股票池、收益标签和审计统计只依赖日期/股票池，所有因子共用。
+fn prepare_panel(
+    config: &ResearchConfig,
+    panel: &DataFrame,
+    st_events: &[StEvent],
+) -> Result<PreparedPanel> {
     let started = Instant::now();
-    eprintln!(
-        "[backtest] Applying universe/ST policy and computing {}...",
-        config.factor
-    );
+    eprintln!("[backtest] Applying universe/ST policy...");
     let masked = if config.universe.exclude_st {
         panel::apply_st_mask(panel.clone(), st_events)?
     } else {
@@ -154,39 +258,6 @@ pub fn run(
         ])
         .collect()?;
     ensure!(universe.height() > 0, "empty universe");
-    let mut factor_frame = (spec.compute)(masked.clone().lazy())?
-        .filter(during(
-            schema::PanelColumn::Date.name(),
-            config.start,
-            config.end,
-        ))
-        .select([
-            col(schema::PanelColumn::Date.name()).alias("signal_date"),
-            col(schema::PanelColumn::SymbolId.name()),
-            col(schema::PanelColumn::Market.name()),
-            col(spec.name).alias("value"),
-        ])
-        .collect()?;
-    if let Some(check) = spec.check {
-        check(&factor_frame)?;
-    }
-
-    // 入库保留行业中性化前的原始因子值；只有开启中性化时才多留一份。
-    let raw_factor_values = config
-        .industry_neutralization
-        .as_ref()
-        .map(|_| factor_frame.clone());
-    // 因子的市值中性化
-    let mut industry_missing_factor_rows = 0;
-    if let Some(column) = &config.industry_neutralization {
-        (factor_frame, industry_missing_factor_rows) =
-            neutralize_factor(factor_frame, &masked, column)?;
-    }
-    eprintln!(
-        "[backtest] Factor computed in {:.1}s; building return labels...",
-        started.elapsed().as_secs_f64()
-    );
-    let started = Instant::now();
     let forward_returns = concat(
         PREDICTION_HORIZONS
             .into_iter()
@@ -205,6 +276,7 @@ pub fn run(
         universe.height()
     );
     let st_exclusions = masked
+        .clone()
         .lazy()
         .filter(during(
             schema::PanelColumn::Date.name(),
@@ -237,6 +309,68 @@ pub fn run(
         .filter(|symbol| symbol.starts_with("68"))
         .collect::<HashSet<_>>()
         .len();
+    eprintln!(
+        "[backtest] Shared panel inputs ready in {:.1}s",
+        started.elapsed().as_secs_f64()
+    );
+    Ok(PreparedPanel {
+        masked,
+        universe,
+        forward_returns,
+        st_exclusions,
+        excluded_count,
+        star_securities,
+    })
+}
+
+/// 在共享输入上计算一个因子；不加载数据，不写盘。
+fn run_prepared(
+    config: &ResearchConfig,
+    panel: &DataFrame,
+    spec: &'static factors::FactorSpec,
+    prepared: &PreparedPanel,
+    source: &SourceStats,
+    benchmark: &[DailyQuote],
+) -> Result<RunResult> {
+    config.validate()?;
+    for &column in spec.required_columns {
+        schema::ensure_column(panel, column).with_context(|| {
+            format!(
+                "factor {} requires panel column {}",
+                spec.name,
+                column.name()
+            )
+        })?;
+    }
+    let started = Instant::now();
+    eprintln!("[backtest] Computing {}...", spec.name);
+    let mut factor_frame = (spec.compute)(prepared.masked.clone().lazy())?
+        .filter(during(
+            schema::PanelColumn::Date.name(),
+            config.start,
+            config.end,
+        ))
+        .select([
+            col(schema::PanelColumn::Date.name()).alias("signal_date"),
+            col(schema::PanelColumn::SymbolId.name()),
+            col(schema::PanelColumn::Market.name()),
+            col(spec.name).alias("value"),
+        ])
+        .collect()?;
+    if let Some(check) = spec.check {
+        check(&factor_frame)?;
+    }
+
+    // 入库保留行业中性化前的原始因子值；只有开启中性化时才多留一份。
+    let raw_factor_values = config
+        .industry_neutralization
+        .as_ref()
+        .map(|_| factor_frame.clone());
+    let mut industry_missing_factor_rows = 0;
+    if let Some(column) = &config.industry_neutralization {
+        (factor_frame, industry_missing_factor_rows) =
+            neutralize_factor(factor_frame, &prepared.masked, column)?;
+    }
     let star_factor_rows = factor_frame
         .column(schema::PanelColumn::SymbolId.name())?
         .str()?
@@ -246,9 +380,14 @@ pub fn run(
             symbol.is_some_and(|s| s.starts_with("68")) && value.is_some_and(f64::is_finite)
         })
         .count();
-    let input = FactorBacktestInput::new(factor_frame, forward_returns, universe);
+    let input = FactorBacktestInput::new(
+        factor_frame,
+        prepared.forward_returns.clone(),
+        prepared.universe.clone(),
+    );
     eprintln!(
-        "[backtest] Labels and audit statistics ready in {:.1}s; computing factor metrics...",
+        "[backtest] {} computed in {:.1}s; computing factor metrics...",
+        spec.name,
         started.elapsed().as_secs_f64()
     );
     let started = Instant::now();
@@ -270,13 +409,14 @@ pub fn run(
     };
     let audit = audit_text(
         config,
+        spec.name,
         source,
         panel,
         spec.required_columns,
         &input,
         &RunStats {
-            excluded_count,
-            star_securities,
+            excluded_count: prepared.excluded_count,
+            star_securities: prepared.star_securities,
             star_factor_rows,
             industry_missing_factor_rows,
         },
@@ -288,7 +428,7 @@ pub fn run(
         portfolio,
         yearly,
         yearly_summary,
-        st_exclusions,
+        st_exclusions: prepared.st_exclusions.clone(),
         audit,
         factor_values,
     })
@@ -387,6 +527,7 @@ fn run_yearly(
 
 fn audit_text(
     config: &ResearchConfig,
+    factor_name: &str,
     source: &SourceStats,
     panel: &DataFrame,
     factor_inputs: &[schema::PanelColumn],
@@ -401,7 +542,7 @@ fn audit_text(
     };
     let lines = vec![
         "source=sources adapters (CQuote + Gildata); no local market files".to_owned(),
-        format!("factor={}", config.factor),
+        format!("factor={factor_name}"),
         format!("industry_neutralization={}", config.industry_neutralization.as_deref().unwrap_or("none")),
         format!("industry_missing_factor_rows={}", stats.industry_missing_factor_rows),
         "industry_neutralization_policy=after raw factor check, before IC and quantiles; demean finite eligible factors by signal date and Shenwan industry; missing industry gives null; original universe retained for coverage; no portfolio industry-weight constraint".to_owned(),
@@ -459,6 +600,41 @@ fn audit_text(
         "regression_t_mean=signed mean of valid daily slope t statistics".to_owned(),
     ];
     Ok(lines.join("\n") + "\n")
+}
+
+/// 汇总每个因子每个期限的整体指标；仅保存轻量 summary 表。
+pub fn write_batch_summary(
+    summaries: &[(String, DataFrame)],
+    group: Option<&str>,
+    path: &Path,
+) -> Result<()> {
+    if summaries.is_empty() {
+        return Ok(());
+    }
+    let group = group.unwrap_or("");
+    let frames = summaries
+        .iter()
+        .map(|(factor, summary)| {
+            summary.clone().lazy().with_columns([
+                lit(factor.as_str()).alias("factor"),
+                lit(group).alias("factor_group"),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let mut combined = concat(frames, UnionArgs::default())?.collect()?;
+    write_csv(&mut combined, path)
+}
+
+/// 批量运行中失败的因子；没有失败时不生成文件。
+pub fn write_batch_failures(failures: &[(String, String)], path: &Path) -> Result<()> {
+    if failures.is_empty() {
+        return Ok(());
+    }
+    let mut frame = df!(
+        "factor" => failures.iter().map(|(factor, _)| factor.as_str()).collect::<Vec<_>>(),
+        "error" => failures.iter().map(|(_, error)| error.as_str()).collect::<Vec<_>>(),
+    )?;
+    write_csv(&mut frame, path)
 }
 
 /// 落盘：因子统计、四张组合表、ST 排除表和审计文本；yearly 额外输出逐年因子统计。
@@ -574,7 +750,9 @@ mod tests {
         let days = 40;
         let panel = sample_panel(3, days);
         let config = ResearchConfig {
-            factor: "alpha003".into(),
+            factor: Some("alpha003".into()),
+            factors: Vec::new(),
+            factor_group: None,
             start: date(2025, 1, 12),
             end: date(2025, 1, 29),
             warmup_months: 2,
@@ -743,10 +921,99 @@ mod tests {
     }
 
     #[test]
+    fn prepared_panel_runs_multiple_factors() -> Result<()> {
+        let days = 40;
+        let panel = sample_panel(3, days);
+        let config = ResearchConfig {
+            factor: None,
+            factors: Vec::new(),
+            factor_group: None,
+            start: date(2025, 1, 12),
+            end: date(2025, 1, 29),
+            warmup_months: 2,
+            label_months: 1,
+            label_lag: 1,
+            universe: UniversePolicy::default(),
+            yearly: false,
+            write_trades: false,
+            output_dir: None,
+            benchmark: super::super::config::default_benchmark(),
+            fee_rate: 0.0,
+            industry_neutralization: None,
+        };
+        let source = SourceStats {
+            source_rows: 3 * days,
+            securities: 3,
+            off_calendar: 0,
+            securities_without_events: 3,
+        };
+        let benchmark: Vec<_> = (0..days)
+            .map(|i| DailyQuote {
+                security: SecurityId::new("000300", Market::Shanghai, InstrumentType::Index),
+                date: date(2025, 1, 1) + chrono::Duration::days(i as i64),
+                open: Some(100.0),
+                close: Some(100.0),
+                high: Some(100.0),
+                low: Some(100.0),
+                volume: Some(1.0),
+                amount: Some(100.0),
+                vwap: None,
+                limits: TradingLimits::default(),
+            })
+            .collect();
+        let prepared = prepare_panel(&config, &panel, &[])?;
+        for name in ["alpha001", "alpha003"] {
+            let spec = factors::lookup(name).unwrap();
+            let result = run_prepared(&config, &panel, spec, &prepared, &source, &benchmark)?;
+            assert!(result.audit.contains(&format!("factor={name}")));
+            assert_eq!(result.overall.summary.height(), 3);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn batch_summary_and_failures_include_factor_names() -> Result<()> {
+        let summary = df!(
+            "horizon" => [1u32, 5, 10],
+            "rank_ic_mean" => [Some(0.1), Some(0.2), Some(0.3)],
+        )?;
+        let dir = std::env::temp_dir().join(format!(
+            "prismalpha-batch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir)?;
+        let summary_path = dir.join("batch_summary.csv");
+        write_batch_summary(
+            &[("alpha001".to_owned(), summary)],
+            Some("alpha101"),
+            &summary_path,
+        )?;
+        let text = fs::read_to_string(&summary_path)?;
+        assert!(text.contains("alpha001"));
+        assert!(text.contains("alpha101"));
+
+        let failures_path = dir.join("batch_failures.csv");
+        write_batch_failures(
+            &[("alpha002".to_owned(), "boom".to_owned())],
+            &failures_path,
+        )?;
+        let text = fs::read_to_string(&failures_path)?;
+        assert!(text.contains("alpha002"));
+        assert!(text.contains("boom"));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn unknown_factor_is_rejected() {
         let panel = sample_panel(1, 15);
         let config = ResearchConfig {
-            factor: "alpha999".into(),
+            factor: Some("alpha999".into()),
+            factors: Vec::new(),
+            factor_group: None,
             start: date(2025, 1, 2),
             end: date(2025, 1, 10),
             warmup_months: 2,

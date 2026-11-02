@@ -1,4 +1,4 @@
-//! prismalpha 命令行：按 ResearchConfig 运行单因子回测。
+//! prismalpha 命令行：按 ResearchConfig 运行单因子或批量因子回测。
 
 use std::path::PathBuf;
 
@@ -6,6 +6,7 @@ use anyhow::{Context, Result};
 use chrono::NaiveDate;
 use clap::{Args, Parser, Subcommand};
 use prismalpha::{
+    factors::ResolvedSelection,
     research::{self, ResearchConfig},
     sources::config::DatabaseConfig,
 };
@@ -19,7 +20,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
-    /// 运行单因子回测并写出结果目录
+    /// 运行因子回测并写出结果目录
     Backtest(BacktestArgs),
 }
 
@@ -28,16 +29,19 @@ struct BacktestArgs {
     /// 数据库连接与回测参数共用的 TOML；命令行参数覆盖回测配置
     #[arg(long, default_value = "config.local.toml")]
     config: PathBuf,
-    /// 因子名，例如 alpha001；当前支持 alpha001–alpha020
+    /// 因子组名，例如 alpha101；未指定具体因子时运行组内全部因子
     #[arg(long)]
-    factor: Option<String>,
+    group: Option<String>,
+    /// 因子名，例如 alpha001；可重复或用逗号分隔，指定后覆盖 group 的默认全选
+    #[arg(long, value_delimiter = ',')]
+    factor: Vec<String>,
     /// 信号区间起点，含当天
     #[arg(long)]
     start: Option<NaiveDate>,
     /// 信号区间终点，含当天
     #[arg(long)]
     end: Option<NaiveDate>,
-    /// 结果目录；缺省为 .data/backtests/{factor}_{start}_{end}
+    /// 结果目录；单因子缺省为 .data/backtests/{factor}_{start}_{end}，批量时作为父目录
     #[arg(long)]
     output_dir: Option<PathBuf>,
     /// 信号日到建仓日的交易日数
@@ -77,10 +81,19 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig)> {
+fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig, ResolvedSelection)> {
     let mut config = ResearchConfig::load(&args.config)?;
-    if let Some(factor) = &args.factor {
-        config.factor = factor.clone();
+    if !args.factor.is_empty() {
+        config.factor = None;
+        config.factors = args.factor.clone();
+        if let Some(group) = &args.group {
+            config.factor_group = Some(group.clone());
+        }
+    } else if let Some(group) = &args.group {
+        // CLI 指定组时覆盖配置文件里的单因子/因子列表。
+        config.factor = None;
+        config.factors.clear();
+        config.factor_group = Some(group.clone());
     }
     if let Some(start) = args.start {
         config.start = start;
@@ -116,35 +129,142 @@ fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig)> 
         config.industry_neutralization = (column != "none").then(|| column.clone());
     }
     config.validate()?;
+    let selection = config.resolve_selection()?;
     let db = DatabaseConfig::load(&args.config)?;
-    Ok((config, db))
+    Ok((config, db, selection))
 }
 
 async fn backtest(args: BacktestArgs) -> Result<()> {
-    let (config, db) = load_config(&args)?;
-    let output_dir = config.output_dir();
+    let (config, db, selection) = load_config(&args)?;
+    let output_dir = config.output_dir(&selection);
+    let batch_layout = selection.uses_batch_layout();
     println!(
-        "Running {} over {}..{} (lag={}, exclude_st={})",
-        config.factor, config.start, config.end, config.label_lag, config.universe.exclude_st
+        "Running {} factor(s) [{}] over {}..{} (lag={}, exclude_st={})",
+        selection.factors.len(),
+        selection.label,
+        config.start,
+        config.end,
+        config.label_lag,
+        config.universe.exclude_st
     );
-    let mut result = research::execute(&config, &db).await?;
-    research::write(&mut result, &output_dir)?;
-    if args.save {
-        let client = db.factor_client()?;
-        let stored = research::store_factor(&client, &config.factor, &result.factor_values).await?;
-        println!(
-            "Stored factor {} ({}) rows={} range={}..{}",
-            config.factor, stored.factor_id, stored.rows, stored.start_date, stored.end_date
-        );
+    let batch = research::prepare_batch(&config, &db).await?;
+    if batch_layout {
+        std::fs::create_dir_all(&output_dir).with_context(|| {
+            format!("failed to create output directory {}", output_dir.display())
+        })?;
     }
-    for name in ["summary.csv", "quantile_summary.csv"] {
-        let path = output_dir.join(name);
-        println!(
-            "{}",
-            std::fs::read_to_string(&path)
-                .with_context(|| format!("failed to read {}", path.display()))?
+    let factor_client = if args.save {
+        Some(db.factor_client()?)
+    } else {
+        None
+    };
+
+    let mut summaries = Vec::new();
+    let mut failures = Vec::new();
+    for spec in batch.factors() {
+        let factor_dir = if batch_layout {
+            output_dir.join(spec.name)
+        } else {
+            output_dir.clone()
+        };
+        let mut result = match batch.run(spec) {
+            Ok(result) => result,
+            Err(error) => {
+                if !batch_layout {
+                    return Err(error)
+                        .with_context(|| format!("failed to run factor {}", spec.name));
+                }
+                eprintln!("[backtest] factor {} failed: {error:#}", spec.name);
+                failures.push((spec.name.to_owned(), format!("{error:#}")));
+                continue;
+            }
+        };
+        let summary = result.overall.summary.clone();
+        research::write(&mut result, &factor_dir)?;
+        if let Some(client) = &factor_client {
+            let stored = research::store_factor(client, spec.name, &result.factor_values).await?;
+            println!(
+                "Stored factor {} ({}) rows={} range={}..{}",
+                spec.name, stored.factor_id, stored.rows, stored.start_date, stored.end_date
+            );
+        }
+        summaries.push((spec.name.to_owned(), summary));
+        println!("Completed {} -> {}", spec.name, factor_dir.display());
+    }
+
+    if batch_layout {
+        research::write_batch_summary(
+            &summaries,
+            selection.group.as_deref(),
+            &output_dir.join("batch_summary.csv"),
+        )?;
+        research::write_batch_failures(&failures, &output_dir.join("batch_failures.csv"))?;
+        let audit_path = output_dir.join("batch_audit.txt");
+        let audit = format!(
+            "selection={}\nfactor_group={}\nresolved_factors={}\nstart={}\nend={}\ncompleted={}\nfailed={}\n",
+            selection.label,
+            selection.group.as_deref().unwrap_or("none"),
+            selection.factor_names().join(","),
+            config.start,
+            config.end,
+            summaries.len(),
+            failures.len()
         );
+        std::fs::write(&audit_path, audit)
+            .with_context(|| format!("failed to write {}", audit_path.display()))?;
+        if summaries.is_empty() {
+            println!("No factor completed.");
+        } else {
+            let path = output_dir.join("batch_summary.csv");
+            println!(
+                "{}",
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read {}", path.display()))?
+            );
+        }
+    } else {
+        for name in ["summary.csv", "quantile_summary.csv"] {
+            let path = output_dir.join(name);
+            println!(
+                "{}",
+                std::fs::read_to_string(&path)
+                    .with_context(|| format!("failed to read {}", path.display()))?
+            );
+        }
     }
     println!("Results: {}", output_dir.display());
+    if !failures.is_empty() {
+        anyhow::bail!(
+            "{} factor(s) failed; see {}",
+            failures.len(),
+            output_dir.join("batch_failures.csv").display()
+        );
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn factor_flag_accepts_repeated_and_comma_separated_values() {
+        let cli = Cli::try_parse_from([
+            "prismalpha",
+            "backtest",
+            "--group",
+            "alpha101",
+            "--factor",
+            "alpha001,alpha003",
+            "--factor",
+            "alpha005",
+        ])
+        .unwrap();
+        match cli.command {
+            Command::Backtest(args) => {
+                assert_eq!(args.group.as_deref(), Some("alpha101"));
+                assert_eq!(args.factor, ["alpha001", "alpha003", "alpha005"]);
+            }
+        }
+    }
 }

@@ -4,6 +4,9 @@
 
 pub mod alpha101;
 
+use std::collections::HashSet;
+
+use anyhow::{Context, Result, ensure};
 use polars::prelude::*;
 
 use crate::data::schema::PanelColumn;
@@ -21,6 +24,124 @@ pub struct FactorSpec {
     pub compute: fn(LazyFrame) -> PolarsResult<LazyFrame>,
     /// 对 signal_date/symbol_id/market/value 四列结果的可选校验。
     pub check: Option<fn(&DataFrame) -> PolarsResult<()>>,
+}
+
+/// 代码内维护的因子集合；配置只负责选择组名，不重复定义成员。
+pub struct FactorGroup {
+    pub name: &'static str,
+    pub factors: &'static [&'static str],
+}
+
+const FACTOR_NAMES: &[&str] = &[
+    "alpha001", "alpha002", "alpha003", "alpha004", "alpha005", "alpha006", "alpha007", "alpha008",
+    "alpha009", "alpha010", "alpha011", "alpha012", "alpha013", "alpha014", "alpha015", "alpha016",
+    "alpha017", "alpha018", "alpha019", "alpha020",
+];
+
+pub const GROUPS: &[FactorGroup] = &[FactorGroup {
+    name: "alpha101",
+    factors: FACTOR_NAMES,
+}];
+
+/// 已解析的因子选择；批处理按这里的顺序执行。
+pub struct ResolvedSelection {
+    /// 实际生效的组名；显式因子列表或全量选择时为 None。
+    pub group: Option<String>,
+    /// 默认输出目录和批次摘要使用的标签：组名、all 或 custom_因子列表。
+    pub label: String,
+    pub factors: Vec<&'static FactorSpec>,
+}
+
+impl ResolvedSelection {
+    /// 单因子且显式指定时保留旧的平铺输出目录；组和批量选择使用子目录。
+    pub fn uses_batch_layout(&self) -> bool {
+        self.group.is_some() || self.factors.len() > 1
+    }
+
+    pub fn factor_names(&self) -> Vec<&'static str> {
+        self.factors.iter().map(|spec| spec.name).collect()
+    }
+}
+
+/// 解析选择：显式因子优先；否则 group；两者都没有时运行全部已注册因子。
+pub fn resolve(group: Option<&str>, factors: &[String]) -> Result<ResolvedSelection> {
+    let explicit = factors
+        .iter()
+        .map(|factor| factor.trim().to_owned())
+        .collect::<Vec<_>>();
+    ensure!(
+        explicit.iter().all(|factor| !factor.is_empty()),
+        "factor names must not be empty"
+    );
+    if !explicit.is_empty() {
+        let mut seen = HashSet::new();
+        let mut specs = Vec::new();
+        for name in &explicit {
+            if !seen.insert(name.as_str()) {
+                continue;
+            }
+            let spec = lookup(name).with_context(|| {
+                format!("unknown factor: {name} (available: {})", names().join(", "))
+            })?;
+            specs.push(spec);
+        }
+        return Ok(ResolvedSelection {
+            group: None,
+            label: format!(
+                "custom_{}",
+                specs
+                    .iter()
+                    .map(|spec| spec.name)
+                    .collect::<Vec<_>>()
+                    .join("_")
+            ),
+            factors: specs,
+        });
+    }
+    if let Some(group) = group {
+        let group = group.trim();
+        ensure!(!group.is_empty(), "factor_group must not be empty");
+        let entry = GROUPS
+            .iter()
+            .find(|entry| entry.name == group)
+            .with_context(|| {
+                format!(
+                    "unknown factor_group: {group} (available: {})",
+                    group_names().join(", ")
+                )
+            })?;
+        let mut seen = HashSet::new();
+        let mut specs = Vec::new();
+        for name in entry.factors {
+            if !seen.insert(*name) {
+                continue;
+            }
+            let spec = lookup(name).with_context(|| {
+                format!("factor_group {group} references unknown factor: {name}")
+            })?;
+            specs.push(spec);
+        }
+        ensure!(!specs.is_empty(), "factor_group {group} is empty");
+        return Ok(ResolvedSelection {
+            group: Some(group.to_owned()),
+            label: group.to_owned(),
+            factors: specs,
+        });
+    }
+    let specs = FACTOR_NAMES
+        .iter()
+        .map(|name| lookup(name).expect("registered factor must resolve"))
+        .collect::<Vec<_>>();
+    ensure!(!specs.is_empty(), "no factors are registered");
+    Ok(ResolvedSelection {
+        group: None,
+        label: "all".to_owned(),
+        factors: specs,
+    })
+}
+
+pub fn group_names() -> Vec<&'static str> {
+    GROUPS.iter().map(|group| group.name).collect()
 }
 
 pub const ALPHA001: FactorSpec = FactorSpec {
@@ -195,11 +316,7 @@ pub fn lookup(name: &str) -> Option<&'static FactorSpec> {
 }
 
 pub fn names() -> &'static [&'static str] {
-    &[
-        "alpha001", "alpha002", "alpha003", "alpha004", "alpha005", "alpha006", "alpha007",
-        "alpha008", "alpha009", "alpha010", "alpha011", "alpha012", "alpha013", "alpha014",
-        "alpha015", "alpha016", "alpha017", "alpha018", "alpha019", "alpha020",
-    ]
+    FACTOR_NAMES
 }
 
 /// 相关系数因子必须落在 [-1, 1]；越界说明算子或输入有误，拒绝出报告。
@@ -218,6 +335,8 @@ fn check_correlation_range(frame: &DataFrame) -> PolarsResult<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
 
     #[test]
@@ -237,5 +356,61 @@ mod tests {
         let frame = df!("value" => [Some(0.2_f64), None])?;
         assert!(check_correlation_range(&frame).is_ok());
         Ok(())
+    }
+
+    #[test]
+    fn groups_cover_every_registered_factor() {
+        let mut covered = HashSet::new();
+        for group in GROUPS {
+            assert!(!group.name.is_empty());
+            assert!(!group.factors.is_empty(), "group {} is empty", group.name);
+            let mut seen = HashSet::new();
+            for name in group.factors {
+                assert!(lookup(name).is_some(), "unknown factor in group: {name}");
+                assert!(seen.insert(*name), "duplicate factor in group: {name}");
+                covered.insert(*name);
+            }
+        }
+        for name in names() {
+            assert!(covered.contains(name), "factor {name} belongs to no group");
+        }
+    }
+
+    #[test]
+    fn selection_prefers_explicit_factors_over_group() {
+        let all = resolve(None, &[]).unwrap();
+        assert_eq!(all.label, "all");
+        assert_eq!(all.factor_names(), names().to_vec());
+        assert!(all.uses_batch_layout());
+
+        let group = resolve(Some("alpha101"), &[]).unwrap();
+        assert_eq!(group.label, "alpha101");
+        assert_eq!(group.group.as_deref(), Some("alpha101"));
+        assert_eq!(group.factor_names(), names().to_vec());
+
+        let explicit = resolve(
+            Some("alpha101"),
+            &[
+                "alpha003".to_owned(),
+                " alpha003 ".to_owned(),
+                "alpha005".to_owned(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(explicit.label, "custom_alpha003_alpha005");
+        assert!(explicit.group.is_none());
+        assert_eq!(explicit.factor_names(), ["alpha003", "alpha005"]);
+    }
+
+    #[test]
+    fn selection_rejects_unknown_group_and_factor() {
+        for result in [
+            resolve(Some("alpha999"), &[]),
+            resolve(None, &["alpha999".to_owned()]),
+            resolve(None, &["".to_owned()]),
+            resolve(Some("  "), &[]),
+        ] {
+            assert!(result.is_err());
+        }
     }
 }
