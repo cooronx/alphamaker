@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use polars::prelude::{DataFrame, df};
+use rayon::prelude::*;
 
 use super::{ResearchConfig, config::SELL_STAMP_TAX_RATE};
 use crate::{
@@ -21,6 +22,12 @@ pub struct PortfolioOutput {
     pub benchmark: DataFrame,
     pub summary: DataFrame,
     pub rebalance: DataFrame,
+}
+
+struct PortfolioSeries<'a> {
+    daily: Vec<Daily>,
+    rebalances: Vec<Rebalance<'a>>,
+    summary: DataFrame,
 }
 
 type Security<'a> = (&'a str, &'a str);
@@ -130,14 +137,19 @@ pub fn run(
         );
     }
     let dates: Vec<_> = quotes.keys().copied().collect();
-    let lag = config.label_lag as usize;
     ensure!(
-        dates.len() > lag,
+        dates.len() > config.label_lag as usize,
         "portfolio period must contain more than lag trading days"
     );
     let primary_benchmark_nav = benchmark_nav(config, &config.benchmark, &dates, benchmark)?;
 
+    let started = std::time::Instant::now();
     let assigned = assign_quantiles(input)?;
+    eprintln!(
+        "[portfolio] Quantiles ready in {:.1}s; building groups...",
+        started.elapsed().as_secs_f64()
+    );
+    let started = std::time::Instant::now();
     let symbols = assigned.column("symbol_id")?.str()?;
     let markets = assigned.column("market")?.str()?;
     let quantiles = assigned.column("quantile")?.u32()?;
@@ -158,91 +170,59 @@ pub fn run(
                 ));
         }
     }
-    let empty = BTreeSet::new();
+    eprintln!(
+        "[portfolio] Built {} groups in {:.1}s",
+        groups.len(),
+        started.elapsed().as_secs_f64()
+    );
+    // 3 个期限 × 10 个分组互相独立；按任务并行模拟，收集顺序与原来的
+    // horizon/quantile 循环一致，后续排序保证最终输出确定。
+    let tasks: Vec<(u32, u32)> = PREDICTION_HORIZONS
+        .into_iter()
+        .flat_map(|horizon| (1..=input.quantiles as u32).map(move |quantile| (horizon, quantile)))
+        .collect();
+    let benchmark_nav_end = *primary_benchmark_nav.last().unwrap();
+    let started = std::time::Instant::now();
+    let series: Vec<PortfolioSeries<'_>> = tasks
+        .par_iter()
+        .map(|&(horizon, quantile)| {
+            simulate_series(
+                config,
+                &dates,
+                &quotes,
+                &groups,
+                horizon,
+                quantile,
+                benchmark_nav_end,
+                config.write_trades,
+            )
+        })
+        .collect::<Result<Vec<_>>>()?;
     let mut daily = Vec::new();
     let mut rebalances = Vec::new();
     let mut summaries = Vec::new();
-    for horizon in PREDICTION_HORIZONS {
-        let started = std::time::Instant::now();
-        for quantile in 1..=input.quantiles as u32 {
-            let begin = daily.len();
-            let mut positions = BTreeMap::<Security<'_>, Position>::new();
-            let mut cash = 1.0;
-            let mut previous_nav = 1.0;
-            let mut peak = 1.0_f64;
-            for (i, &date) in dates.iter().enumerate() {
-                let today = &quotes[&date];
-                for (key, position) in &mut positions {
-                    if let Some(open) = today.get(key).and_then(|q| q.open) {
-                        position.mark = open;
-                    }
-                }
-                let mut turnover = 0.0;
-                let mut fee = 0.0;
-                if i >= lag && (i - lag).is_multiple_of(horizon as usize) {
-                    let signal_date = dates[i - lag];
-                    let targets = groups.get(&(signal_date, quantile)).unwrap_or(&empty);
-                    let (traded, paid, trades) =
-                        rebalance(&mut positions, &mut cash, today, targets, config.fee_rate)?;
-                    turnover = traded;
-                    fee = paid;
-                    rebalances.extend(trades.into_iter().map(|trade| Rebalance {
-                        date,
-                        signal_date,
-                        horizon,
-                        quantile,
-                        trade,
-                    }));
-                }
-                let mut stale_price_count = 0;
-                for (key, position) in &mut positions {
-                    if let Some(close) = today.get(key).and_then(|q| q.close) {
-                        position.mark = close;
-                    } else {
-                        stale_price_count += 1;
-                    }
-                }
-                let nav = cash + positions.values().map(|p| p.quantity * p.mark).sum::<f64>();
-                ensure!(
-                    nav.is_finite() && nav > 0.0,
-                    "invalid portfolio NAV on {date}"
-                );
-                let daily_return = nav / previous_nav - 1.0;
-                ensure!(
-                    daily_return.is_finite(),
-                    "invalid portfolio return on {date}"
-                );
-                peak = peak.max(nav);
-                daily.push(Daily {
-                    date,
-                    horizon,
-                    quantile,
-                    daily_return,
-                    nav,
-                    drawdown: nav / peak - 1.0,
-                    holding_count: positions.len() as u64,
-                    cash_weight: cash / nav,
-                    turnover,
-                    fee,
-                    stale_price_count,
-                });
-                previous_nav = nav;
-            }
-            summaries.push(summary(
-                &daily[begin..],
-                *primary_benchmark_nav.last().unwrap(),
-            )?);
-        }
-        eprintln!(
-            "[portfolio] {horizon}-day portfolios finished in {:.1}s",
-            started.elapsed().as_secs_f64()
-        );
+    for series in series {
+        daily.extend(series.daily);
+        rebalances.extend(series.rebalances);
+        summaries.push(series.summary);
     }
     eprintln!(
-        "[portfolio] Formatting {} daily rows and {} rebalance rows...",
-        daily.len(),
-        rebalances.len()
+        "[portfolio] Simulated {} portfolios in {:.1}s",
+        tasks.len(),
+        started.elapsed().as_secs_f64()
     );
+    if config.write_trades {
+        eprintln!(
+            "[portfolio] Formatting {} daily rows and {} rebalance rows...",
+            daily.len(),
+            rebalances.len()
+        );
+    } else {
+        eprintln!(
+            "[portfolio] Formatting {} daily rows (trade details disabled)...",
+            daily.len()
+        );
+    }
     let daily = df!(
         "date" => daily.iter().map(|r| r.date).collect::<Vec<_>>(),
         "horizon" => daily.iter().map(|r| r.horizon).collect::<Vec<_>>(),
@@ -280,25 +260,29 @@ pub fn run(
             "benchmark" => vec![code.as_str(); nav.len()], "daily_return" => returns, "nav" => nav)?)?;
     }
     let benchmark = benchmark_output;
-    let rebalance = df!(
-        "date" => rebalances.iter().map(|r| r.date).collect::<Vec<_>>(),
-        "signal_date" => rebalances.iter().map(|r| r.signal_date).collect::<Vec<_>>(),
-        "horizon" => rebalances.iter().map(|r| r.horizon).collect::<Vec<_>>(),
-        "quantile" => rebalances.iter().map(|r| r.quantile).collect::<Vec<_>>(),
-        "symbol_id" => rebalances.iter().map(|r| r.trade.security.0).collect::<Vec<_>>(),
-        "market" => rebalances.iter().map(|r| r.trade.security.1).collect::<Vec<_>>(),
-        "before_weight" => rebalances.iter().map(|r| r.trade.before_weight).collect::<Vec<_>>(),
-        "target_weight" => rebalances.iter().map(|r| r.trade.target_weight).collect::<Vec<_>>(),
-        "after_weight" => rebalances.iter().map(|r| r.trade.after_weight).collect::<Vec<_>>(),
-        "quantity_delta" => rebalances.iter().map(|r| r.trade.quantity_delta).collect::<Vec<_>>(),
-        "traded_value" => rebalances.iter().map(|r| r.trade.traded_value).collect::<Vec<_>>(),
-        "fee" => rebalances.iter().map(|r| r.trade.fee).collect::<Vec<_>>(),
-        "status" => rebalances.iter().map(|r| r.trade.status).collect::<Vec<_>>()
-    )?
-    .sort(
-        ["date", "horizon", "quantile", "symbol_id", "market"],
-        Default::default(),
-    )?;
+    let rebalance = if rebalances.is_empty() {
+        DataFrame::empty()
+    } else {
+        df!(
+            "date" => rebalances.iter().map(|r| r.date).collect::<Vec<_>>(),
+            "signal_date" => rebalances.iter().map(|r| r.signal_date).collect::<Vec<_>>(),
+            "horizon" => rebalances.iter().map(|r| r.horizon).collect::<Vec<_>>(),
+            "quantile" => rebalances.iter().map(|r| r.quantile).collect::<Vec<_>>(),
+            "symbol_id" => rebalances.iter().map(|r| r.trade.security.0).collect::<Vec<_>>(),
+            "market" => rebalances.iter().map(|r| r.trade.security.1).collect::<Vec<_>>(),
+            "before_weight" => rebalances.iter().map(|r| r.trade.before_weight).collect::<Vec<_>>(),
+            "target_weight" => rebalances.iter().map(|r| r.trade.target_weight).collect::<Vec<_>>(),
+            "after_weight" => rebalances.iter().map(|r| r.trade.after_weight).collect::<Vec<_>>(),
+            "quantity_delta" => rebalances.iter().map(|r| r.trade.quantity_delta).collect::<Vec<_>>(),
+            "traded_value" => rebalances.iter().map(|r| r.trade.traded_value).collect::<Vec<_>>(),
+            "fee" => rebalances.iter().map(|r| r.trade.fee).collect::<Vec<_>>(),
+            "status" => rebalances.iter().map(|r| r.trade.status).collect::<Vec<_>>()
+        )?
+        .sort(
+            ["date", "horizon", "quantile", "symbol_id", "market"],
+            Default::default(),
+        )?
+    };
     let mut summary = summaries.remove(0);
     for frame in summaries {
         summary.vstack_mut(&frame)?;
@@ -308,6 +292,93 @@ pub fn run(
         benchmark,
         summary,
         rebalance,
+    })
+}
+
+/// 模拟一个 (horizon, quantile) 组合；各任务互不共享可变状态，可并行运行。
+fn simulate_series<'a>(
+    config: &ResearchConfig,
+    dates: &[NaiveDate],
+    quotes: &BTreeMap<NaiveDate, BTreeMap<Security<'a>, Quote>>,
+    groups: &BTreeMap<(NaiveDate, u32), BTreeSet<Security<'a>>>,
+    horizon: u32,
+    quantile: u32,
+    primary_benchmark_nav: f64,
+    collect_trades: bool,
+) -> Result<PortfolioSeries<'a>> {
+    let lag = config.label_lag as usize;
+    let empty = BTreeSet::new();
+    let mut positions = BTreeMap::<Security<'a>, Position>::new();
+    let mut cash = 1.0;
+    let mut previous_nav = 1.0;
+    let mut peak = 1.0_f64;
+    let mut daily = Vec::with_capacity(dates.len());
+    let mut rebalances = Vec::new();
+    for (i, &date) in dates.iter().enumerate() {
+        let today = &quotes[&date];
+        for (key, position) in &mut positions {
+            if let Some(open) = today.get(key).and_then(|q| q.open) {
+                position.mark = open;
+            }
+        }
+        let mut turnover = 0.0;
+        let mut fee = 0.0;
+        if i >= lag && (i - lag).is_multiple_of(horizon as usize) {
+            let signal_date = dates[i - lag];
+            let targets = groups.get(&(signal_date, quantile)).unwrap_or(&empty);
+            let (traded, paid, trades) =
+                rebalance(&mut positions, &mut cash, today, targets, config.fee_rate)?;
+            turnover = traded;
+            fee = paid;
+            if collect_trades {
+                rebalances.extend(trades.into_iter().map(|trade| Rebalance {
+                    date,
+                    signal_date,
+                    horizon,
+                    quantile,
+                    trade,
+                }));
+            }
+        }
+        let mut stale_price_count = 0;
+        for (key, position) in &mut positions {
+            if let Some(close) = today.get(key).and_then(|q| q.close) {
+                position.mark = close;
+            } else {
+                stale_price_count += 1;
+            }
+        }
+        let nav = cash + positions.values().map(|p| p.quantity * p.mark).sum::<f64>();
+        ensure!(
+            nav.is_finite() && nav > 0.0,
+            "invalid portfolio NAV on {date}"
+        );
+        let daily_return = nav / previous_nav - 1.0;
+        ensure!(
+            daily_return.is_finite(),
+            "invalid portfolio return on {date}"
+        );
+        peak = peak.max(nav);
+        daily.push(Daily {
+            date,
+            horizon,
+            quantile,
+            daily_return,
+            nav,
+            drawdown: nav / peak - 1.0,
+            holding_count: positions.len() as u64,
+            cash_weight: cash / nav,
+            turnover,
+            fee,
+            stale_price_count,
+        });
+        previous_nav = nav;
+    }
+    let summary = summary(&daily, primary_benchmark_nav)?;
+    Ok(PortfolioSeries {
+        daily,
+        rebalances,
+        summary,
     })
 }
 
@@ -340,38 +411,37 @@ fn rebalance<'a>(
         })
         .collect();
     // 求解费用后的目标净资产，使可正常成交的组合在扣费后仍然等权。
+    // 手续费是分段线性函数：每只股票只在 B = before / target_weight 处改变
+    // 买卖方向。方向不变的一段内 fees(B) = slope * B + constant，所以
+    // B + fees(B) = equity 是一元一次方程，可以直接解出，无需二分。
+    // 先按 B = equity 分类并求解，再检查解出的 B 是否让某些股票越过分界点；
+    // 越过就翻转并重解。B 只会下降，且每次至少翻转一个买单，因此最多
+    // orders.len() + 1 轮收敛；正常组合通常 1-2 轮。
     let sell_fee_rate = fee_rate + SELL_STAMP_TAX_RATE;
-    let fees_for = |candidate: f64| {
-        orders
-            .iter()
-            .map(|(_, quote, before, target_weight)| {
-                let delta = candidate * target_weight - before;
-                if quote.open.is_some()
-                    && ((delta > 0.0 && quote.can_buy) || (delta < 0.0 && quote.can_sell))
-                {
-                    delta.abs() * if delta < 0.0 { sell_fee_rate } else { fee_rate }
-                } else {
-                    0.0
-                }
-            })
-            .sum::<f64>()
-    };
-    // 零手续费买入/不换仓时保留精确预算，避免二分残余现金形成虚假的微小持仓。
-    // 即使手续费为零，只要有应税卖出仍要求解扣税后的目标净资产。
-    let budget = if fees_for(equity) == 0.0 {
-        equity
-    } else {
-        let (mut low, mut high) = (0.0, equity);
-        for _ in 0..48 {
-            let candidate = (low + high) / 2.0;
-            if candidate + fees_for(candidate) > equity {
-                high = candidate;
-            } else {
-                low = candidate;
+    let mut budget = equity;
+    let mut converged = false;
+    for _ in 0..=orders.len() {
+        let mut slope = 0.0;
+        let mut constant = 0.0;
+        for (_, quote, before, target_weight) in &orders {
+            let delta = budget * target_weight - before;
+            if quote.open.is_some() && delta > 0.0 && quote.can_buy {
+                slope += target_weight * fee_rate;
+                constant -= before * fee_rate;
+            } else if quote.open.is_some() && delta < 0.0 && quote.can_sell {
+                slope -= target_weight * sell_fee_rate;
+                constant += before * sell_fee_rate;
             }
         }
-        low
-    };
+        let next = ((equity - constant) / (1.0 + slope)).clamp(0.0, equity);
+        if (next - budget).abs() <= 1e-12 * equity.max(1.0) {
+            budget = next;
+            converged = true;
+            break;
+        }
+        budget = next;
+    }
+    debug_assert!(converged, "rebalance budget solve did not converge");
     let mut trades = Vec::new();
     let mut buys = Vec::new();
     for (key, quote, before, target_weight) in orders {

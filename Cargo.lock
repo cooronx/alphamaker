@@ -2563,6 +2563,7 @@ dependencies = [
  "clickhouse",
  "mysql",
  "polars",
+ "rayon",
  "serde",
  "tokio",
  "toml",

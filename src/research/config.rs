@@ -40,6 +40,9 @@ pub struct ResearchConfig {
     /// 是否在总目录下额外输出逐年结果。
     #[serde(default)]
     pub yearly: bool,
+    /// 是否收集并输出逐笔调仓明细；默认关闭，避免长期全市场回测生成超大文件。
+    #[serde(default)]
+    pub write_trades: bool,
     /// 结果目录；缺省为 .data/backtests/{factor}_{start}_{end}。
     #[serde(default)]
     pub output_dir: Option<PathBuf>,
@@ -208,6 +211,7 @@ factor = "alpha003"
 start = "2010-01-01"
 end = "2019-04-30"
 yearly = true
+write_trades = true
 label_lag = 2
 benchmark = "399001.XSHE"
 fee_rate = 0.001
@@ -228,6 +232,7 @@ exclude_st = false
         );
         assert!(!config.universe.exclude_st);
         assert!(config.yearly);
+        assert!(config.write_trades);
         assert_eq!(
             config.output_dir().to_string_lossy(),
             ".data/backtests/alpha003_20100101_20190430_industry_l2_neutral"
@@ -249,6 +254,7 @@ end = "2025-12-31"
         assert_eq!(config.benchmark, "000300.XSHG");
         assert_eq!(config.fee_rate, 0.0);
         assert!(config.industry_neutralization.is_none());
+        assert!(!config.write_trades);
         assert_eq!(config.universe.prefixes, DEFAULT_PREFIXES);
         assert_eq!(
             config.universe.active_prefixes().len(),

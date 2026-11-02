@@ -19,7 +19,7 @@ fn fixture(
         .map(|i| NaiveDate::from_ymd_opt(2025, 1, 1).unwrap() + chrono::Duration::days(i as i64))
         .collect();
     let config: ResearchConfig = toml::from_str(&format!(
-        "factor='alpha003'\nstart='{}'\nend='{}'",
+        "factor='alpha003'\nstart='{}'\nend='{}'\nwrite_trades=true",
         dates[0],
         dates[days - 1]
     ))?;

@@ -16,6 +16,8 @@ benchmark = "000300.XSHG"
 fee_rate = 0.0001
 # 可选：省略关闭；支持 industry_l1、industry_l2、industry_l3
 industry_neutralization = "industry_l1"
+# 可选：输出逐笔调仓明细 rebalance.csv；默认 false
+# write_trades = true
 
 # 下方保留现有的 [db_gildata] 和 [ckdb_cquote] 数据库连接配置。
 ```
@@ -26,6 +28,10 @@ industry_neutralization = "industry_l1"
 cargo run --release -- backtest --factor alpha001 --fee-rate 0.0001 \
   --output-dir .data/backtests/alpha001_2024
 ```
+
+逐笔调仓明细默认不收集、不写盘。需要时用 `--write-trades true` 或 TOML 中
+`write_trades = true` 开启；全市场长期回测的 `rebalance.csv` 可能有上千万行、
+数 GB，通常只在排查成交和持仓时开启。
 
 回测完成后写入 ClickHouse 因子库：
 
@@ -73,14 +79,16 @@ pass = ""
 
 ## 新增文件
 
-原有因子分析文件继续输出，新增以下四张表：
+原有因子分析文件继续输出，新增以下组合表（`rebalance.csv` 可选）：
 
 | 文件 | 主键 | 其他字段 |
 | --- | --- | --- |
 | `portfolio_daily.csv` | `date, horizon, quantile` | `daily_return, nav, drawdown, holding_count, cash_weight, turnover, fee, stale_price_count` |
 | `benchmark_daily.csv` | `date, benchmark` | `daily_return, nav` |
 | `portfolio_summary.csv` | `horizon, quantile` | `trading_days, total_return, annualized_return, annualized_volatility, sharpe, max_drawdown, total_turnover, total_fees, benchmark_return, relative_return` |
-| `rebalance.csv` | `date, horizon, quantile, symbol_id, market` | `signal_date, before_weight, target_weight, after_weight, quantity_delta, traded_value, fee, status` |
+| `rebalance.csv`（可选） | `date, horizon, quantile, symbol_id, market` | `signal_date, before_weight, target_weight, after_weight, quantity_delta, traded_value, fee, status` |
+
+`rebalance.csv` 仅在 `write_trades=true` 时生成；默认关闭。
 
 `horizon` 在组合文件中表示调仓周期。收益和权重均为小数。`drawdown = nav / 历史最高净值 - 1`，非正；汇总 `max_drawdown` 为对应最大跌幅，非负。
 
@@ -135,9 +143,9 @@ python3 scripts/test_plot_backtest.py
 
 ## 运行进度与性能回归
 
-终端会显示数据加载批次，以及面板、因子、标签、指标、持仓模拟和 CSV 写出的阶段耗时。长期全市场回测的 `rebalance.csv` 可能很大，写出时会显示行数。
+终端会显示数据加载批次，以及面板、因子、标签、指标、持仓模拟和 CSV 写出的阶段耗时。开启逐笔明细时，长期全市场回测的 `rebalance.csv` 可能很大，写出时会显示行数。
 
-调仓费用求解复用每次调仓的行情和仓位快照，避免在数值迭代中重复查询字符串索引。手动运行其 release 性能回归：
+调仓费用求解先把手续费写成关于目标净资产的分段线性函数，再直接解一元一次方程；只有解越过分界点、买卖方向变化时才重解。手动运行其 release 性能回归：
 
 ```sh
 cargo test --release rebalance_large_universe --lib -- --ignored --nocapture

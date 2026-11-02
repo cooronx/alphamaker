@@ -52,6 +52,9 @@ struct BacktestArgs {
     /// 是否输出逐年结果
     #[arg(long, value_parser = clap::value_parser!(bool))]
     yearly: Option<bool>,
+    /// 是否输出逐笔调仓明细 rebalance.csv（可能非常大，默认关闭）
+    #[arg(long, value_parser = clap::value_parser!(bool))]
+    write_trades: Option<bool>,
     /// 基准价格指数完整代码，默认 000300.XSHG
     #[arg(long)]
     benchmark: Option<String>,
@@ -99,6 +102,9 @@ fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig)> 
     }
     if let Some(yearly) = args.yearly {
         config.yearly = yearly;
+    }
+    if let Some(write_trades) = args.write_trades {
+        config.write_trades = write_trades;
     }
     if let Some(benchmark) = &args.benchmark {
         config.benchmark = benchmark.clone();

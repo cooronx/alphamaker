@@ -472,6 +472,10 @@ pub fn write(result: &mut RunResult, output_dir: &Path) -> Result<()> {
         ("portfolio_summary", &mut result.portfolio.summary),
         ("rebalance", &mut result.portfolio.rebalance),
     ] {
+        // 逐笔调仓默认不收集；没有明细时不写空文件。
+        if name == "rebalance" && frame.height() == 0 {
+            continue;
+        }
         let started = Instant::now();
         eprintln!("[output] Writing {name}.csv ({} rows)...", frame.height());
         write_csv(frame, &output_dir.join(format!("{name}.csv")))?;
@@ -578,6 +582,7 @@ mod tests {
             label_lag: 1,
             universe: UniversePolicy::default(),
             yearly: true,
+            write_trades: true,
             output_dir: None,
             benchmark: super::super::config::default_benchmark(),
             fee_rate: 0.0,
@@ -749,6 +754,7 @@ mod tests {
             label_lag: 1,
             universe: UniversePolicy::default(),
             yearly: false,
+            write_trades: false,
             output_dir: None,
             benchmark: super::super::config::default_benchmark(),
             fee_rate: 0.0,
