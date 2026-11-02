@@ -79,6 +79,18 @@ pub struct PreparedBatch {
 }
 
 impl PreparedBatch {
+    /// 导出同一时点口径的股票池、标签与执行行情，不计算任何因子。
+    pub fn export_training_data(&self, output_dir: &Path) -> Result<()> {
+        super::dataset::export(
+            &self.config,
+            &self.panel,
+            &self.prepared.universe,
+            &self.prepared.forward_returns,
+            &self.benchmark,
+            output_dir,
+        )
+    }
+
     pub fn selection(&self) -> &factors::ResolvedSelection {
         &self.selection
     }
@@ -162,12 +174,35 @@ pub async fn prepare_batch(config: &ResearchConfig, db: &DatabaseConfig) -> Resu
             }
         }
     }
+    prepare_batch_with_columns(config, db, selection, &required_columns).await
+}
+
+/// 导出标签无需因子输入的市值、行业等可选数据，也不运行因子公式。
+pub async fn export_training_data(
+    config: &ResearchConfig,
+    db: &DatabaseConfig,
+    output_dir: &Path,
+) -> Result<()> {
+    config.validate()?;
+    let selection = factors::ResolvedSelection {
+        label: "training".into(),
+        group: None,
+        factors: Vec::new(),
+    };
+    prepare_batch_with_columns(config, db, selection, &[])
+        .await?
+        .export_training_data(output_dir)
+}
+
+async fn prepare_batch_with_columns(
+    config: &ResearchConfig,
+    db: &DatabaseConfig,
+    selection: factors::ResolvedSelection,
+    required_columns: &[schema::PanelColumn],
+) -> Result<PreparedBatch> {
     let started = Instant::now();
-    eprintln!(
-        "[backtest] Loading market data for {} factor(s)...",
-        selection.factors.len()
-    );
-    let loaded = loader::load(config, db, &required_columns)
+    eprintln!("[backtest] Loading market data...");
+    let loaded = loader::load(config, db, required_columns)
         .await
         .context("failed to load research data")?;
     let source_rows = loaded.quotes.len();

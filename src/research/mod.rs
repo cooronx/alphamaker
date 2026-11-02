@@ -3,6 +3,7 @@
 //! 数据加载和标准面板位于 `crate::data`，因子实现与查找表位于 `crate::factors`。
 
 pub mod config;
+pub mod dataset;
 pub mod labels;
 pub mod portfolio;
 pub mod runner;

@@ -22,6 +22,34 @@ struct Cli {
 enum Command {
     /// 运行因子回测并写出结果目录
     Backtest(BacktestArgs),
+    /// 导出 Python 训练/回测共用的 Parquet 快照（不重新计算因子）
+    ExportTrainingData(ExportArgs),
+    /// 使用快照回测 Python 输出的选股分数，不访问数据库
+    BacktestScores(ScoresArgs),
+}
+
+#[derive(Args)]
+struct ExportArgs {
+    #[arg(long, default_value = "config.local.toml")]
+    config: PathBuf,
+    #[arg(long)]
+    start: Option<NaiveDate>,
+    #[arg(long)]
+    end: Option<NaiveDate>,
+    #[arg(long)]
+    output_dir: PathBuf,
+}
+
+#[derive(Args)]
+struct ScoresArgs {
+    #[arg(long)]
+    data_dir: PathBuf,
+    #[arg(long)]
+    scores: PathBuf,
+    #[arg(long)]
+    output_dir: PathBuf,
+    #[arg(long, default_value_t = 5)]
+    horizon: u32,
 }
 
 #[derive(Args)]
@@ -77,6 +105,29 @@ struct BacktestArgs {
 async fn main() -> Result<()> {
     match Cli::parse().command {
         Command::Backtest(args) => backtest(args).await?,
+        Command::ExportTrainingData(args) => {
+            let mut config = ResearchConfig::load(&args.config)?;
+            if let Some(start) = args.start {
+                config.start = start;
+            }
+            if let Some(end) = args.end {
+                config.end = end;
+            }
+            anyhow::ensure!(
+                config.label_lag == 1,
+                "training export requires label_lag=1"
+            );
+            config.industry_neutralization = None;
+            let db = DatabaseConfig::load(&args.config)?;
+            research::runner::export_training_data(&config, &db, &args.output_dir).await?;
+            println!("Training snapshot: {}", args.output_dir.display());
+        }
+        Command::BacktestScores(args) => research::dataset::backtest_scores(
+            &args.data_dir,
+            &args.scores,
+            &args.output_dir,
+            args.horizon,
+        )?,
     }
     Ok(())
 }
@@ -265,6 +316,7 @@ mod tests {
                 assert_eq!(args.group.as_deref(), Some("alpha101"));
                 assert_eq!(args.factor, ["alpha001", "alpha003", "alpha005"]);
             }
+            _ => panic!("expected backtest"),
         }
     }
 }

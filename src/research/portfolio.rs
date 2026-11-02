@@ -87,6 +87,21 @@ pub fn run(
     input: &FactorBacktestInput,
     benchmark: &[DailyQuote],
 ) -> Result<PortfolioOutput> {
+    run_horizons(config, prices, input, benchmark, &PREDICTION_HORIZONS)
+}
+
+/// 外部模型可以只模拟其选定的调仓周期，沿用同一成交与费用逻辑。
+pub fn run_horizons(
+    config: &ResearchConfig,
+    prices: &DataFrame,
+    input: &FactorBacktestInput,
+    benchmark: &[DailyQuote],
+    horizons: &[u32],
+) -> Result<PortfolioOutput> {
+    ensure!(
+        !horizons.is_empty() && horizons.iter().all(|h| *h > 0),
+        "rebalance horizons must be nonempty and positive"
+    );
     config.validate()?;
     input.validate()?;
     let mut quotes = BTreeMap::<NaiveDate, BTreeMap<Security<'_>, Quote>>::new();
@@ -177,8 +192,9 @@ pub fn run(
     );
     // 3 个期限 × 10 个分组互相独立；按任务并行模拟，收集顺序与原来的
     // horizon/quantile 循环一致，后续排序保证最终输出确定。
-    let tasks: Vec<(u32, u32)> = PREDICTION_HORIZONS
-        .into_iter()
+    let tasks: Vec<(u32, u32)> = horizons
+        .iter()
+        .copied()
         .flat_map(|horizon| (1..=input.quantiles as u32).map(move |quantile| (horizon, quantile)))
         .collect();
     let benchmark_nav_end = *primary_benchmark_nav.last().unwrap();
@@ -194,7 +210,6 @@ pub fn run(
                 horizon,
                 quantile,
                 benchmark_nav_end,
-                config.write_trades,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -304,7 +319,6 @@ fn simulate_series<'a>(
     horizon: u32,
     quantile: u32,
     primary_benchmark_nav: f64,
-    collect_trades: bool,
 ) -> Result<PortfolioSeries<'a>> {
     let lag = config.label_lag as usize;
     let empty = BTreeSet::new();
@@ -330,7 +344,7 @@ fn simulate_series<'a>(
                 rebalance(&mut positions, &mut cash, today, targets, config.fee_rate)?;
             turnover = traded;
             fee = paid;
-            if collect_trades {
+            if config.write_trades {
                 rebalances.extend(trades.into_iter().map(|trade| Rebalance {
                     date,
                     signal_date,

@@ -14,5 +14,5 @@ polars = { version = "0.55.2", features = ["dtype-decimal", "lazy", "parquet", "
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-toml = { version = "0.9", default-features = false, features = ["parse", "serde", "std"] }
+toml = { version = "0.9", default-features = false, features = ["parse", "display", "serde", "std"] }
 uuid = "1"

@@ -71,6 +71,94 @@ fn near(actual: f64, expected: f64) {
 }
 
 #[test]
+fn training_snapshot_roundtrips_scores_and_rejects_invalid_inputs() -> Result<()> {
+    use prismalpha::research::dataset;
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+    let (config, mut prices, mut input, benchmark) = fixture(8)?;
+    let symbols: Vec<_> = (0..8)
+        .flat_map(|_| ["000001", "000002", "000003"])
+        .collect();
+    for frame in [&mut prices, &mut input.universe, &mut input.factor_values] {
+        frame.with_column(Series::new("symbol_id".into(), symbols.clone()).into())?;
+    }
+    let root = std::env::temp_dir().join(format!(
+        "prismalpha-scores-{}-{}",
+        std::process::id(),
+        SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
+    ));
+    let snapshot = root.join("snapshot");
+    dataset::export(
+        &config,
+        &prices,
+        &input.universe,
+        &input.forward_returns,
+        &benchmark,
+        &snapshot,
+    )?;
+    let manifest = fs::read_to_string(snapshot.join("snapshot.toml"))?;
+    assert!(!manifest.contains("ckdb") && !manifest.contains("pass"));
+    assert!(
+        dataset::export(
+            &config,
+            &prices,
+            &input.universe,
+            &input.forward_returns,
+            &benchmark,
+            &snapshot
+        )
+        .is_err()
+    );
+    let header = "signal_date,symbol,score,model_id\n";
+    let rows: String = input
+        .universe
+        .column("signal_date")?
+        .date()?
+        .as_date_iter()
+        .enumerate()
+        .map(|(i, day)| format!("{},{}.XSHE,{},fixture\n", day.unwrap(), symbols[i], i % 3))
+        .collect();
+    let scores = root.join("scores.csv");
+    fs::write(&scores, format!("{header}{rows}"))?;
+    let values = dataset::read_scores(&scores)?;
+    assert_eq!(values.column("symbol_id")?.str()?.get(0), Some("000001"));
+    let output = root.join("backtest");
+    dataset::backtest_scores(&snapshot, &scores, &output, 5)?;
+    let summary = CsvReadOptions::default()
+        .try_into_reader_with_file_path(Some(output.join("portfolio_summary.csv")))?
+        .finish()?;
+    assert_eq!(summary.height(), 10);
+    assert!(
+        summary
+            .column("horizon")?
+            .i64()?
+            .into_no_null_iter()
+            .all(|h| h == 5)
+    );
+    let mut duplicate = rows.clone();
+    duplicate.push_str(rows.lines().next().unwrap());
+    duplicate.push('\n');
+    fs::write(&scores, format!("{header}{duplicate}"))?;
+    assert!(dataset::backtest_scores(&snapshot, &scores, &root.join("duplicate"), 5).is_err());
+    let missing: String = rows
+        .lines()
+        .filter(|r| !r.starts_with("2025-01-03"))
+        .map(|r| format!("{r}\n"))
+        .collect();
+    fs::write(&scores, format!("{header}{missing}"))?;
+    assert!(dataset::backtest_scores(&snapshot, &scores, &root.join("missing"), 5).is_err());
+    fs::write(
+        &scores,
+        format!("{header}2025-01-01,000001.XSHE,NaN,fixture\n"),
+    )?;
+    assert!(dataset::read_scores(&scores).is_err());
+    fs::remove_dir_all(root)?;
+    Ok(())
+}
+
+#[test]
 fn fixed_shares_calendar_rebalances_and_benchmark_match_hand_calculation() -> Result<()> {
     let (mut config, mut prices, input, mut benchmark) = fixture(8)?;
     let mut open = vec![100.0; 24];

@@ -7,7 +7,7 @@ use std::{
 
 use anyhow::{Context, Result, anyhow, ensure};
 use chrono::{Months, NaiveDate};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 /// 默认股票池前缀：沪深主板、创业板和科创板。
 pub const DEFAULT_PREFIXES: &[&str] = &[
@@ -18,7 +18,7 @@ pub const DEFAULT_PREFIXES: &[&str] = &[
 pub const SELL_STAMP_TAX_RATE: f64 = 0.0005;
 
 /// 因子回测的运行参数；同一结构既可从 TOML 读取，也可由命令行覆盖。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ResearchConfig {
     /// 兼容旧版单因子字段；与 `factors` 同时出现时报错。
     #[serde(default)]
@@ -210,7 +210,7 @@ impl ResearchConfig {
 }
 
 /// 历史股票池策略；决定加载哪些代码以及如何在信号日屏蔽样本。
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct UniversePolicy {
     /// 证券代码前缀白名单（不含市场后缀的代码或完整代码均可匹配）。
