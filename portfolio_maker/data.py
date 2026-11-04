@@ -2,56 +2,56 @@
 
 import hashlib
 import json
-import tomllib
+from collections.abc import Iterable, Sequence
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import Any
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from .config import FORMAT_VERSION, HORIZON, LABEL_LAG, DatasetConfig, MakerConfig, read_toml
+
 KEYS = ["signal_date", "symbol"]
 SNAPSHOT_FILES = ["snapshot.toml", "universe.parquet", "forward_returns.parquet",
                   "prices.parquet", "benchmark.parquet"]
 
 
-def read_toml(path):
-    try:
-        with Path(path).open("rb") as handle:
-            return tomllib.load(handle)
-    except tomllib.TOMLDecodeError:
-        raise ValueError(f"invalid TOML: {Path(path).name}") from None
-
-
-def read_config(path):
-    path = Path(path).resolve()
-    config = read_toml(path)
-    for section, names in [("dataset", ["snapshot_dir", "cache_dir", "database_config"]),
-                           ("training", ["output_dir"])]:
-        for name in names:
-            config[section][name] = str((path.parent / config[section][name]).resolve())
-    for key in ["test_start", "test_end"]:
-        config["training"][key] = str(config["training"][key])
-    return config
-
-
-def digest(path):
+def digest(path: str | Path) -> str:
     with Path(path).open("rb") as handle:
         return hashlib.file_digest(handle, "sha256").hexdigest()
 
 
-def read_manifest(directory):
+def read_manifest(directory: str | Path) -> dict[str, Any]:
     return json.loads((Path(directory) / "manifest.json").read_text())
 
 
-def verify_snapshot(directory, hashes):
+def verify_snapshot(directory: str | Path, hashes: dict[str, str]) -> None:
     for name, expected in hashes.items():
         if digest(Path(directory) / name) != expected:
             raise ValueError(f"snapshot changed: {name}; prepare a new dataset")
 
 
-def stock_keys(frame):
+def verify_dataset_snapshot(config: DatasetConfig) -> dict[str, Any]:
+    """读取数据集 manifest，并核对它记录的原始快照哈希。"""
+    manifest = read_manifest(config.cache_dir)
+    verify_snapshot(config.snapshot_dir, manifest["snapshot_hashes"])
+    return manifest
+
+
+def factor_ids_by_name(rows: Iterable[Sequence[Any]]) -> dict[str, str]:
+    """把 factor_meta 行转换成 factor_name -> factor_id。"""
+    return {row[0]: str(row[1]) for row in rows}
+
+
+def factor_names_by_id(rows: Iterable[Sequence[Any]]) -> dict[str, str]:
+    """把 factor_meta 行转换成 factor_id -> factor_name。"""
+    return {str(row[1]): row[0] for row in rows}
+
+
+def stock_keys(frame: pd.DataFrame) -> pd.DataFrame:
     frame = frame.copy()
     frame["signal_date"] = pd.to_datetime(frame["signal_date"])
     frame["symbol"] = frame.pop("symbol_id").astype(str) + "." + frame.pop("market").astype(str)
@@ -60,7 +60,13 @@ def stock_keys(frame):
     return frame
 
 
-def assemble_month(universe, labels, values, features, id_to_name):
+def assemble_month(
+    universe: pd.DataFrame,
+    labels: pd.DataFrame,
+    values: pd.DataFrame,
+    features: Sequence[str],
+    id_to_name: dict[str, str],
+) -> pd.DataFrame:
     """以历史股票池为左表；缺因子、缺未来收益均不改变预测样本集合。"""
     frame = universe.merge(labels, on=KEYS, how="left", validate="one_to_one")
     values = values.copy()
@@ -78,7 +84,7 @@ def assemble_month(universe, labels, values, features, id_to_name):
     return frame.sort_values(KEYS).reset_index(drop=True)
 
 
-def factor_client(path):
+def factor_client(path: str | Path):
     import clickhouse_connect
 
     config = read_toml(path)["ckdb_factor"]
@@ -89,7 +95,7 @@ def factor_client(path):
     )
 
 
-def read_factor_values(client, ids, start, stop):
+def read_factor_values(client, ids: Sequence[str], start, stop):
     # 保留 UUID 类型，避免同名字符串别名替换 WHERE 中的 factor_id。
     return client.query_df(
         "SELECT dt AS signal_date, symbol, factor_id, value "
@@ -99,16 +105,16 @@ def read_factor_values(client, ids, start, stop):
     )
 
 
-def prepare(config, client=None):
-    options = config["dataset"]
-    snapshot, output = Path(options["snapshot_dir"]), Path(options["cache_dir"])
-    features = options["factors"]
-    if not features or len(set(features)) != len(features) or any(not isinstance(f, str) or not f.strip() for f in features):
-        raise ValueError("factors must be a nonempty unique list of names")
+def prepare(config: MakerConfig, client=None) -> dict[str, Any]:
+    options = config.dataset
+    options.validate()
+    snapshot, output = options.snapshot_dir, options.cache_dir
+    features = list(options.factors)
     if output.exists():
         raise ValueError(f"cache directory already exists: {output}")
+
     metadata = read_toml(snapshot / "snapshot.toml")
-    if metadata["format_version"] != 1 or metadata["research"]["label_lag"] != 1:
+    if metadata["format_version"] != FORMAT_VERSION or metadata["research"]["label_lag"] != LABEL_LAG:
         raise ValueError("expected snapshot v1 with next-open execution (label_lag=1)")
     hashes = {name: digest(snapshot / name) for name in SNAPSHOT_FILES}
     universe = stock_keys(pd.read_parquet(snapshot / "universe.parquet"))
@@ -116,7 +122,7 @@ def prepare(config, client=None):
     # Arrow 的行过滤不支持 Rust 导出的 StringView；读取时先指定普通 UTF-8 类型。
     schema = pa.schema([field.with_type(pa.string()) if pa.types.is_string_view(field.type) else field
                         for field in pq.read_schema(label_path)])
-    labels = pd.read_parquet(label_path, filters=[("horizon", "==", 5)], schema=schema)
+    labels = pd.read_parquet(label_path, filters=[("horizon", "==", HORIZON)], schema=schema)
     labels = stock_keys(labels.drop(columns="horizon"))
     labels = labels.rename(columns={"return": "future_return"})
     for name in ["entry_date", "exit_date"]:
@@ -127,8 +133,9 @@ def prepare(config, client=None):
         raise ValueError("nonfinite forward return")
     if universe.empty or universe.duplicated(KEYS).any() or labels.duplicated(KEYS).any():
         raise ValueError("empty universe or duplicate snapshot keys")
+
     owned_client = client is None
-    client = factor_client(options["database_config"]) if owned_client else client
+    client = factor_client(options.database_config) if owned_client else client
     try:
         rows = client.query(
             "SELECT factor_name, toString(factor_id), start_date, end_date "
@@ -137,9 +144,10 @@ def prepare(config, client=None):
         ).result_rows
         if len(rows) != len(features) or {row[0] for row in rows} != set(features):
             raise ValueError("missing or ambiguous factor metadata; inspect factor_meta")
-        id_to_name = {str(row[1]): row[0] for row in rows}
+        id_to_name = factor_names_by_id(rows)
         if len(id_to_name) != len(features):
             raise ValueError("factor IDs are not unique")
+
         output.mkdir(parents=True)
         batches = []
         for month, population in universe.groupby(universe.signal_date.dt.to_period("M"), sort=True):
@@ -153,8 +161,9 @@ def prepare(config, client=None):
                             "missing_fraction": frame[features].isna().mean().to_dict(),
                             "labeled_rows": int(frame.future_return.notna().sum())})
             print(f"[prepare] {month}: {len(frame):,} stock-days", flush=True)
+
         manifest = {
-            "format_version": 1, "horizon": 5, "label_lag": 1,
+            "format_version": FORMAT_VERSION, "horizon": HORIZON, "label_lag": LABEL_LAG,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "snapshot_hashes": hashes, "features": features,
             "signal_start": str(metadata["research"]["start"]),
@@ -169,10 +178,14 @@ def prepare(config, client=None):
             client.close()
 
 
-def load_dataset(directory):
+def load_dataset(directory: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
     directory = Path(directory)
     manifest = read_manifest(directory)
-    if manifest["format_version"] != 1 or manifest["horizon"] != 5 or manifest["label_lag"] != 1:
+    if (
+        manifest["format_version"] != FORMAT_VERSION
+        or manifest["horizon"] != HORIZON
+        or manifest["label_lag"] != LABEL_LAG
+    ):
         raise ValueError("unsupported training dataset")
     frames = []
     for batch in manifest["batches"]:
@@ -183,4 +196,10 @@ def load_dataset(directory):
     frame = pd.concat(frames, ignore_index=True).sort_values(KEYS).reset_index(drop=True)
     if frame.duplicated(KEYS).any() or len(frame) != manifest["rows"]:
         raise ValueError("invalid cached dataset keys/row count")
+    return frame, manifest
+
+
+def load_verified_dataset(config: DatasetConfig) -> tuple[pd.DataFrame, dict[str, Any]]:
+    frame, manifest = load_dataset(config.cache_dir)
+    verify_snapshot(config.snapshot_dir, manifest["snapshot_hashes"])
     return frame, manifest
