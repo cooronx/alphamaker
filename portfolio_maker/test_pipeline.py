@@ -1,7 +1,7 @@
 """Run: python -m portfolio_maker.test_pipeline [--rust-bin target/debug/prismalpha]."""
 
 import argparse
-import copy
+from dataclasses import replace
 from datetime import timedelta
 import json
 import subprocess
@@ -14,7 +14,8 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .data import KEYS, digest, factor_client, load_dataset, prepare, read_factor_values, read_manifest
+from .config import DatasetConfig, MakerConfig, TrainingConfig
+from .data import digest, factor_client, load_dataset, prepare, read_factor_values, read_manifest
 from .evaluate import daily_ic
 from .train import predict, purged_samples, train
 
@@ -70,14 +71,26 @@ def synthetic_snapshot(root):
             return values.loc[(values.signal_date >= pd.Timestamp(parameters["start"]))
                               & (values.signal_date < pd.Timestamp(parameters["stop"]))].copy()
 
-    config = {
-        "dataset": {"snapshot_dir": str(snapshot), "cache_dir": str(root / "cache"),
-                    "database_config": str(root / "unused.toml"), "factors": ["alpha001", "alpha002"]},
-        "training": {"output_dir": str(root / "run"), "test_start": "2024-04-01", "test_end": "2024-06-28",
-                     "train_months": 2, "valid_months": 1, "test_months": 1,
-                     "num_boost_round": 30, "early_stopping_rounds": 5, "num_threads": 1},
-        "lightgbm": {"num_leaves": 7, "min_data_in_leaf": 5, "lambda_l2": 0.1},
-    }
+    config = MakerConfig(
+        dataset=DatasetConfig(
+            snapshot_dir=snapshot,
+            cache_dir=root / "cache",
+            database_config=root / "unused.toml",
+            factors=("alpha001", "alpha002"),
+        ),
+        training=TrainingConfig(
+            output_dir=root / "run",
+            test_start="2024-04-01",
+            test_end="2024-06-28",
+            train_months=2,
+            valid_months=1,
+            test_months=1,
+            num_boost_round=30,
+            early_stopping_rounds=5,
+            num_threads=1,
+        ),
+        lightgbm={"num_leaves": 7, "min_data_in_leaf": 5, "lambda_l2": 0.1},
+    )
     return config, FactorSource()
 
 
@@ -91,7 +104,7 @@ def check(rust_bin=None):
         root = Path(directory)
         config, source = synthetic_snapshot(root)
         prepare(config, client=source)
-        frame, manifest = load_dataset(config["dataset"]["cache_dir"])
+        frame, manifest = load_dataset(config.dataset.cache_dir)
         assert len(frame) == manifest["rows"]
         assert frame.alpha002.isna().any() and (frame.alpha001 == 0).any()
         assert frame.loc[frame.signal_date == frame.signal_date.max(), "future_return"].isna().all()
@@ -100,7 +113,7 @@ def check(rust_bin=None):
         assert (purged.exit_date < boundary).all()
         assert frame.loc[(frame.signal_date < boundary) & (frame.exit_date >= boundary)].shape[0] > 0
         train(config)
-        run = read_manifest(config["training"]["output_dir"])
+        run = read_manifest(config.training.output_dir)
         for fold in run["folds"]:
             assert fold["train_exit_max"] < fold["validation_start"]
             assert fold["validation_exit_max"] < fold["prediction_start"]
@@ -112,17 +125,22 @@ def check(rust_bin=None):
         assert latest.symbol.iloc[0] == "000001.XSHE"
         if rust_bin:
             for name in ["scores", "baseline_scores"]:
-                subprocess.run([str(Path(rust_bin).resolve()), "backtest-scores", "--data-dir", config["dataset"]["snapshot_dir"],
+                subprocess.run([str(Path(rust_bin).resolve()), "backtest-scores", "--data-dir", str(config.dataset.snapshot_dir),
                                 "--scores", str(root / "run" / f"{name}.csv"),
                                 "--output-dir", str(root / name)], check=True)
                 summary = pd.read_csv(root / name / "portfolio_summary.csv")
                 assert set(summary.horizon) == {5} and len(summary) == 10
                 assert (summary.total_fees >= 0).all()
         # 改变第一段测试期的未来收益，不得改变该段模型与预测。
-        altered = copy.deepcopy(config)
-        altered["training"]["output_dir"] = str(root / "altered")
-        altered["training"]["test_end"] = "2024-04-30"
-        cache = Path(config["dataset"]["cache_dir"])
+        altered = replace(
+            config,
+            training=replace(
+                config.training,
+                output_dir=root / "altered",
+                test_end="2024-04-30",
+            ),
+        )
+        cache = config.dataset.cache_dir
         batch = manifest["batches"][3]
         path = cache / batch["file"]
         future = pd.read_parquet(path)
