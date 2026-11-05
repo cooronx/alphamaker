@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, ensure};
-use chrono::NaiveDate;
+use chrono::{Months, NaiveDate};
 use mysql::{params, prelude::Queryable};
 
 use crate::domain::{InstrumentType, MarketCap, SecurityId};
@@ -59,21 +59,52 @@ pub fn query_stock_market_caps(
         .collect::<Vec<_>>()
         .join(",");
     let sql = SQL.replace("{inner_codes}", &inner_codes);
-    conn.exec_iter(sql, params! { "start" => start, "end" => end })
-        .context("failed to query stock market caps")?
-        .map(|row| {
-            let (symbol_id, market, date, total): (String, i32, NaiveDate, f64) =
-                mysql::from_row_opt(row?)?;
-            let market = from_juyuan(market)
-                .with_context(|| format!("unknown Juyuan market code: {market}"))?;
-            Ok(MarketCap {
-                security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
-                date,
-                total,
+    let mut market_caps = Vec::new();
+    for (chunk_start, chunk_end) in yearly_chunks(start, end) {
+        let rows = conn
+            .exec_iter(&sql, params! { "start" => chunk_start, "end" => chunk_end })
+            .with_context(|| {
+                format!("failed to query stock market caps for {chunk_start}..{chunk_end}")
+            })?
+            .map(|row| {
+                let (symbol_id, market, date, total): (String, i32, NaiveDate, f64) =
+                    mysql::from_row_opt(row?)?;
+                let market = from_juyuan(market)
+                    .with_context(|| format!("unknown Juyuan market code: {market}"))?;
+                Ok(MarketCap {
+                    security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
+                    date,
+                    total,
+                })
             })
-        })
-        .collect::<Result<_>>()
-        .context("failed to decode stock market caps")
+            .collect::<Result<Vec<_>>>()
+            .with_context(|| {
+                format!("failed to decode stock market caps for {chunk_start}..{chunk_end}")
+            })?;
+        market_caps.extend(rows);
+    }
+    Ok(market_caps)
+}
+
+/// 把长区间切成不超过 12 个月的分块，避免单条市值查询超过 MySQL 读超时。
+fn yearly_chunks(start: NaiveDate, end: NaiveDate) -> Vec<(NaiveDate, NaiveDate)> {
+    let mut chunks = Vec::new();
+    let mut chunk_start = start;
+    while chunk_start <= end {
+        let chunk_end = chunk_start
+            .checked_add_months(Months::new(12))
+            .and_then(|next| next.pred_opt())
+            .unwrap_or(end)
+            .min(end);
+        chunks.push((chunk_start, chunk_end));
+        if chunk_end == end {
+            break;
+        }
+        chunk_start = chunk_end
+            .succ_opt()
+            .expect("chunk end before overall end has a successor");
+    }
+    chunks
 }
 
 #[cfg(test)]
@@ -83,6 +114,30 @@ mod tests {
     use crate::sources::gildata::market::to_juyuan;
     use mysql::{Conn, Opts};
     use std::collections::HashSet;
+
+    #[test]
+    fn yearly_chunks_cover_range_without_overlap() {
+        let start = NaiveDate::from_ymd_opt(2022, 1, 1).unwrap();
+        let end = NaiveDate::from_ymd_opt(2026, 9, 26).unwrap();
+        let chunks = yearly_chunks(start, end);
+        assert_eq!(chunks.len(), 5);
+        assert_eq!(
+            chunks[0],
+            (start, NaiveDate::from_ymd_opt(2022, 12, 31).unwrap())
+        );
+        assert_eq!(
+            chunks[4],
+            (NaiveDate::from_ymd_opt(2026, 1, 1).unwrap(), end)
+        );
+        for pair in chunks.windows(2) {
+            assert_eq!(
+                pair[0].1.succ_opt().unwrap(),
+                pair[1].0,
+                "chunks must be contiguous"
+            );
+        }
+        assert_eq!(yearly_chunks(start, start), [(start, start)]);
+    }
 
     #[test]
     #[ignore = "requires GILDATA_URL; reads historical data without writing to the database"]
