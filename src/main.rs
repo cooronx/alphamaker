@@ -93,9 +93,12 @@ struct BacktestArgs {
     /// 双边手续费率，默认 0；卖出另加固定万分之五印花税
     #[arg(long)]
     fee_rate: Option<f64>,
-    /// 因子行业去均值层级；none 关闭
+    /// 因子行业中性化层级；none 关闭
     #[arg(long, value_parser = ["none", "industry_l1", "industry_l2", "industry_l3"])]
     industry_neutralization: Option<String>,
+    /// 是否启用市值中性化（截面回归 log 总市值）；可与行业中性化联合
+    #[arg(long, value_parser = clap::value_parser!(bool))]
+    market_cap_neutralization: Option<bool>,
     /// 回测完成后把原始因子值写入 ClickHouse factordb（需要 [ckdb_factor]）
     #[arg(long)]
     save: bool,
@@ -118,6 +121,7 @@ async fn main() -> Result<()> {
                 "training export requires label_lag=1"
             );
             config.industry_neutralization = None;
+            config.market_cap_neutralization = false;
             let db = DatabaseConfig::load(&args.config)?;
             research::runner::export_training_data(&config, &db, &args.output_dir).await?;
             println!("Training snapshot: {}", args.output_dir.display());
@@ -178,6 +182,9 @@ fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig, R
     }
     if let Some(column) = &args.industry_neutralization {
         config.industry_neutralization = (column != "none").then(|| column.clone());
+    }
+    if let Some(enabled) = args.market_cap_neutralization {
+        config.market_cap_neutralization = enabled;
     }
     config.validate()?;
     let selection = config.resolve_selection()?;

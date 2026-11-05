@@ -50,7 +50,8 @@ pub async fn load(
     let adjustments = query_adjusting_factors(&mut conn, end)?;
     eprintln!("[data] Loading ST history...");
     let st_events = query_stock_st_history(&mut conn, end)?;
-    let needs_market_cap = required_columns.contains(&PanelColumn::MarketCap);
+    let needs_market_cap =
+        config.market_cap_neutralization || required_columns.contains(&PanelColumn::MarketCap);
     let needs_industry = config.industry_neutralization.is_some()
         || required_columns.iter().any(|column| {
             matches!(

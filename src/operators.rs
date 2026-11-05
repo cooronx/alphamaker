@@ -99,6 +99,8 @@ pub fn signed_power(x: Expr, a: Expr) -> Expr {
 }
 
 /// 按指定列分组后减去组内均值，通常按 [日期, 行业] 分组。
+/// 按 [日期, 行业] 分组时，结果等价于对行业哑变量加截距做 OLS 的残差；
+/// 需要同时控制市值时使用 `research::neutralize` 的联合截面回归。
 /// 分组列有空值时返回空值，不将这些行归为一个“未知行业”组。
 pub fn indneutralize(x: Expr, groups: &[Expr]) -> PolarsResult<Expr> {
     polars_ensure!(!groups.is_empty(), InvalidOperation: "neutralization needs grouping keys");

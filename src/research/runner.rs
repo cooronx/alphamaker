@@ -22,7 +22,7 @@ use crate::{
 
 use super::{
     config::ResearchConfig,
-    during, labels,
+    during, labels, neutralize,
     portfolio::{self, PortfolioOutput},
 };
 
@@ -46,7 +46,7 @@ pub struct RunResult {
     pub yearly_summary: Option<DataFrame>,
     pub st_exclusions: DataFrame,
     pub audit: String,
-    /// 行业中性化前的原始因子值；供 `--save` 写入因子库，不写入 CSV。
+    /// 中性化前的原始因子值；供 `--save` 写入因子库，不写入 CSV。
     pub factor_values: DataFrame,
 }
 
@@ -55,7 +55,7 @@ struct RunStats {
     excluded_count: u64,
     star_securities: usize,
     star_factor_rows: usize,
-    industry_missing_factor_rows: usize,
+    neutralization: neutralize::Stats,
 }
 
 /// 一批因子共享的输入；构建一次后每个因子只重算因子值与组合。
@@ -396,15 +396,14 @@ fn run_prepared(
         check(&factor_frame)?;
     }
 
-    // 入库保留行业中性化前的原始因子值；只有开启中性化时才多留一份。
-    let raw_factor_values = config
-        .industry_neutralization
-        .as_ref()
-        .map(|_| factor_frame.clone());
-    let mut industry_missing_factor_rows = 0;
-    if let Some(column) = &config.industry_neutralization {
-        (factor_frame, industry_missing_factor_rows) =
-            neutralize_factor(factor_frame, &prepared.masked, column)?;
+    // 入库保留中性化前的原始因子值；只有开启中性化时才多留一份。
+    let neutralization_enabled =
+        config.industry_neutralization.is_some() || config.market_cap_neutralization;
+    let raw_factor_values = neutralization_enabled.then(|| factor_frame.clone());
+    let mut neutralization = neutralize::Stats::default();
+    if neutralization_enabled {
+        let spec = neutralization_spec(config)?;
+        (factor_frame, neutralization) = neutralize_factor(factor_frame, &prepared.masked, spec)?;
     }
     let star_factor_rows = factor_frame
         .column(schema::PanelColumn::SymbolId.name())?
@@ -453,7 +452,7 @@ fn run_prepared(
             excluded_count: prepared.excluded_count,
             star_securities: prepared.star_securities,
             star_factor_rows,
-            industry_missing_factor_rows,
+            neutralization,
         },
     )?;
     let FactorBacktestInput { factor_values, .. } = input;
@@ -469,59 +468,63 @@ fn run_prepared(
     })
 }
 
-/// 使用面板内按历史日期对齐的行业；只让信号日可入池股票参与均值。
+/// 构造中性化回归设定；行业列只接受申万三级分类。
+fn neutralization_spec(config: &ResearchConfig) -> Result<neutralize::Spec> {
+    let industry = config
+        .industry_neutralization
+        .as_deref()
+        .map(|column| match column {
+            "industry_l1" => Ok(schema::PanelColumn::IndustryL1),
+            "industry_l2" => Ok(schema::PanelColumn::IndustryL2),
+            "industry_l3" => Ok(schema::PanelColumn::IndustryL3),
+            _ => anyhow::bail!("invalid industry column: {column}"),
+        })
+        .transpose()?;
+    Ok(neutralize::Spec {
+        industry,
+        market_cap: config.market_cap_neutralization,
+    })
+}
+
+/// 使用面板内按历史日期对齐的行业和市值；只让信号日可入池股票参与回归。
 fn neutralize_factor(
     values: DataFrame,
     panel: &DataFrame,
-    industry: &str,
-) -> Result<(DataFrame, usize)> {
-    schema::ensure_column(
-        panel,
-        match industry {
-            "industry_l1" => schema::PanelColumn::IndustryL1,
-            "industry_l2" => schema::PanelColumn::IndustryL2,
-            "industry_l3" => schema::PanelColumn::IndustryL3,
-            _ => anyhow::bail!("invalid industry column: {industry}"),
-        },
-    )?;
+    spec: neutralize::Spec,
+) -> Result<(DataFrame, neutralize::Stats)> {
     let keys = [col("signal_date"), col("symbol_id"), col("market")];
+    let mut select = vec![
+        col("date").alias("signal_date"),
+        col("symbol_id"),
+        col("market"),
+    ];
+    if spec.market_cap {
+        schema::ensure_column(panel, schema::PanelColumn::MarketCap)?;
+        select.push(col(schema::PanelColumn::MarketCap.name()));
+    }
+    if let Some(column) = spec.industry {
+        schema::ensure_column(panel, column)?;
+        select.push(
+            polars::prelude::when(col(column.name()).neq(lit("")))
+                .then(col(column.name()))
+                .otherwise(lit(polars::prelude::NULL))
+                .alias(column.name()),
+        );
+    }
     let joined = values
         .lazy()
         .join(
-            panel.clone().lazy().filter(panel::eligible()).select([
-                col("date").alias("signal_date"),
-                col("symbol_id"),
-                col("market"),
-                polars::prelude::when(col(industry).neq(lit("")))
-                    .then(col(industry))
-                    .otherwise(lit(polars::prelude::NULL))
-                    .alias(industry),
-            ]),
+            panel
+                .clone()
+                .lazy()
+                .filter(panel::eligible())
+                .select(select),
             keys.clone(),
             keys,
             JoinArgs::new(JoinType::Inner),
         )
         .collect()?;
-    let missing = joined
-        .clone()
-        .lazy()
-        .filter(col(industry).is_null().and(col("value").is_finite()))
-        .collect()?
-        .height();
-    let result = joined
-        .lazy()
-        .with_column(
-            crate::operators::indneutralize(col("value"), &[col("signal_date"), col(industry)])?
-                .alias("value"),
-        )
-        .select([
-            col("signal_date"),
-            col("symbol_id"),
-            col("market"),
-            col("value"),
-        ])
-        .collect()?;
-    Ok((result, missing))
+    neutralize::apply(joined, spec)
 }
 
 fn run_yearly(
@@ -579,8 +582,12 @@ fn audit_text(
         "source=sources adapters (CQuote + Gildata); no local market files".to_owned(),
         format!("factor={factor_name}"),
         format!("industry_neutralization={}", config.industry_neutralization.as_deref().unwrap_or("none")),
-        format!("industry_missing_factor_rows={}", stats.industry_missing_factor_rows),
-        "industry_neutralization_policy=after raw factor check, before IC and quantiles; demean finite eligible factors by signal date and Shenwan industry; missing industry gives null; original universe retained for coverage; no portfolio industry-weight constraint".to_owned(),
+        format!("market_cap_neutralization={}", config.market_cap_neutralization),
+        format!("industry_missing_factor_rows={}", stats.neutralization.industry_missing_factor_rows),
+        format!("market_cap_missing_factor_rows={}", stats.neutralization.market_cap_missing_factor_rows),
+        format!("neutralization_regression_dates={}", stats.neutralization.regression_dates),
+        format!("market_cap_singular_dates={}", stats.neutralization.market_cap_singular_dates),
+        "neutralization_policy=after raw factor check, before IC and quantiles; per signal date cross-sectional OLS residual on finite eligible factors with enabled industry dummies and log(total market cap); controls fitted jointly with implicit intercept; missing control gives null; no winsorization or standardization; original universe retained for coverage; no portfolio industry or size constraints".to_owned(),
         format!("signal_period={}..{}", config.start, config.end),
         format!("warmup_start={}", config.warmup_start()),
         format!("label_data_end={}", config.label_data_end()),
@@ -800,6 +807,7 @@ mod tests {
             benchmark: super::super::config::default_benchmark(),
             fee_rate: 0.0,
             industry_neutralization: None,
+            market_cap_neutralization: false,
         };
         let source = SourceStats {
             source_rows: 3 * days,
@@ -920,7 +928,7 @@ mod tests {
     }
 
     #[test]
-    fn industry_demeaning_uses_eligible_daily_peers_and_preserves_missing_values() -> Result<()> {
+    fn industry_regression_uses_eligible_daily_peers_and_preserves_missing_values() -> Result<()> {
         let dates = vec![date(2025, 1, 1); 6]
             .into_iter()
             .chain([date(2025, 1, 2); 2])
@@ -932,8 +940,18 @@ mod tests {
             let panel = polars::prelude::df!("date" => dates.clone(), "symbol_id" => symbols,
                 "market" => ["XSHE"; 8], "open" => [Some(1.0), Some(1.0), Some(1.0), None, Some(1.0), Some(1.0), Some(1.0), Some(1.0)],
                 industry => [Some("X"), Some("X"), Some("Y"), Some("X"), None, Some("X"), Some("X"), Some("X")])?;
-            let (neutral, missing) = neutralize_factor(values.clone(), &panel, industry)?;
-            assert_eq!(missing, 1);
+            let column = match industry {
+                "industry_l1" => schema::PanelColumn::IndustryL1,
+                "industry_l2" => schema::PanelColumn::IndustryL2,
+                "industry_l3" => schema::PanelColumn::IndustryL3,
+                _ => unreachable!(),
+            };
+            let spec = neutralize::Spec {
+                industry: Some(column),
+                market_cap: false,
+            };
+            let (neutral, stats) = neutralize_factor(values.clone(), &panel, spec)?;
+            assert_eq!(stats.industry_missing_factor_rows, 1);
             let neutral = neutral
                 .lazy()
                 .sort(["signal_date", "symbol_id"], Default::default())
@@ -951,6 +969,45 @@ mod tests {
                     Some(2.0)
                 ]
             );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn market_cap_neutralization_joins_log_cap_and_excludes_missing() -> Result<()> {
+        let day = date(2025, 1, 1);
+        let symbols = ["A", "B", "C", "D"];
+        let values = polars::prelude::df!(
+            "signal_date" => [day; 4], "symbol_id" => symbols,
+            "market" => ["XSHE"; 4], "value" => [1.0, 3.0, 5.0, 7.0]
+        )?;
+        let panel = polars::prelude::df!(
+            "date" => [day; 4], "symbol_id" => symbols, "market" => ["XSHE"; 4],
+            "open" => [Some(1.0); 4],
+            "market_cap" => [Some(1.0), Some(2.0), None, Some(4.0)]
+        )?;
+        let (neutral, stats) = neutralize_factor(
+            values,
+            &panel,
+            neutralize::Spec {
+                industry: None,
+                market_cap: true,
+            },
+        )?;
+        assert_eq!(stats.market_cap_missing_factor_rows, 1);
+        let neutral = neutral
+            .lazy()
+            .sort(["symbol_id"], Default::default())
+            .collect()?;
+        let actual: Vec<_> = neutral.column("value")?.f64()?.iter().collect();
+        for (actual, expected) in actual
+            .iter()
+            .zip([1.0 / 3.0, -2.0 / 3.0, f64::NAN, 1.0 / 3.0])
+        {
+            match actual {
+                Some(actual) => assert!((*actual - expected).abs() < 1e-12),
+                None => assert!(expected.is_nan()),
+            }
         }
         Ok(())
     }
@@ -975,6 +1032,7 @@ mod tests {
             benchmark: super::super::config::default_benchmark(),
             fee_rate: 0.0,
             industry_neutralization: None,
+            market_cap_neutralization: false,
         };
         let source = SourceStats {
             source_rows: 3 * days,
@@ -1061,6 +1119,7 @@ mod tests {
             benchmark: super::super::config::default_benchmark(),
             fee_rate: 0.0,
             industry_neutralization: None,
+            market_cap_neutralization: false,
         };
         let source = SourceStats {
             source_rows: 15,

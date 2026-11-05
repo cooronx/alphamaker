@@ -16,6 +16,8 @@ benchmark = "000300.XSHG"
 fee_rate = 0.0001
 # 可选：省略关闭；支持 industry_l1、industry_l2、industry_l3
 industry_neutralization = "industry_l1"
+# 可选：市值中性化，使用 log(总市值)；可与行业中性化同时启用
+market_cap_neutralization = true
 # 可选：输出逐笔调仓明细 rebalance.csv；默认 false
 # write_trades = true
 
@@ -43,7 +45,7 @@ cargo run --release -- backtest --save
 `factordb.factor_data`；数据库和表由 `init.sql` 创建。`factor_id` 为 ClickHouse
 `UUID`，新因子由 `generateUUIDv4()` 生成，同名因子复用已有 id。`factor_data.symbol`
 保存带市场后缀的完整代码（例如 `000001.XSHE`），只写入有限因子值，空值不写入。
-入库的是行业中性化前的原始因子值，因此 `--industry-neutralization` 不会改变写入内容。
+入库的是中性化前的原始因子值，因此 `--industry-neutralization` 和 `--market-cap-neutralization` 不会改变写入内容。
 未配置 `[ckdb_factor]` 时普通回测仍可运行，只有 `--save` 会报错。
 
 ```toml
@@ -57,9 +59,11 @@ pass = ""
 
 `config.local.toml` 包含连接口令，继续由 Git 忽略。
 
-行业中性在原始因子计算及校验后、IC 和分组前执行，使用信号日有效股票池中有限因子值的申万行业均值。行业来自已有历史行业面板，缺失或空行业的因子值置空；股票池分母保持不变，覆盖率体现损失，`data_audit.txt` 记录 `industry_missing_factor_rows`。单股票行业去均值后为零。不额外标准化，也不约束组合行业权重。普通股票历史行业以公告日生效，科创板取生效日与公告日较晚者；不保证供应商历史回填数据的实际入库时间。
+中性化在原始因子计算及校验后、IC 和分组前执行。每个信号日，在有效股票池中只使用因子值有限且已启用控制变量完整的股票，做一次横截面 OLS：行业中性化加入申万行业哑变量，市值中性化加入 `log(总市值)`，回归含截距。行业和市值同时启用时两者在同一次回归中联合拟合，取同一个残差，而不是先行业去均值再单独做市值回归。只启用行业控制时，结果等价于行业内去均值；只启用市值控制时，等价于以 log 市值为解释变量的一元回归。
 
-命令行可用 `--industry-neutralization industry_l1` 开启，或 `--industry-neutralization none` 关闭。启用时默认结果目录增加 `_industry_l1_neutral` 等后缀；显式 `output_dir` 仍按指定目录写入。省略配置时保留原行为。
+缺失行业、缺失或非正市值的因子值置空；股票池分母保持不变，覆盖率体现损失，`data_audit.txt` 记录 `industry_missing_factor_rows`、`market_cap_missing_factor_rows`、`neutralization_regression_dates` 和 `market_cap_singular_dates`。不额外缩尾或标准化，也不约束组合行业或市值权重。普通股票历史行业以公告日生效，科创板取生效日与公告日较晚者；不保证供应商历史回填数据的实际入库时间。
+
+命令行可用 `--industry-neutralization industry_l1` 开启行业中性化、`--market-cap-neutralization true` 开启市值中性化；`--industry-neutralization none` 或 `--market-cap-neutralization false` 分别关闭。行业中性化启用时默认结果目录增加 `_industry_l1_neutral` 等后缀；只启用市值中性化时增加 `_market_cap_neutral`；同时启用时增加 `_industry_l1_market_cap_neutral`。显式 `output_dir` 仍按指定目录写入。省略配置时保留原行为。
 
 ## 批量因子与因子组
 

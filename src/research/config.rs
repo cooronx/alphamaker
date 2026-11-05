@@ -59,9 +59,12 @@ pub struct ResearchConfig {
     /// 双边手续费率；卖出另加固定万分之五印花税。
     #[serde(default)]
     pub fee_rate: f64,
-    /// 因子后处理：按信号日同行业去均值；省略关闭，可选 industry_l1/l2/l3。
+    /// 因子后处理：按信号日行业哑变量做截面回归；省略关闭，可选 industry_l1/l2/l3。
     #[serde(default)]
     pub industry_neutralization: Option<String>,
+    /// 因子后处理：按信号日 log(总市值) 做截面回归；与行业中性化同时启用时联合回归。
+    #[serde(default)]
+    pub market_cap_neutralization: bool,
 }
 
 pub fn default_benchmark() -> String {
@@ -111,11 +114,15 @@ impl ResearchConfig {
     /// 结果目录。单因子显式选择保持旧版平铺目录；组和批量选择返回父目录。
     pub fn output_dir(&self, selection: &crate::factors::ResolvedSelection) -> PathBuf {
         self.output_dir.clone().unwrap_or_else(|| {
-            let suffix = self
-                .industry_neutralization
-                .as_ref()
-                .map(|column| format!("_{column}_neutral"))
-                .unwrap_or_default();
+            let suffix = match (
+                &self.industry_neutralization,
+                self.market_cap_neutralization,
+            ) {
+                (None, false) => String::new(),
+                (Some(column), false) => format!("_{column}_neutral"),
+                (None, true) => "_market_cap_neutral".to_owned(),
+                (Some(column), true) => format!("_{column}_market_cap_neutral"),
+            };
             let label = if selection.uses_batch_layout() {
                 selection.label.as_str()
             } else {
@@ -275,6 +282,7 @@ exclude_st = false
             config.industry_neutralization.as_deref(),
             Some("industry_l2")
         );
+        assert!(!config.market_cap_neutralization);
         assert!(!config.universe.exclude_st);
         assert!(config.yearly);
         assert!(config.write_trades);
@@ -285,6 +293,41 @@ exclude_st = false
             ".data/backtests/alpha003_20100101_20190430_industry_l2_neutral"
         );
         config.validate()?;
+        Ok(())
+    }
+
+    #[test]
+    fn market_cap_neutralization_parses_and_names_output() -> Result<()> {
+        let config = ResearchConfig::parse(
+            r#"
+factor = "alpha003"
+start = "2025-01-01"
+end = "2025-12-31"
+market_cap_neutralization = true
+"#,
+        )?;
+        assert!(config.market_cap_neutralization);
+        let selection = config.resolve_selection()?;
+        assert_eq!(
+            config.output_dir(&selection).to_string_lossy(),
+            ".data/backtests/alpha003_20250101_20251231_market_cap_neutral"
+        );
+
+        let config = ResearchConfig::parse(
+            r#"
+factor = "alpha003"
+start = "2025-01-01"
+end = "2025-12-31"
+industry_neutralization = "industry_l2"
+market_cap_neutralization = true
+"#,
+        )?;
+        config.validate()?;
+        let selection = config.resolve_selection()?;
+        assert_eq!(
+            config.output_dir(&selection).to_string_lossy(),
+            ".data/backtests/alpha003_20250101_20251231_industry_l2_market_cap_neutral"
+        );
         Ok(())
     }
 
@@ -338,6 +381,7 @@ end = "2025-12-31"
         assert_eq!(config.benchmark, "000300.XSHG");
         assert_eq!(config.fee_rate, 0.0);
         assert!(config.industry_neutralization.is_none());
+        assert!(!config.market_cap_neutralization);
         assert!(!config.write_trades);
         assert_eq!(config.universe.prefixes, DEFAULT_PREFIXES);
         assert_eq!(

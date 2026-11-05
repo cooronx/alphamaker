@@ -5,6 +5,7 @@
 pub mod config;
 pub mod dataset;
 pub mod labels;
+pub mod neutralize;
 pub mod portfolio;
 pub mod runner;
 pub mod store;

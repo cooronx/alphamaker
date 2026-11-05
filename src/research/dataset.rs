@@ -152,6 +152,7 @@ pub fn backtest_scores(
     config.start = start;
     config.end = end;
     config.industry_neutralization = None;
+    config.market_cap_neutralization = false;
     config.validate()?;
     let universe = read_parquet(data_dir, "universe")?
         .lazy()
@@ -240,7 +241,7 @@ pub fn backtest_scores(
     fs::write(
         output_dir.join("data_audit.txt"),
         format!(
-            "factor=lightgbm\nsignal_period={start}..{end}\nlabel_lag={}\nportfolio_fee_rate={}\nportfolio_sell_stamp_tax_rate={}\nportfolio_benchmark={}\nindustry_neutralization=none\nrebalance_horizon={horizon}\nsnapshot={}\nscores={}\n",
+            "factor=lightgbm\nsignal_period={start}..{end}\nlabel_lag={}\nportfolio_fee_rate={}\nportfolio_sell_stamp_tax_rate={}\nportfolio_benchmark={}\nindustry_neutralization=none\nmarket_cap_neutralization=none\nrebalance_horizon={horizon}\nsnapshot={}\nscores={}\n",
             config.label_lag,
             config.fee_rate,
             SELL_STAMP_TAX_RATE,
