@@ -14,7 +14,10 @@ use crate::data::schema::PanelColumn;
 use self::alpha101::{
     alpha001, alpha002, alpha003, alpha004, alpha005, alpha006, alpha007, alpha008, alpha009,
     alpha010, alpha011, alpha012, alpha013, alpha014, alpha015, alpha016, alpha017, alpha018,
-    alpha019, alpha020,
+    alpha019, alpha020, alpha021, alpha022, alpha023, alpha024, alpha025, alpha026, alpha027,
+    alpha028, alpha029, alpha030, alpha031, alpha032, alpha033, alpha034, alpha035, alpha036,
+    alpha037, alpha038, alpha039, alpha040, alpha041, alpha042, alpha043, alpha044, alpha045,
+    alpha046, alpha047, alpha048, alpha049, alpha050,
 };
 
 pub struct FactorSpec {
@@ -35,7 +38,11 @@ pub struct FactorGroup {
 const FACTOR_NAMES: &[&str] = &[
     "alpha001", "alpha002", "alpha003", "alpha004", "alpha005", "alpha006", "alpha007", "alpha008",
     "alpha009", "alpha010", "alpha011", "alpha012", "alpha013", "alpha014", "alpha015", "alpha016",
-    "alpha017", "alpha018", "alpha019", "alpha020",
+    "alpha017", "alpha018", "alpha019", "alpha020", "alpha021", "alpha022", "alpha023", "alpha024",
+    "alpha025", "alpha026", "alpha027", "alpha028", "alpha029", "alpha030", "alpha031", "alpha032",
+    "alpha033", "alpha034", "alpha035", "alpha036", "alpha037", "alpha038", "alpha039", "alpha040",
+    "alpha041", "alpha042", "alpha043", "alpha044", "alpha045", "alpha046", "alpha047", "alpha048",
+    "alpha049", "alpha050",
 ];
 
 pub const GROUPS: &[FactorGroup] = &[FactorGroup {
@@ -289,6 +296,248 @@ pub const ALPHA020: FactorSpec = FactorSpec {
     check: None,
 };
 
+pub const ALPHA021: FactorSpec = FactorSpec {
+    name: "alpha021",
+    required_columns: &[PanelColumn::Close, PanelColumn::Volume],
+    compute: alpha021,
+    check: None,
+};
+
+pub const ALPHA022: FactorSpec = FactorSpec {
+    name: "alpha022",
+    required_columns: &[PanelColumn::High, PanelColumn::Volume, PanelColumn::Close],
+    compute: alpha022,
+    check: None,
+};
+
+pub const ALPHA023: FactorSpec = FactorSpec {
+    name: "alpha023",
+    required_columns: &[PanelColumn::High],
+    compute: alpha023,
+    check: None,
+};
+
+pub const ALPHA024: FactorSpec = FactorSpec {
+    name: "alpha024",
+    required_columns: &[PanelColumn::Close],
+    compute: alpha024,
+    check: None,
+};
+
+pub const ALPHA025: FactorSpec = FactorSpec {
+    name: "alpha025",
+    required_columns: &[
+        PanelColumn::Returns,
+        PanelColumn::Volume,
+        PanelColumn::Vwap,
+        PanelColumn::High,
+        PanelColumn::Close,
+    ],
+    compute: alpha025,
+    check: None,
+};
+
+pub const ALPHA026: FactorSpec = FactorSpec {
+    name: "alpha026",
+    required_columns: &[PanelColumn::Volume, PanelColumn::High],
+    compute: alpha026,
+    check: None,
+};
+
+pub const ALPHA027: FactorSpec = FactorSpec {
+    name: "alpha027",
+    required_columns: &[PanelColumn::Volume, PanelColumn::Vwap],
+    compute: alpha027,
+    check: None,
+};
+
+pub const ALPHA028: FactorSpec = FactorSpec {
+    name: "alpha028",
+    required_columns: &[
+        PanelColumn::Volume,
+        PanelColumn::Low,
+        PanelColumn::High,
+        PanelColumn::Close,
+    ],
+    compute: alpha028,
+    check: None,
+};
+
+pub const ALPHA029: FactorSpec = FactorSpec {
+    name: "alpha029",
+    required_columns: &[PanelColumn::Close, PanelColumn::Returns],
+    compute: alpha029,
+    check: None,
+};
+
+pub const ALPHA030: FactorSpec = FactorSpec {
+    name: "alpha030",
+    required_columns: &[PanelColumn::Close, PanelColumn::Volume],
+    compute: alpha030,
+    check: None,
+};
+
+pub const ALPHA031: FactorSpec = FactorSpec {
+    name: "alpha031",
+    required_columns: &[PanelColumn::Close, PanelColumn::Volume, PanelColumn::Low],
+    compute: alpha031,
+    check: None,
+};
+
+pub const ALPHA032: FactorSpec = FactorSpec {
+    name: "alpha032",
+    required_columns: &[PanelColumn::Close, PanelColumn::Vwap],
+    compute: alpha032,
+    check: None,
+};
+
+pub const ALPHA033: FactorSpec = FactorSpec {
+    name: "alpha033",
+    required_columns: &[PanelColumn::Open, PanelColumn::Close],
+    compute: alpha033,
+    check: None,
+};
+
+pub const ALPHA034: FactorSpec = FactorSpec {
+    name: "alpha034",
+    required_columns: &[PanelColumn::Returns, PanelColumn::Close],
+    compute: alpha034,
+    check: None,
+};
+
+pub const ALPHA035: FactorSpec = FactorSpec {
+    name: "alpha035",
+    required_columns: &[
+        PanelColumn::Volume,
+        PanelColumn::Close,
+        PanelColumn::High,
+        PanelColumn::Low,
+        PanelColumn::Returns,
+    ],
+    compute: alpha035,
+    check: None,
+};
+
+pub const ALPHA036: FactorSpec = FactorSpec {
+    name: "alpha036",
+    required_columns: &[
+        PanelColumn::Close,
+        PanelColumn::Open,
+        PanelColumn::Volume,
+        PanelColumn::Returns,
+        PanelColumn::Vwap,
+    ],
+    compute: alpha036,
+    check: None,
+};
+
+pub const ALPHA037: FactorSpec = FactorSpec {
+    name: "alpha037",
+    required_columns: &[PanelColumn::Open, PanelColumn::Close],
+    compute: alpha037,
+    check: None,
+};
+
+pub const ALPHA038: FactorSpec = FactorSpec {
+    name: "alpha038",
+    required_columns: &[PanelColumn::Close, PanelColumn::Open],
+    compute: alpha038,
+    check: None,
+};
+
+pub const ALPHA039: FactorSpec = FactorSpec {
+    name: "alpha039",
+    required_columns: &[
+        PanelColumn::Close,
+        PanelColumn::Volume,
+        PanelColumn::Returns,
+    ],
+    compute: alpha039,
+    check: None,
+};
+
+pub const ALPHA040: FactorSpec = FactorSpec {
+    name: "alpha040",
+    required_columns: &[PanelColumn::High, PanelColumn::Volume],
+    compute: alpha040,
+    check: None,
+};
+
+pub const ALPHA041: FactorSpec = FactorSpec {
+    name: "alpha041",
+    required_columns: &[PanelColumn::High, PanelColumn::Low, PanelColumn::Vwap],
+    compute: alpha041,
+    check: None,
+};
+
+pub const ALPHA042: FactorSpec = FactorSpec {
+    name: "alpha042",
+    required_columns: &[PanelColumn::Vwap, PanelColumn::Close],
+    compute: alpha042,
+    check: None,
+};
+
+pub const ALPHA043: FactorSpec = FactorSpec {
+    name: "alpha043",
+    required_columns: &[PanelColumn::Volume, PanelColumn::Close],
+    compute: alpha043,
+    check: None,
+};
+
+pub const ALPHA044: FactorSpec = FactorSpec {
+    name: "alpha044",
+    required_columns: &[PanelColumn::High, PanelColumn::Volume],
+    compute: alpha044,
+    check: None,
+};
+
+pub const ALPHA045: FactorSpec = FactorSpec {
+    name: "alpha045",
+    required_columns: &[PanelColumn::Close, PanelColumn::Volume],
+    compute: alpha045,
+    check: None,
+};
+
+pub const ALPHA046: FactorSpec = FactorSpec {
+    name: "alpha046",
+    required_columns: &[PanelColumn::Close],
+    compute: alpha046,
+    check: None,
+};
+
+pub const ALPHA047: FactorSpec = FactorSpec {
+    name: "alpha047",
+    required_columns: &[
+        PanelColumn::Close,
+        PanelColumn::Volume,
+        PanelColumn::High,
+        PanelColumn::Vwap,
+    ],
+    compute: alpha047,
+    check: None,
+};
+
+pub const ALPHA048: FactorSpec = FactorSpec {
+    name: "alpha048",
+    required_columns: &[PanelColumn::Close, PanelColumn::IndustryL2],
+    compute: alpha048,
+    check: None,
+};
+
+pub const ALPHA049: FactorSpec = FactorSpec {
+    name: "alpha049",
+    required_columns: &[PanelColumn::Close],
+    compute: alpha049,
+    check: None,
+};
+
+pub const ALPHA050: FactorSpec = FactorSpec {
+    name: "alpha050",
+    required_columns: &[PanelColumn::Volume, PanelColumn::Vwap],
+    compute: alpha050,
+    check: None,
+};
+
 pub fn lookup(name: &str) -> Option<&'static FactorSpec> {
     match name {
         "alpha001" => Some(&ALPHA001),
@@ -311,6 +560,36 @@ pub fn lookup(name: &str) -> Option<&'static FactorSpec> {
         "alpha018" => Some(&ALPHA018),
         "alpha019" => Some(&ALPHA019),
         "alpha020" => Some(&ALPHA020),
+        "alpha021" => Some(&ALPHA021),
+        "alpha022" => Some(&ALPHA022),
+        "alpha023" => Some(&ALPHA023),
+        "alpha024" => Some(&ALPHA024),
+        "alpha025" => Some(&ALPHA025),
+        "alpha026" => Some(&ALPHA026),
+        "alpha027" => Some(&ALPHA027),
+        "alpha028" => Some(&ALPHA028),
+        "alpha029" => Some(&ALPHA029),
+        "alpha030" => Some(&ALPHA030),
+        "alpha031" => Some(&ALPHA031),
+        "alpha032" => Some(&ALPHA032),
+        "alpha033" => Some(&ALPHA033),
+        "alpha034" => Some(&ALPHA034),
+        "alpha035" => Some(&ALPHA035),
+        "alpha036" => Some(&ALPHA036),
+        "alpha037" => Some(&ALPHA037),
+        "alpha038" => Some(&ALPHA038),
+        "alpha039" => Some(&ALPHA039),
+        "alpha040" => Some(&ALPHA040),
+        "alpha041" => Some(&ALPHA041),
+        "alpha042" => Some(&ALPHA042),
+        "alpha043" => Some(&ALPHA043),
+        "alpha044" => Some(&ALPHA044),
+        "alpha045" => Some(&ALPHA045),
+        "alpha046" => Some(&ALPHA046),
+        "alpha047" => Some(&ALPHA047),
+        "alpha048" => Some(&ALPHA048),
+        "alpha049" => Some(&ALPHA049),
+        "alpha050" => Some(&ALPHA050),
         _ => None,
     }
 }

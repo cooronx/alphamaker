@@ -300,9 +300,30 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
     .lazy()
     .with_column(col("date").cast(DataType::Date));
 
+    assert_eq!(factors::names().len(), 50);
+    let input = input.with_column(lit("industry").alias("industry_l2"));
     for &name in factors::names() {
         let spec = factors::lookup(name).unwrap();
-        let output = (spec.compute)(input.clone())?.collect()?;
+        let mut required = vec![
+            col("date"),
+            col("symbol_id"),
+            col("market"),
+            col("instrument_type"),
+        ];
+        required.extend(
+            spec.required_columns
+                .iter()
+                .map(|column| col(column.name())),
+        );
+        let selected = input.clone().select(required);
+        let output = (spec.compute)(selected.clone())?.collect()?;
+        let cutoff = col("date").cast(DataType::Int32).lt(lit(255));
+        let prefix = (spec.compute)(selected.filter(cutoff.clone()))?.collect()?;
+        let expected = output.clone().lazy().filter(cutoff).collect()?;
+        assert!(
+            prefix.equals_missing(&expected),
+            "{name} depends on future rows"
+        );
         assert_eq!(output.height(), DAYS * securities.len(), "{name}");
         assert_eq!(output.width(), 5, "{name}");
         assert_eq!(
@@ -323,5 +344,138 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
             "{name} produced no finite values"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn new_alphas_match_known_values_and_branch_boundaries() -> PolarsResult<()> {
+    use prismalpha::factors::alpha101::*;
+    let input = df!(
+        "date" => (0..260).collect::<Vec<i32>>(),
+        "symbol_id" => vec!["same"; 260], "market" => vec!["SH"; 260],
+        "instrument_type" => vec![1u32; 260],
+        "close" => (1..=260).map(|x| x as f64).collect::<Vec<_>>(),
+        "high" => (2..=261).map(|x| x as f64).collect::<Vec<_>>(),
+        "volume" => vec![100.0; 260], "industry_l2" => vec!["industry"; 260]
+    )?
+    .lazy();
+    for (name, expected) in [
+        ("alpha021", -1.0),
+        ("alpha023", -2.0),
+        ("alpha024", -3.0),
+        ("alpha030", 0.0),
+        ("alpha046", -1.0),
+        ("alpha049", -1.0),
+    ] {
+        let output = (factors::lookup(name).unwrap().compute)(input.clone())?.collect()?;
+        let actual = output.column(name)?.f64()?.get(259).unwrap();
+        assert!(
+            (actual - expected).abs() < 1e-10,
+            "{name}: {actual} != {expected}"
+        );
+        assert_eq!(output.column(name)?.f64()?.get(0), None);
+    }
+    for (last, expected46, expected49) in [
+        (80.0, 1.0, 1.0),
+        (99.0, 1.0, 4.0),
+        (100.0, 3.0, 3.0),
+        (102.5, 0.5, 0.5),
+        (103.0, -1.0, 0.0),
+    ] {
+        let changed = input.clone().with_column(
+            when(col("date").eq(lit(259)))
+                .then(lit(last))
+                .when(col("date").eq(lit(258)))
+                .then(lit(103.0))
+                .otherwise(lit(100.0))
+                .alias("close"),
+        );
+        for (name, expected) in [("alpha046", expected46), ("alpha049", expected49)] {
+            let output = (factors::lookup(name).unwrap().compute)(changed.clone())?.collect()?;
+            assert_eq!(
+                output.column(name)?.f64()?.get(259),
+                Some(expected),
+                "{name}, close={last}"
+            );
+        }
+    }
+    let zero_volume = input
+        .clone()
+        .with_columns([lit(100.0).alias("close"), lit(0.0).alias("volume")]);
+    let output = alpha021(zero_volume)?.collect()?;
+    assert_eq!(output.column("alpha021")?.null_count(), 260);
+    let zero_price = input.clone().with_column(lit(0.0).alias("close"));
+    let output = alpha024(zero_price)?.collect()?;
+    assert_eq!(output.column("alpha024")?.null_count(), 260);
+    // 二级行业缺失时不参与行业中性化。
+    let output =
+        alpha048(input.with_column(lit(NULL).cast(DataType::String).alias("industry_l2")))?
+            .collect()?;
+    assert_eq!(output.column("alpha048")?.null_count(), 260);
+    let zeros = df!("date" => [0], "symbol_id" => ["x"], "market" => ["SH"],
+        "instrument_type" => [1u32], "open" => [0.0], "close" => [0.0])?
+    .lazy();
+    assert_eq!(
+        alpha033(zeros)?.collect()?.column("alpha033")?.null_count(),
+        1
+    );
+    Ok(())
+}
+
+#[test]
+fn alpha048_matches_independent_level2_industry_residuals() -> PolarsResult<()> {
+    use prismalpha::factors::alpha101::alpha048;
+    let mut dates = Vec::new();
+    let mut markets = Vec::new();
+    let mut kinds = Vec::new();
+    let mut industries = Vec::new();
+    let mut prices = Vec::new();
+    for day in (0..252).rev() {
+        for i in 0..4 {
+            dates.push(day);
+            markets.push(if i == 1 { "SZ" } else { "SH" });
+            kinds.push(if i < 2 { 1u32 } else { i as u32 });
+            industries.push(match i {
+                0 | 1 => Some("pair"),
+                2 => Some("singleton"),
+                _ => None,
+            });
+            prices.push(100.0 + (i + 1) as f64 * ((day + 1) as f64).powi(2));
+        }
+    }
+    let input = df!("date" => dates, "symbol_id" => vec!["same"; 1008],
+        "market" => markets, "instrument_type" => kinds,
+        "industry_l2" => industries, "close" => prices)?
+    .lazy();
+    let output = alpha048(input)?.collect()?;
+    assert_eq!(
+        output
+            .clone()
+            .lazy()
+            .filter(col("date").lt(lit(251)))
+            .collect()?
+            .column("alpha048")?
+            .null_count(),
+        251 * 4
+    );
+    let last = output
+        .lazy()
+        .filter(col("date").eq(lit(251)))
+        .sort(["instrument_type", "market"], Default::default())
+        .collect()?;
+    // 二次价格序列的相邻日差分完全相关。
+    let price = |i: usize, day: usize| 100.0 + (i + 1) as f64 * ((day + 1) as f64).powi(2);
+    let raw = |i| (price(i, 251) - price(i, 250)) / price(i, 251);
+    let avg = (raw(0) + raw(1)) / 2.0;
+    for i in 0..2 {
+        let denominator: f64 = (2..252)
+            .map(|day| ((price(i, day) - price(i, day - 1)) / price(i, day - 1)).powi(2))
+            .sum();
+        let expected = (raw(i) - avg) / denominator;
+        let actual = last.column("alpha048")?.f64()?.get(i).unwrap();
+        assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
+    }
+    assert_eq!(last.column("alpha048")?.f64()?.get(2), Some(0.0));
+    assert_eq!(last.column("alpha048")?.f64()?.get(3), None);
     Ok(())
 }
