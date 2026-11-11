@@ -7,8 +7,7 @@ import json
 import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import SimpleNamespace
-
+import duckdb
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -60,16 +59,18 @@ def synthetic_snapshot(root):
     )
     values = pd.DataFrame(factors)
 
-    class FactorSource:
-        def query(self, query, parameters):
-            assert "FINAL" in query and parameters["names"] == ["alpha001", "alpha002"]
-            return SimpleNamespace(result_rows=[("alpha001", ids[0], days[0].date(), days[-1].date()),
-                                                ("alpha002", ids[1], days[0].date(), days[-1].date())])
-
-        def query_df(self, query, parameters):
-            assert "FINAL" in query
-            return values.loc[(values.signal_date >= pd.Timestamp(parameters["start"]))
-                              & (values.signal_date < pd.Timestamp(parameters["stop"]))].copy()
+    source = duckdb.connect(":memory:")
+    source.execute((Path(__file__).resolve().parent.parent / "init.sql").read_text())
+    source.executemany(
+        "INSERT INTO factor_meta (factor_name, factor_id, start_date, end_date) VALUES (?, ?, ?, ?)",
+        [("alpha001", ids[0], days[0].date(), days[-1].date()),
+         ("alpha002", ids[1], days[0].date(), days[-1].date())],
+    )
+    source.executemany(
+        "INSERT INTO factor_data (factor_id, dt, symbol, value) VALUES (?, ?, ?, ?)",
+        [(row.factor_id, row.signal_date.date(), row.symbol, row.value)
+         for row in values.itertuples(index=False)],
+    )
 
     config = MakerConfig(
         dataset=DatasetConfig(
@@ -91,7 +92,7 @@ def synthetic_snapshot(root):
         ),
         lightgbm={"num_leaves": 7, "min_data_in_leaf": 5, "lambda_l2": 0.1},
     )
-    return config, FactorSource()
+    return config, source
 
 
 def check(rust_bin=None):
@@ -173,9 +174,14 @@ def check(rust_bin=None):
 def check_database(path):
     client = factor_client(path)
     try:
-        factor_id, day = client.query("SELECT toString(factor_id),start_date FROM factor_meta FINAL ORDER BY factor_name LIMIT 1").result_rows[0]
-        expected = client.query("SELECT count() FROM factor_data FINAL WHERE factor_id={id:UUID} AND dt={day:Date}",
-                                parameters={"id": factor_id, "day": day}).result_rows[0][0]
+        factor_id, day = client.execute(
+            "SELECT factor_id, start_date FROM factor_meta ORDER BY factor_name LIMIT 1"
+        ).fetchone()
+        factor_id = str(factor_id)
+        expected = client.execute(
+            "SELECT count(*) FROM factor_data WHERE factor_id = ? AND dt = ?",
+            [factor_id, day],
+        ).fetchone()[0]
         values = read_factor_values(client, [factor_id], day, day + timedelta(days=1))
         assert expected > 0 and len(values) == expected, f"factor reader returned {len(values)} of {expected} rows"
         assert set(values.factor_id.astype(str)) == {factor_id}

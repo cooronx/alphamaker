@@ -85,24 +85,30 @@ def assemble_month(
 
 
 def factor_client(path: str | Path):
-    import clickhouse_connect
+    import duckdb
 
-    config = read_toml(path)["ckdb_factor"]
-    return clickhouse_connect.get_client(
-        host=config["host"], port=config["http_port"], database=config["dbname"],
-        username=config["username"], password=config["pass"],
-        connect_timeout=10, send_receive_timeout=120,
-    )
+    config_path = Path(path).resolve()
+    config = read_toml(config_path)["duckdb_factor"]
+    database = Path(config["path"]).expanduser()
+    if not database.is_absolute() and str(database) != ":memory:":
+        database = config_path.parent / database
+    if str(database) != ":memory:":
+        database.parent.mkdir(parents=True, exist_ok=True)
+    return duckdb.connect(str(database))
+
+
+def _placeholders(values: Sequence[Any]) -> str:
+    if not values:
+        raise ValueError("factor selection must not be empty")
+    return ", ".join("?" for _ in values)
 
 
 def read_factor_values(client, ids: Sequence[str], start, stop):
-    # 保留 UUID 类型，避免同名字符串别名替换 WHERE 中的 factor_id。
-    return client.query_df(
-        "SELECT dt AS signal_date, symbol, factor_id, value "
-        "FROM factor_data FINAL WHERE factor_id IN {ids:Array(UUID)} "
-        "AND dt >= {start:Date} AND dt < {stop:Date}",
-        parameters={"ids": ids, "start": start, "stop": stop},
-    )
+    return client.execute(
+        "SELECT dt AS signal_date, symbol, factor_id, value FROM factor_data "
+        f"WHERE factor_id IN ({_placeholders(ids)}) AND dt >= ? AND dt < ?",
+        [*map(str, ids), start, stop],
+    ).df()
 
 
 def prepare(config: MakerConfig, client=None) -> dict[str, Any]:
@@ -137,11 +143,11 @@ def prepare(config: MakerConfig, client=None) -> dict[str, Any]:
     owned_client = client is None
     client = factor_client(options.database_config) if owned_client else client
     try:
-        rows = client.query(
-            "SELECT factor_name, toString(factor_id), start_date, end_date "
-            "FROM factor_meta FINAL WHERE factor_name IN {names:Array(String)}",
-            parameters={"names": features},
-        ).result_rows
+        rows = client.execute(
+            "SELECT factor_name, factor_id, start_date, end_date FROM factor_meta "
+            f"WHERE factor_name IN ({_placeholders(features)})",
+            features,
+        ).fetchall()
         if len(rows) != len(features) or {row[0] for row in rows} != set(features):
             raise ValueError("missing or ambiguous factor metadata; inspect factor_meta")
         id_to_name = factor_names_by_id(rows)

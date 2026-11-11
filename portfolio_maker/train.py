@@ -299,7 +299,7 @@ def _build_run_manifest(
             "python": platform.python_version(),
             **{
                 name: version(name)
-                for name in ["lightgbm", "pandas", "numpy", "pyarrow", "clickhouse-connect"]
+                for name in ["lightgbm", "pandas", "numpy", "pyarrow", "duckdb"]
             },
         },
         "score_hashes": {

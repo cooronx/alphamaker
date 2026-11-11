@@ -12,7 +12,7 @@ dependencies = [
     "pandas>=2.2,<4",
     "numpy>=1.26",
     "pyarrow>=18",
-    "clickhouse-connect>=0.8",
+    "duckdb>=1.4",
 ]
 
 [project.scripts]
