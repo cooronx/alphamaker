@@ -1,18 +1,14 @@
-//! 将回测使用的原始因子值写入 ClickHouse 因子库。
+//! 将回测使用的原始因子值写入 DuckDB 因子库。
 //!
-//! `factor_meta.factor_id` 由 ClickHouse 的 `generateUUIDv4()` 生成；同名因子
-//! 复用已有 id，并累计维护数据日期范围。`factor_data.symbol` 使用带市场后缀
-//! 的规范完整代码，例如 `000001.XSHE`。
+//! `factor_meta.factor_id` 默认由 DuckDB 的 `uuid()` 生成；同名因子复用已有 id，
+//! 并累计维护数据日期范围。`factor_data.symbol` 使用带市场后缀的规范完整代码，
+//! 例如 `000001.XSHE`。主键 UPSERT 保留原 ReplacingMergeTree 的去重覆盖语义。
 
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
-use clickhouse::Client;
+use duckdb::{Connection, params};
 use polars::prelude::DataFrame;
-use serde::{Deserialize, Serialize};
 use uuid::Uuid;
-
-const FACTOR_META_TABLE: &str = "factor_meta";
-const FACTOR_DATA_TABLE: &str = "factor_data";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StoreStats {
@@ -29,58 +25,12 @@ struct FactorRange {
     end_date: NaiveDate,
 }
 
-#[derive(clickhouse::Row, Serialize)]
-struct NewFactorMetaRow {
-    factor_name: String,
-    #[serde(with = "clickhouse::serde::chrono::date")]
-    start_date: NaiveDate,
-    #[serde(with = "clickhouse::serde::chrono::date")]
-    end_date: NaiveDate,
-}
-
-#[derive(clickhouse::Row, Serialize)]
-struct FactorMetaRow {
-    #[serde(with = "clickhouse::serde::uuid")]
-    factor_id: Uuid,
-    factor_name: String,
-    #[serde(with = "clickhouse::serde::chrono::date")]
-    start_date: NaiveDate,
-    #[serde(with = "clickhouse::serde::chrono::date")]
-    end_date: NaiveDate,
-}
-
-#[derive(clickhouse::Row, Deserialize)]
-struct ExistingFactorMeta {
-    #[serde(with = "clickhouse::serde::uuid")]
-    factor_id: Uuid,
-    #[serde(with = "clickhouse::serde::chrono::date")]
-    start_date: NaiveDate,
-    #[serde(with = "clickhouse::serde::chrono::date")]
-    end_date: NaiveDate,
-}
-
-#[derive(clickhouse::Row, Deserialize)]
-struct FactorIdRow {
-    #[serde(with = "clickhouse::serde::uuid")]
-    factor_id: Uuid,
-}
-
-#[derive(clickhouse::Row, Serialize)]
-struct FactorDataRow {
-    #[serde(with = "clickhouse::serde::uuid")]
-    factor_id: Uuid,
-    #[serde(with = "clickhouse::serde::chrono::date")]
-    dt: NaiveDate,
-    symbol: String,
-    value: f64,
-}
-
-/// 写入一个因子的元信息和全部有限因子值。
+/// 在一个事务中写入一个因子的元信息和全部有限因子值。
 ///
 /// 同名因子复用原有 UUID；元信息日期范围取新旧数据的并集。
 /// 空值、NaN 和无穷大不会入库。
-pub async fn store_factor(
-    client: &Client,
+pub fn store_factor(
+    connection: &mut Connection,
     factor_name: &str,
     factor_values: &DataFrame,
 ) -> Result<StoreStats> {
@@ -94,67 +44,33 @@ pub async fn store_factor(
         "factor {factor_name} has no finite values to store"
     );
 
-    let existing = client
-        .query(
-            "SELECT factor_id, start_date, end_date
-             FROM factor_meta FINAL
-             WHERE factor_name = ?
-             ORDER BY updated_at DESC
-             LIMIT 1",
+    let transaction = connection
+        .transaction()
+        .context("failed to start factor store transaction")?;
+    let (factor_id, start_date, end_date) = transaction
+        .query_row(
+            "INSERT INTO factor_meta (factor_name, start_date, end_date)
+             VALUES (?, ?, ?)
+             ON CONFLICT (factor_name) DO UPDATE SET
+                 start_date = least(factor_meta.start_date, excluded.start_date),
+                 end_date = greatest(factor_meta.end_date, excluded.end_date),
+                 updated_at = now()
+             RETURNING factor_id, start_date, end_date",
+            params![factor_name, range.start_date, range.end_date],
+            |row| {
+                Ok((
+                    row.get::<_, Uuid>(0)?,
+                    row.get::<_, NaiveDate>(1)?,
+                    row.get::<_, NaiveDate>(2)?,
+                ))
+            },
         )
-        .bind(factor_name)
-        .fetch_optional::<ExistingFactorMeta>()
-        .await
-        .context("failed to read existing factor metadata")?;
-
-    let (factor_id, start_date, end_date) = match existing {
-        Some(existing) => {
-            let meta = FactorMetaRow {
-                factor_id: existing.factor_id,
-                factor_name: factor_name.to_owned(),
-                start_date: existing.start_date.min(range.start_date),
-                end_date: existing.end_date.max(range.end_date),
-            };
-            let stored = (meta.factor_id, meta.start_date, meta.end_date);
-            write_meta(client, meta).await?;
-            stored
-        }
-        None => {
-            // 不传 factor_id，让 ClickHouse 的 DEFAULT generateUUIDv4() 生成。
-            write_new_meta(
-                client,
-                NewFactorMetaRow {
-                    factor_name: factor_name.to_owned(),
-                    start_date: range.start_date,
-                    end_date: range.end_date,
-                },
-            )
-            .await?;
-            let factor_id = client
-                .query(
-                    "SELECT factor_id
-                     FROM factor_meta FINAL
-                     WHERE factor_name = ?
-                     ORDER BY updated_at DESC
-                     LIMIT 1",
-                )
-                .bind(factor_name)
-                .fetch_one::<FactorIdRow>()
-                .await
-                .context("failed to read generated factor id")?
-                .factor_id;
-            (factor_id, range.start_date, range.end_date)
-        }
-    };
+        .context("failed to upsert factor metadata")?;
 
     eprintln!(
         "[store] Writing {} factor values for {factor_name} ({factor_id})...",
         range.rows
     );
-    let mut insert = client
-        .insert::<FactorDataRow>(FACTOR_DATA_TABLE)
-        .await
-        .context("failed to start factor_data insert")?;
     let dates = factor_values
         .column("signal_date")
         .context("factor values are missing signal_date")?
@@ -176,32 +92,44 @@ pub async fn store_factor(
         .f64()
         .context("factor values value must be Float64")?;
 
+    // Appender 批量写入临时表，再用一条 UPSERT 合并，避免逐行更新主表。
+    transaction
+        .execute_batch(
+            "CREATE TEMPORARY TABLE factor_data_stage (
+                 factor_id UUID NOT NULL,
+                 dt DATE NOT NULL,
+                 symbol VARCHAR NOT NULL,
+                 value DOUBLE NOT NULL
+             )",
+        )
+        .context("failed to create factor_data staging table")?;
     let mut written = 0;
-    for (index, (dt, value)) in dates.as_date_iter().zip(values.iter()).enumerate() {
-        let Some(value) = value.filter(|value| value.is_finite()) else {
-            continue;
-        };
-        let dt = dt.context("factor value row is missing signal_date")?;
-        let symbol = symbols
-            .get(index)
-            .context("factor value row is missing symbol_id")?;
-        let market = markets
-            .get(index)
-            .context("factor value row is missing market")?;
-        let row = FactorDataRow {
-            factor_id,
-            dt,
-            symbol: format!("{symbol}.{market}"),
-            value,
-        };
-        insert
-            .write(&row)
-            .await
-            .context("failed to write factor_data row")?;
-        written += 1;
-        if written % 1_000_000 == 0 {
-            eprintln!("[store] Wrote {written} factor values...");
+    {
+        let mut appender = transaction
+            .appender("factor_data_stage")
+            .context("failed to start factor_data appender")?;
+        for (index, (dt, value)) in dates.as_date_iter().zip(values.iter()).enumerate() {
+            let Some(value) = value.filter(|value| value.is_finite()) else {
+                continue;
+            };
+            let dt = dt.context("factor value row is missing signal_date")?;
+            let symbol = symbols
+                .get(index)
+                .context("factor value row is missing symbol_id")?;
+            let market = markets
+                .get(index)
+                .context("factor value row is missing market")?;
+            appender
+                .append_row(params![factor_id, dt, format!("{symbol}.{market}"), value])
+                .context("failed to append factor_data row")?;
+            written += 1;
+            if written % 1_000_000 == 0 {
+                eprintln!("[store] Wrote {written} factor values...");
+            }
         }
+        appender
+            .flush()
+            .context("failed to flush factor_data appender")?;
     }
     ensure!(
         written == range.rows,
@@ -209,10 +137,22 @@ pub async fn store_factor(
         written,
         range.rows
     );
-    insert
-        .end()
-        .await
-        .context("failed to finish factor_data insert")?;
+    transaction
+        .execute(
+            "INSERT INTO factor_data (factor_id, dt, symbol, value)
+             SELECT factor_id, dt, symbol, value FROM factor_data_stage
+             ON CONFLICT (factor_id, dt, symbol) DO UPDATE SET
+                 value = excluded.value,
+                 updated_at = now()",
+            [],
+        )
+        .context("failed to merge factor_data staging rows")?;
+    transaction
+        .execute_batch("DROP TABLE factor_data_stage")
+        .context("failed to drop factor_data staging table")?;
+    transaction
+        .commit()
+        .context("failed to commit factor store transaction")?;
 
     Ok(StoreStats {
         factor_id,
@@ -220,36 +160,6 @@ pub async fn store_factor(
         start_date,
         end_date,
     })
-}
-
-async fn write_meta(client: &Client, row: FactorMetaRow) -> Result<()> {
-    let mut insert = client
-        .insert::<FactorMetaRow>(FACTOR_META_TABLE)
-        .await
-        .context("failed to start factor_meta insert")?;
-    insert
-        .write(&row)
-        .await
-        .context("failed to write factor_meta row")?;
-    insert
-        .end()
-        .await
-        .context("failed to finish factor_meta insert")
-}
-
-async fn write_new_meta(client: &Client, row: NewFactorMetaRow) -> Result<()> {
-    let mut insert = client
-        .insert::<NewFactorMetaRow>(FACTOR_META_TABLE)
-        .await
-        .context("failed to start factor_meta insert")?;
-    insert
-        .write(&row)
-        .await
-        .context("failed to write factor_meta row")?;
-    insert
-        .end()
-        .await
-        .context("failed to finish factor_meta insert")
 }
 
 fn factor_range(frame: &DataFrame) -> Result<FactorRange> {
@@ -327,55 +237,57 @@ mod tests {
         assert!(error.to_string().contains("no finite values"));
     }
 
-    #[tokio::test]
-    #[ignore = "requires local ClickHouse with factordb schema from init.sql"]
-    async fn store_factor_round_trips_and_reuses_factor_id() -> Result<()> {
-        let client = Client::default()
-            .with_url("http://localhost:8123")
-            .with_database("factordb");
-        let name = format!("prismalpha_store_test_{}", std::process::id());
-        let frame = frame(&[20_090, 20_091, 20_092], &[Some(1.0), None, Some(2.0)]);
-
-        let first = store_factor(&client, &name, &frame).await?;
+    #[test]
+    fn store_factor_round_trips_and_reuses_factor_id() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.execute_batch(include_str!("../../init.sql"))?;
+        connection.execute_batch(include_str!("../../init.sql"))?;
+        let name = "prismalpha_store_test";
+        let dates = [20_090, 20_091, 20_092];
+        let first = store_factor(
+            &mut connection,
+            name,
+            &frame(&dates, &[Some(1.0), None, Some(2.0)]),
+        )?;
         assert_eq!(first.rows, 2);
         assert_eq!(first.start_date.to_string(), "2025-01-02");
         assert_eq!(first.end_date.to_string(), "2025-01-04");
 
-        let second = store_factor(&client, &name, &frame).await?;
+        let second = store_factor(
+            &mut connection,
+            name,
+            &frame(&dates, &[Some(3.0), None, Some(4.0)]),
+        )?;
         assert_eq!(first.factor_id, second.factor_id);
         assert_eq!(first.start_date, second.start_date);
         assert_eq!(first.end_date, second.end_date);
 
-        let rows: u64 = client
-            .query("SELECT count() FROM factor_data FINAL WHERE factor_id = toUUID(?)")
-            .bind(first.factor_id.to_string())
-            .fetch_one()
-            .await?;
+        let rows: i64 = connection.query_row(
+            "SELECT count(*) FROM factor_data WHERE factor_id = ?",
+            params![first.factor_id],
+            |row| row.get(0),
+        )?;
         assert_eq!(rows, 2);
-        let metas: u64 = client
-            .query("SELECT count() FROM factor_meta FINAL WHERE factor_id = toUUID(?)")
-            .bind(first.factor_id.to_string())
-            .fetch_one()
-            .await?;
+        let metas: i64 = connection.query_row(
+            "SELECT count(*) FROM factor_meta WHERE factor_id = ?",
+            params![first.factor_id],
+            |row| row.get(0),
+        )?;
         assert_eq!(metas, 1);
-        let symbols: Vec<String> = client
-            .query(
-                "SELECT symbol FROM factor_data FINAL
-                 WHERE factor_id = toUUID(?) ORDER BY symbol",
-            )
-            .bind(first.factor_id.to_string())
-            .fetch_all()
-            .await?;
-        assert_eq!(symbols, ["000001.XSHE", "000003.XSHE"]);
-
-        for table in ["factor_data", "factor_meta"] {
-            let sql = format!("ALTER TABLE {table} DELETE WHERE factor_id = toUUID(?)");
-            client
-                .query(&sql)
-                .bind(first.factor_id.to_string())
-                .execute()
-                .await?;
-        }
+        let mut statement = connection
+            .prepare("SELECT symbol, value FROM factor_data WHERE factor_id = ? ORDER BY symbol")?;
+        let rows = statement
+            .query_map(params![first.factor_id], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, f64>(1)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        assert_eq!(
+            rows,
+            [
+                ("000001.XSHE".to_owned(), 3.0),
+                ("000003.XSHE".to_owned(), 4.0),
+            ]
+        );
         Ok(())
     }
 }

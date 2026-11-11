@@ -9,6 +9,7 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive"] }
 clickhouse = { version = "0.15.2", features = ["chrono", "uuid"] }
+duckdb = { version = "1.20000.1", features = ["bundled", "chrono", "uuid"] }
 mysql = { version = "28.0.2", default-features = false, features = ["minimal-rust", "chrono"] }
 polars = { version = "0.55.2", features = ["dtype-decimal", "lazy", "parquet", "asof_join", "strings", "abs", "log", "sign", "rank", "rolling_window", "cov"] }
 rayon = "1"

@@ -99,7 +99,7 @@ struct BacktestArgs {
     /// 是否启用市值中性化（截面回归 log 总市值）；可与行业中性化联合
     #[arg(long, value_parser = clap::value_parser!(bool))]
     market_cap_neutralization: Option<bool>,
-    /// 回测完成后把原始因子值写入 ClickHouse factordb（需要 [ckdb_factor]）
+    /// 回测完成后把原始因子值写入 DuckDB 因子库（需要 [duckdb_factor]）
     #[arg(long)]
     save: bool,
 }
@@ -211,8 +211,8 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
             format!("failed to create output directory {}", output_dir.display())
         })?;
     }
-    let factor_client = if args.save {
-        Some(db.factor_client()?)
+    let mut factor_connection = if args.save {
+        Some(db.factor_connection()?)
     } else {
         None
     };
@@ -239,8 +239,8 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         };
         let summary = result.overall.summary.clone();
         research::write(&mut result, &factor_dir)?;
-        if let Some(client) = &factor_client {
-            let stored = research::store_factor(client, spec.name, &result.factor_values).await?;
+        if let Some(connection) = factor_connection.as_mut() {
+            let stored = research::store_factor(connection, spec.name, &result.factor_values)?;
             println!(
                 "Stored factor {} ({}) rows={} range={}..{}",
                 spec.name, stored.factor_id, stored.rows, stored.start_date, stored.end_date

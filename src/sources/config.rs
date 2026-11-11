@@ -1,17 +1,22 @@
 //! 本地 TOML 连接配置；不派生 Debug，避免日志泄露口令。
 
-use std::{fs, path::Path, time::Duration};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    time::Duration,
+};
 
 use anyhow::{Context, Result, anyhow, ensure};
+use duckdb::Connection;
 use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct DatabaseConfig {
     db_gildata: GildataConfig,
     ckdb_cquote: CkdbConfig,
-    /// 因子库；仅 `backtest --save` 需要，普通回测可以省略。
+    /// DuckDB 因子库；仅 `backtest --save` 需要，普通回测可以省略。
     #[serde(default)]
-    ckdb_factor: Option<CkdbConfig>,
+    duckdb_factor: Option<DuckdbConfig>,
 }
 
 #[derive(Deserialize)]
@@ -32,13 +37,28 @@ struct CkdbConfig {
     pass: String,
 }
 
+#[derive(Deserialize)]
+struct DuckdbConfig {
+    path: PathBuf,
+}
+
 impl DatabaseConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         let text = fs::read_to_string(path)
             .with_context(|| format!("failed to read database config {}", path.display()))?;
-        Self::parse(&text)
-            .with_context(|| format!("failed to parse database config {}", path.display()))
+        let mut config = Self::parse(&text)
+            .with_context(|| format!("failed to parse database config {}", path.display()))?;
+        if let Some(factor) = &mut config.duckdb_factor
+            && factor.path.is_relative()
+        {
+            let base = path
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."));
+            factor.path = base.join(&factor.path);
+        }
+        Ok(config)
     }
 
     fn parse(text: &str) -> Result<Self> {
@@ -60,13 +80,10 @@ impl DatabaseConfig {
                 .all(|value| !value.trim().is_empty()),
             "invalid database host, name or port"
         );
-        if let Some(factor) = &config.ckdb_factor {
+        if let Some(factor) = &config.duckdb_factor {
             ensure!(
-                factor.http_port != 0
-                    && [&factor.host, &factor.dbname, &factor.username]
-                        .iter()
-                        .all(|value| !value.trim().is_empty()),
-                "invalid [ckdb_factor] host, name or port"
+                !factor.path.to_string_lossy().trim().is_empty(),
+                "invalid [duckdb_factor] path"
             );
         }
         Ok(config)
@@ -89,13 +106,30 @@ impl DatabaseConfig {
         Self::ck_client(&self.ckdb_cquote)
     }
 
-    /// 因子库客户端；只有显式配置 `[ckdb_factor]` 时可用。
-    pub fn factor_client(&self) -> Result<clickhouse::Client> {
+    /// 打开 DuckDB 因子库并按根目录 `init.sql` 初始化表结构。
+    pub fn factor_connection(&self) -> Result<Connection> {
         let config = self
-            .ckdb_factor
+            .duckdb_factor
             .as_ref()
-            .context("missing [ckdb_factor] config required by --save")?;
-        Ok(Self::ck_client(config))
+            .context("missing [duckdb_factor] config required by --save")?;
+        if let Some(parent) = config
+            .path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            fs::create_dir_all(parent).with_context(|| {
+                format!(
+                    "failed to create factor database directory {}",
+                    parent.display()
+                )
+            })?;
+        }
+        let connection = Connection::open(&config.path)
+            .with_context(|| format!("failed to open factor database {}", config.path.display()))?;
+        connection
+            .execute_batch(include_str!("../../init.sql"))
+            .context("failed to initialize DuckDB factor tables")?;
+        Ok(connection)
     }
 
     fn ck_client(config: &CkdbConfig) -> clickhouse::Client {
@@ -131,7 +165,7 @@ pass = 'private'
         let config = DatabaseConfig::parse(text).unwrap();
         assert_eq!(config.db_gildata.pass, "a$b+c(d)*e=f");
         assert_eq!(config.ckdb_cquote.http_port, 8123);
-        assert!(config.factor_client().is_err());
+        assert!(config.factor_connection().is_err());
         for bad in [
             text.replace("3306", "0"),
             text.replace("8123", "70000"),
@@ -170,30 +204,25 @@ pass = "test"
         assert!(
             DatabaseConfig::parse(base)
                 .unwrap()
-                .factor_client()
+                .factor_connection()
                 .is_err()
         );
         let text = format!(
             r#"{base}
-[ckdb_factor]
-host = "localhost"
-http_port = 8123
-dbname = "factordb"
-username = "default"
-pass = ""
+[duckdb_factor]
+path = ".data/factordb.duckdb"
 "#
         );
-        assert!(
-            DatabaseConfig::parse(&text)
-                .unwrap()
-                .factor_client()
-                .is_ok()
+        let config = DatabaseConfig::parse(&text).unwrap();
+        assert_eq!(
+            config.duckdb_factor.unwrap().path,
+            PathBuf::from(".data/factordb.duckdb")
         );
-        for bad in [
-            text.replace("factordb", " "),
-            text.replace("username = \"default\"", "username = \" \""),
-        ] {
-            assert!(DatabaseConfig::parse(&bad).is_err());
-        }
+        assert!(
+            DatabaseConfig::parse(
+                &text.replace("path = \".data/factordb.duckdb\"", "path = \" \"")
+            )
+            .is_err()
+        );
     }
 }

@@ -35,26 +35,23 @@ cargo run --release -- backtest --factor alpha001 --fee-rate 0.0001 \
 `write_trades = true` 开启；全市场长期回测的 `rebalance.csv` 可能有上千万行、
 数 GB，通常只在排查成交和持仓时开启。
 
-回测完成后写入 ClickHouse 因子库：
+回测完成后写入 DuckDB 因子库：
 
 ```sh
 cargo run --release -- backtest --save
 ```
 
-`--save` 使用独立的 `[ckdb_factor]` 连接，写入 `factordb.factor_meta` 和
-`factordb.factor_data`；数据库和表由 `init.sql` 创建。`factor_id` 为 ClickHouse
-`UUID`，新因子由 `generateUUIDv4()` 生成，同名因子复用已有 id。`factor_data.symbol`
+`--save` 使用 `[duckdb_factor]` 指定的本地文件，写入 `factor_meta` 和
+`factor_data`；首次连接时自动执行 `init.sql` 建表。`factor_id` 为 DuckDB
+`UUID`，新因子默认由 `uuid()` 生成，同名因子复用已有 id。`factor_data.symbol`
 保存带市场后缀的完整代码（例如 `000001.XSHE`），只写入有限因子值，空值不写入。
+重复的因子、日期和证券键会覆盖原值，元信息保留新旧数据的日期范围并集。每个因子在一个事务中写入。
 入库的是中性化前的原始因子值，因此 `--industry-neutralization` 和 `--market-cap-neutralization` 不会改变写入内容。
-未配置 `[ckdb_factor]` 时普通回测仍可运行，只有 `--save` 会报错。
+未配置 `[duckdb_factor]` 时普通回测仍可运行，只有 `--save` 会报错。相对路径以配置文件所在目录为基准。
 
 ```toml
-[ckdb_factor]
-host = "localhost"
-http_port = 8123
-dbname = "factordb"
-username = "default"
-pass = ""
+[duckdb_factor]
+path = ".data/factordb.duckdb"
 ```
 
 `config.local.toml` 包含连接口令，继续由 Git 忽略。
@@ -121,7 +118,7 @@ cargo run --release -- backtest --factor alpha003,alpha005
 数据加载、标准面板、ST 屏蔽、股票池和 1/5/10 日收益标签只准备一次，各因子共享；
 因子值、指标和组合模拟仍按因子分别计算。单个因子失败不会中断其余因子，失败原因写入
 `batch_failures.csv`，命令最终返回非零状态。`--save` 在批量模式下逐因子写入
-`factordb`，不会把所有因子值同时留在内存。
+DuckDB 因子库，不会把所有因子值同时留在内存。
 
 ## 计算口径
 

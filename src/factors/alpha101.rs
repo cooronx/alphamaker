@@ -31,18 +31,6 @@
 //! 供标签与执行使用。因子若需要价格水平的复权序列，应显式使用 adjusted 列，
 //! 不能把未复权价格和复权收益混用。`volume`、`amount`、`market_cap` 不复权。
 //! `vwap` 缺失时保持空值，不在因子层静默用 `(high + low + close) / 3` 代替。
-//!
-//! # 第 21–50 个因子的共同约定
-//!
-//! 输入的 (date, symbol_id, market, instrument_type) 必须唯一，标识及日期不可空；
-//! 缺失交易日由上游补空行。函数按证券、日期排序，输出四个标识列及 Float64 因子列。
-//! 时序按 (symbol_id, market, instrument_type) 分组，截面排名与缩放按 date 分组。
-//! 窗口包含当日，只有窗口内样本完整且有效才计算；下文最少行数均包含当日，
-//! 并假设各输入有效、相关序列非常数。条件因子只要求所选分支的数据有效。
-//! 数值输入和最终输出中的 NaN、无穷大均转为空值，不填零。
-//! rank 使用截面平均秩/N；ts_rank 使用窗口内平均名次，不除以窗口长度。
-//! stddev 使用 ddof=1，correlation 使用 Pearson 相关；scale 默认使截面绝对值之和为 1。
-//! adv20 始终为成交量的二十日均值，与 volume 同量纲。
 
 use polars::prelude::*;
 

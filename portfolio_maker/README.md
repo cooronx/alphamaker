@@ -25,8 +25,8 @@ target/release/prismalpha export-training-data \
 ```
 
 股票池和费用沿用 `config.local.toml`，要求 `label_lag=1`（默认值）。
-从 `[ckdb_factor]` 指定的因子库读取所选因子，按历史股票池拼成月度 Parquet。
-读取 ReplacingMergeTree 表时使用 `FINAL`；因子缺失保留为 NaN，零值仍是有效值。
+从 `[duckdb_factor]` 指定的 DuckDB 文件读取所选因子，按历史股票池拼成月度 Parquet。
+因子缺失保留为 NaN，零值仍是有效值。相对数据库路径以 `database_config` 所在目录为基准。
 
 ```sh
 .venv/bin/python -m portfolio_maker prepare --config portfolio_maker/config.example.toml
@@ -121,9 +121,9 @@ cargo build --offline
 还会修改第一段测试期的未来收益，验证该段模型文件和选股分数完全不变。
 Rust 检查快照导出、前导零、重复分数、非有限值和整日缺失的拒绝行为。
 
-如果真实库报告 `filesystem_error` / 数据文件不存在，先比较 `system.disks.path` 与
-实际数据目录。项目迁移后，运行中的服务可能仍引用旧绝对路径，需要从新位置重新启动
-并复查实际数据读取。Python 保留服务端错误详情，命令行仍会隐藏配置中的口令。
+如果真实库报告文件不存在，先核对 `[duckdb_factor].path`；相对路径以该配置
+文件所在目录为基准。DuckDB 是嵌入式数据库，写库期间不要从另一个进程并发准备训练数据。
+命令行仍会隐藏配置中的其他数据库口令。
 
 ## 首次真实数据运行
 
