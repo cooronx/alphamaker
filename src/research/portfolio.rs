@@ -24,6 +24,14 @@ pub struct PortfolioOutput {
     pub rebalance: DataFrame,
 }
 
+/// 与因子无关的组合行情、交易日和基准输出；整批因子只构建一次。
+pub struct PortfolioContext<'a> {
+    quotes: BTreeMap<NaiveDate, BTreeMap<Security<'a>, Quote>>,
+    dates: Vec<NaiveDate>,
+    primary_benchmark_nav_end: f64,
+    benchmark: DataFrame,
+}
+
 struct PortfolioSeries<'a> {
     daily: Vec<Daily>,
     rebalances: Vec<Rebalance<'a>>,
@@ -98,12 +106,20 @@ pub fn run_horizons(
     benchmark: &[DailyQuote],
     horizons: &[u32],
 ) -> Result<PortfolioOutput> {
-    ensure!(
-        !horizons.is_empty() && horizons.iter().all(|h| *h > 0),
-        "rebalance horizons must be nonempty and positive"
-    );
     config.validate()?;
     input.validate()?;
+    let context = prepare_context(config, prices, benchmark)?;
+    let assigned = assign_quantiles(input)?;
+    run_with_assigned(config, &context, input, horizons, assigned)
+}
+
+/// 预先构建与因子无关的组合上下文。
+pub fn prepare_context<'a>(
+    config: &ResearchConfig,
+    prices: &'a DataFrame,
+    benchmark: &[DailyQuote],
+) -> Result<PortfolioContext<'a>> {
+    config.validate()?;
     let mut quotes = BTreeMap::<NaiveDate, BTreeMap<Security<'_>, Quote>>::new();
     let symbols = prices.column(PanelColumn::SymbolId.name())?.str()?;
     let markets = prices.column(PanelColumn::Market.name())?.str()?;
@@ -157,14 +173,59 @@ pub fn run_horizons(
         "portfolio period must contain more than lag trading days"
     );
     let primary_benchmark_nav = benchmark_nav(config, &config.benchmark, &dates, benchmark)?;
+    let primary_benchmark_nav_end = *primary_benchmark_nav.last().unwrap();
 
-    let started = std::time::Instant::now();
-    let assigned = assign_quantiles(input)?;
-    eprintln!(
-        "[portfolio] Quantiles ready in {:.1}s; building groups...",
-        started.elapsed().as_secs_f64()
+    let mut benchmark_codes = vec![config.benchmark.clone()];
+    for bar in benchmark {
+        ensure!(
+            bar.security.instrument_type == InstrumentType::Index,
+            "unexpected benchmark instrument"
+        );
+        let code = bar.security.full_code();
+        if !benchmark_codes.contains(&code) {
+            benchmark_codes.push(code);
+        }
+    }
+    let mut benchmark_output = DataFrame::default();
+    for code in benchmark_codes {
+        let nav = if code == config.benchmark {
+            primary_benchmark_nav.clone()
+        } else {
+            benchmark_nav(config, &code, &dates, benchmark)?
+        };
+        let returns: Vec<_> = nav
+            .iter()
+            .enumerate()
+            .map(|(i, value)| value / if i == 0 { 1.0 } else { nav[i - 1] } - 1.0)
+            .collect();
+        benchmark_output.vstack_mut(&df!("date" => dates.clone(),
+            "benchmark" => vec![code.as_str(); nav.len()], "daily_return" => returns, "nav" => nav)?)?;
+    }
+    Ok(PortfolioContext {
+        quotes,
+        dates,
+        primary_benchmark_nav_end,
+        benchmark: benchmark_output,
+    })
+}
+
+/// 使用共享行情上下文和已计算的分组执行组合模拟。
+pub(crate) fn run_with_assigned(
+    config: &ResearchConfig,
+    context: &PortfolioContext<'_>,
+    input: &FactorBacktestInput,
+    horizons: &[u32],
+    assigned: DataFrame,
+) -> Result<PortfolioOutput> {
+    ensure!(
+        !horizons.is_empty() && horizons.iter().all(|h| *h > 0),
+        "rebalance horizons must be nonempty and positive"
     );
+    let quotes = &context.quotes;
+    let dates = &context.dates;
+    let primary_benchmark_nav_end = context.primary_benchmark_nav_end;
     let started = std::time::Instant::now();
+    eprintln!("[portfolio] Building groups from shared quantiles...");
     let symbols = assigned.column("symbol_id")?.str()?;
     let markets = assigned.column("market")?.str()?;
     let quantiles = assigned.column("quantile")?.u32()?;
@@ -197,19 +258,18 @@ pub fn run_horizons(
         .copied()
         .flat_map(|horizon| (1..=input.quantiles as u32).map(move |quantile| (horizon, quantile)))
         .collect();
-    let benchmark_nav_end = *primary_benchmark_nav.last().unwrap();
     let started = std::time::Instant::now();
     let series: Vec<PortfolioSeries<'_>> = tasks
         .par_iter()
         .map(|&(horizon, quantile)| {
             simulate_series(
                 config,
-                &dates,
-                &quotes,
+                dates,
+                quotes,
                 &groups,
                 horizon,
                 quantile,
-                benchmark_nav_end,
+                primary_benchmark_nav_end,
             )
         })
         .collect::<Result<Vec<_>>>()?;
@@ -252,29 +312,7 @@ pub fn run_horizons(
         "stale_price_count" => daily.iter().map(|r| r.stale_price_count).collect::<Vec<_>>()
     )?
     .sort(["date", "horizon", "quantile"], Default::default())?;
-    let mut benchmark_codes = vec![config.benchmark.clone()];
-    for bar in benchmark {
-        ensure!(
-            bar.security.instrument_type == InstrumentType::Index,
-            "unexpected benchmark instrument"
-        );
-        let code = bar.security.full_code();
-        if !benchmark_codes.contains(&code) {
-            benchmark_codes.push(code);
-        }
-    }
-    let mut benchmark_output = DataFrame::default();
-    for code in benchmark_codes {
-        let nav = benchmark_nav(config, &code, &dates, benchmark)?;
-        let returns: Vec<_> = nav
-            .iter()
-            .enumerate()
-            .map(|(i, value)| value / if i == 0 { 1.0 } else { nav[i - 1] } - 1.0)
-            .collect();
-        benchmark_output.vstack_mut(&df!("date" => dates.clone(),
-            "benchmark" => vec![code.as_str(); nav.len()], "daily_return" => returns, "nav" => nav)?)?;
-    }
-    let benchmark = benchmark_output;
+    let benchmark = context.benchmark.clone();
     let rebalance = if rebalances.is_empty() {
         DataFrame::empty()
     } else {

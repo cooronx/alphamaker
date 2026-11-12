@@ -49,7 +49,8 @@ fn security() -> [Expr; 3] {
     [col("symbol_id"), col("market"), col("instrument_type")]
 }
 
-/// 选出因子需要的列，清理非有限数值，并按证券、日期排序；行业标签保留原样。
+/// 选出因子需要的列并清理非有限数值；行业标签保留原样。
+/// 调用方必须提供按证券、日期排序的标准面板，批次入口只排序一次。
 fn prepare(data: LazyFrame, columns: &[&str]) -> LazyFrame {
     let mut selection = identity();
     selection.extend(columns.iter().map(|column| {
@@ -63,10 +64,7 @@ fn prepare(data: LazyFrame, columns: &[&str]) -> LazyFrame {
                 .alias(*column)
         }
     }));
-    data.select(selection).sort(
-        ["symbol_id", "market", "instrument_type", "date"],
-        Default::default(),
-    )
+    data.select(selection)
 }
 
 /// 只保留标识列和因子列，保持所有因子输出结构一致。
@@ -88,7 +86,7 @@ fn finish(data: LazyFrame, expression: Expr, name: &'static str) -> LazyFrame {
 /// 时序按 (symbol_id, market, instrument_type) 分组，截面按 date 分组。
 /// 使用现有算子口径：标准差 ddof=1，最大值并列取最早位置，截面并列取平均秩/N。
 /// returns 缺失或非有限时不选择价格分支；所选分支或五日窗口不完整时结果为空。
-pub fn alpha001(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha001_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "returns"]);
     let returns = col("returns");
     let selected = when(returns.clone().is_finite())
@@ -118,7 +116,7 @@ pub fn alpha001(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// log 使用自然对数；先按证券计算两日成交量对数变化，再按日期做截面排名。
 /// 两个排名序列按证券计算六日 Pearson 相关并取负。
 /// 窗口包含当天；不足六个完整样本或任一序列为常数时结果为空。
-pub fn alpha002(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha002_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "close", "open"]).with_column(
         op::delta(col("volume").log(lit(std::f64::consts::E)), 2.0)?
             .over(security())?
@@ -152,7 +150,7 @@ pub fn alpha002(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 先按 date 分别计算 open、volume 的截面平均秩/N，再按证券计算十日 Pearson 相关并取负。
 /// 窗口包含当天；不足十个完整样本、窗口含缺失值或任一排名序列为常数时返回 null。
 /// NaN、无穷大按空值处理。输出按证券和日期排序的四个标识列及 Float64 的 alpha003。
-pub fn alpha003(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha003_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["open", "volume"]).with_columns([
         op::rank(col("open"))
             .over([col("date")])?
@@ -178,7 +176,7 @@ pub fn alpha003(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 输入列：date、symbol_id、market、instrument_type、low。
 /// 先按 date 对最低价做截面平均秩/N，再按证券计算九日时序排名并取负。
 /// 窗口包含当天；不足九个完整样本时结果为空。
-pub fn alpha004(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha004_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["low"]).with_column(
         op::rank(col("low"))
             .over([col("date")])?
@@ -196,7 +194,7 @@ pub fn alpha004(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 输入列：date、symbol_id、market、instrument_type、open、close、vwap。
 /// sum 为证券内十日滚动和；两个 rank 均按 date 做截面平均秩/N。
 /// 第二项取截面秩的绝对值再取负；窗口不完整或 vwap 缺失时结果为空。
-pub fn alpha005(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha005_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["vwap", "open", "close"]).with_column(
         op::sum(col("vwap"), 10.0)?
             .over(security())?
@@ -221,7 +219,7 @@ pub fn alpha005(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、open、volume。
 /// 直接按证券计算开盘价与成交量的十日 Pearson 相关并取负。
-pub fn alpha006(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha006_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["open", "volume"]);
     let expression = -op::correlation(col("open"), col("volume"), 10.0)?.over(security())?;
     Ok(finish(data, expression, "alpha006"))
@@ -238,7 +236,7 @@ pub fn alpha006(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// adv20 按常见 Alpha101 实现使用成交量 20 日滚动均值，保持与 volume 同量纲；
 /// 比较和时序计算均按证券分组。窗口缺失时条件为空，不进入缩量分支。
 /// 60 日时序排名需要约 3 个月预热；默认 2 个月预热会返回空值。
-pub fn alpha007(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha007_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "close"]).with_columns([
         op::ts_mean(col("volume"), 20.0)?
             .over(security())?
@@ -276,7 +274,7 @@ pub fn alpha007(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、open、returns。
 /// 两个五日滚动和均按证券计算，乘积再滞后十日；最终按 date 做截面排名并取负。
-pub fn alpha008(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha008_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["open", "returns"]).with_columns([
         op::sum(col("open"), 5.0)?
             .over(security())?
@@ -310,7 +308,7 @@ pub fn alpha008(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、close。
 /// 单边上涨或单边下跌时沿用当日涨跌，否则取反向信号。
-pub fn alpha009(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha009_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close"]).with_column(
         op::delta(col("close"), 1.0)?
             .over(security())?
@@ -354,7 +352,7 @@ pub fn alpha009(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、close。
 /// 与 Alpha#9 的条件相同，窗口改为四日，结果再按 date 做截面排名。
-pub fn alpha010(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha010_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close"]).with_column(
         op::delta(col("close"), 1.0)?
             .over(security())?
@@ -396,7 +394,7 @@ pub fn alpha010(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、vwap、close、volume。
 /// 两个极值窗口和成交量变化均按证券计算，三个截面排名按 date 分组。
-pub fn alpha011(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha011_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["vwap", "close", "volume"])
         .with_column((col("vwap") - col("close")).alias("_alpha011_spread"));
     let data = data.with_columns([
@@ -433,7 +431,7 @@ pub fn alpha011(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、volume、close。
 /// 成交量方向与价格变化方向相反时为正信号。
-pub fn alpha012(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha012_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "close"]);
     let expression = op::delta(col("volume"), 1.0)?.over(security())?.sign()
         * (lit(-1.0) * op::delta(col("close"), 1.0)?.over(security())?);
@@ -447,7 +445,7 @@ pub fn alpha012(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、close、volume。
 /// 先按 date 对收盘价和成交量做截面排名，再按证券计算五日协方差并取负。
-pub fn alpha013(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha013_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "volume"]).with_columns([
         op::rank(col("close"))
             .over([col("date")])?
@@ -476,7 +474,7 @@ pub fn alpha013(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、returns、open、volume。
 /// 收益变化按证券计算并做截面排名，量价相关按证券计算。
-pub fn alpha014(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha014_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["returns", "open", "volume"]).with_columns([
         op::delta(col("returns"), 3.0)?
             .over(security())?
@@ -502,7 +500,7 @@ pub fn alpha014(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 输入列：date、symbol_id、market、instrument_type、high、volume。
 /// 两个原始序列先按 date 排名，再按证券计算三日相关；
 /// 相关系数按 date 排名后，按证券做三日滚动和并取负。
-pub fn alpha015(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha015_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["high", "volume"]).with_columns([
         op::rank(col("high"))
             .over([col("date")])?
@@ -536,7 +534,7 @@ pub fn alpha015(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、high、volume。
 /// 先按 date 排名，再按证券计算五日协方差，最后按 date 排名并取负。
-pub fn alpha016(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha016_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["high", "volume"]).with_columns([
         op::rank(col("high"))
             .over([col("date")])?
@@ -568,7 +566,7 @@ pub fn alpha016(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 输入列：date、symbol_id、market、instrument_type、close、volume。
 /// adv20 按常见 Alpha101 实现使用成交量 20 日滚动均值；所有时序项按证券计算，
 /// 所有排名按 date 计算。
-pub fn alpha017(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha017_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "volume"]).with_columns([
         op::ts_mean(col("volume"), 20.0)?
             .over(security())?
@@ -611,7 +609,7 @@ pub fn alpha017(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、close、open。
 /// 标准差 ddof=1，相关为十日 Pearson 相关；两项均按证券计算后合成一个截面排名。
-pub fn alpha018(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha018_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "open"]).with_columns([
         op::stddev((col("close") - col("open")).abs(), 5.0)?
             .over(security())?
@@ -636,7 +634,7 @@ pub fn alpha018(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 输入列：date、symbol_id、market、instrument_type、close、returns。
 /// 价格变化按证券计算，收益的 250 日和按证券计算后做截面排名。
 /// 250 日窗口需要约 12 个月预热；默认 2 个月预热会返回空值。
-pub fn alpha019(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha019_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "returns"]).with_columns([
         op::sum(col("returns"), 250.0)?
             .over(security())?
@@ -669,7 +667,7 @@ pub fn alpha019(data: LazyFrame) -> PolarsResult<LazyFrame> {
 ///
 /// 输入列：date、symbol_id、market、instrument_type、open、high、close、low。
 /// 三个前日价格均按证券取滞后，三个差值再按 date 做截面排名。
-pub fn alpha020(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha020_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["open", "high", "close", "low"]).with_columns([
         op::delay(col("high"), 1.0)?
             .over(security())?
@@ -713,7 +711,7 @@ pub fn alpha020(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 未突破时以当日成交量是否达到 adv20 决定方向；adv20 为成交量二十日均值。
 /// 按证券计算；条件未知时返回 null，仅要求实际选择的分支所需数据有效。
 /// 价格分支最早第 8 行有效，成交量分支需至少 20 行；成交量比值非有限时返回 null。
-pub fn alpha021(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha021_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "volume"]);
     let data = data.with_column(
         op::ts_mean(col("close"), 8.0)?
@@ -794,7 +792,7 @@ pub fn alpha021(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 最高价与成交量的五日 Pearson 相关按证券计算，再取五日变化。
 /// 收盘价二十日样本标准差按证券计算，再按 date 做截面排名。
 /// 至少需要 20 行数据；相关窗口任一序列为常数时返回 null。
-pub fn alpha022(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha022_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["high", "volume", "close"]);
     let data = data.with_column(
         op::correlation(col("high"), col("volume"), 5.0)?
@@ -832,7 +830,7 @@ pub fn alpha022(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 当日最高价超过二十日均值时，取最高价两日变化的相反数，否则为 0。
 /// 均值和变化均按证券计算；至少需要 20 行数据。
 /// 均值或当日最高价缺失时条件未知，返回 null；变化只在选中该分支时必需。
-pub fn alpha023(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha023_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["high"]);
     let data = data.with_column(
         op::ts_mean(col("high"), 20.0)?
@@ -869,7 +867,7 @@ pub fn alpha023(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 满足条件时取相对百日最低收盘价距离的负值，否则取三日变化的负值。
 /// 所有时序项均按证券计算，至少需要 200 行数据，默认两个月预热不足。
 /// 判断比值缺失或非有限时返回 null，不落入三日变化分支。
-pub fn alpha024(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha024_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close"]);
     let data = data.with_column(
         op::ts_mean(col("close"), 100.0)?
@@ -925,7 +923,7 @@ pub fn alpha024(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// adv20 为按证券计算的成交量二十日均值；乘积按 date 做截面排名。
 /// returns 使用上游准备的日简单收益率，vwap 为实际成交量加权平均价。
 /// 至少需要 20 行数据；任一乘积输入缺失或非有限时不参与截面排名。
-pub fn alpha025(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha025_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["returns", "volume", "vwap", "high", "close"]);
     let data = data.with_column(
         op::ts_mean(col("volume"), 20.0)?
@@ -956,7 +954,7 @@ pub fn alpha025(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 成交量、最高价先各取五日时序名次，再计算两个名次序列的五日 Pearson 相关。
 /// 取相关系数最近三日最大值的负值；全部运算按证券分组。
 /// 至少需要 11 行数据；常数名次序列的相关为空，三日极值窗必须完整。
-pub fn alpha026(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha026_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "high"]);
     let data = data.with_column(
         op::ts_rank(col("volume"), 5.0)?
@@ -999,7 +997,7 @@ pub fn alpha026(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 成交量与 vwap 先按 date 做截面排名，再按证券计算六日 Pearson 相关及二日均值。
 /// 均值再按 date 排名，大于 0.5 取 -1，其余取 1；恰好等于 0.5 时取 1。
 /// 至少需要 7 行数据；排名为空时返回 null，不落入常量 1 分支。
-pub fn alpha027(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha027_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "vwap"]);
     let data = data.with_column(
         op::rank(col("volume"))
@@ -1052,7 +1050,7 @@ pub fn alpha027(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// adv20 为证券内成交量二十日均值，与最低价计算五日 Pearson 相关。
 /// 与当日中间价偏离收盘价的距离相加，再按 date 缩放，使截面绝对值之和为 1。
 /// 至少需要 24 行数据；常数序列相关或截面全零导致的无效缩放返回 null。
-pub fn alpha028(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha028_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "low", "high", "close"]);
     let data = data.with_column(
         op::ts_mean(col("volume"), 20.0)?
@@ -1091,7 +1089,7 @@ pub fn alpha028(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// rank 和 scale 按 date 计算，scale 的截面绝对值之和为 1，log 为自然对数。
 /// 时序最小值、乘积、延迟和时序排名按证券计算；第二项为延迟六日负收益的五日名次。
 /// 至少需要 11 行数据；log 非有限、缩放分母为零或窗口不完整时返回 null。
-pub fn alpha029(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha029_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "returns"]);
     let data = data.with_column(
         op::delta(col("close") - lit(1.0), 5.0)?
@@ -1177,7 +1175,7 @@ pub fn alpha029(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 最近三次单日涨跌方向相加后按 date 排名，取 1 减排名作为反向权重。
 /// 成交量五日和占二十日和的比例按证券计算，再乘以上述权重。
 /// 至少需要 20 行数据；二十日成交量和为零导致的非有限结果返回 null。
-pub fn alpha030(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha030_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "volume"]);
     let data = data.with_column(
         op::delay(col("close"), 1.0)?
@@ -1233,7 +1231,7 @@ pub fn alpha030(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 十日 decay_linear 从最早到最近依次按 1..10 加权并归一化。
 /// adv20 为成交量二十日均值；其与最低价的十二日 Pearson 相关按日期缩放后取符号。
 /// 至少需要 31 行数据；三个加数任一为空时结果为空。
-pub fn alpha031(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha031_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "volume", "low"]);
     let data = data.with_column(
         op::delta(col("close"), 10.0)?
@@ -1314,7 +1312,7 @@ pub fn alpha031(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// vwap 与滞后五日收盘价按证券计算 230 日 Pearson 相关，再按 date 独立缩放。
 /// 两项按权重 1 和 20 相加；至少需要 235 行数据，默认两个月预热不足。
 /// 相关序列为常数或任一截面缩放无效时结果为空。
-pub fn alpha032(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha032_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "vwap"]);
     let data = data.with_column(
         op::ts_mean(col("close"), 7.0)?
@@ -1358,7 +1356,7 @@ pub fn alpha032(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 等价于 rank(open / close - 1)，按 date 做截面平均秩/N。
 /// 只读取当日开盘价和收盘价，无时序预热要求。
 /// 收盘价为零导致的非有限比值或输入缺失时不参与截面排名。
-pub fn alpha033(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha033_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["open", "close"]);
     let data = data.with_column(
         op::rank((col("open") / col("close")) - lit(1.0))
@@ -1382,7 +1380,7 @@ pub fn alpha033(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 收益二日、五日样本标准差及收盘价单日变化均按证券计算。
 /// 波动率比值与价格变化分别按 date 排名，两个反向排名相加后再次按 date 排名。
 /// 至少需要 5 行数据；五日标准差为零导致的非有限比值不参与排名。
-pub fn alpha034(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha034_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["returns", "close"]);
     let data = data.with_column(
         op::stddev(col("returns"), 2.0)?
@@ -1434,7 +1432,7 @@ pub fn alpha034(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 三个时序排名均按证券计算，直接返回窗口内的名次，不除以窗口长度。
 /// 因此两个 1 - ts_rank 项可为负值；此处不将时序名次改成百分位。
 /// 至少需要 32 行数据；任何时序窗口不完整时返回 null。
-pub fn alpha035(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha035_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "close", "high", "low", "returns"]);
     let data = data.with_column(
         op::ts_rank(col("volume"), 32.0)?
@@ -1473,7 +1471,7 @@ pub fn alpha035(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 量价相关的绝对值，以及二百日均价偏离与日内价差的乘积。
 /// 时序计算按证券分组，所有 rank 按 date 分组；adv20 为成交量二十日均值。
 /// 至少需要 200 行数据，默认两个月预热不足；任一加数为空时结果为空。
-pub fn alpha036(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha036_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "open", "volume", "returns", "vwap"]);
     let data = data.with_column(
         op::delay(col("volume"), 1.0)?
@@ -1560,7 +1558,7 @@ pub fn alpha036(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 前日日内价差与当日收盘价按证券计算二百日 Pearson 相关。
 /// 相关系数和当日日内反向价差分别按 date 排名后相加。
 /// 至少需要 201 行数据，默认两个月预热不足；相关序列为常数时返回 null。
-pub fn alpha037(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha037_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["open", "close"]);
     let data = data.with_column(
         op::delay(col("open") - col("close"), 1.0)?
@@ -1598,7 +1596,7 @@ pub fn alpha037(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 收盘价先按证券取十日时序名次，再按 date 做截面排名并取负。
 /// 当日收盘价与开盘价的比值按 date 排名，与第一项相乘。
 /// 至少需要 10 行数据；开盘价为零导致的非有限比值不参与截面排名。
-pub fn alpha038(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha038_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "open"]);
     let data = data.with_column(
         op::ts_rank(col("close"), 10.0)?
@@ -1633,7 +1631,7 @@ pub fn alpha038(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 七日价格变化乘以反向量比排名后，再按 date 排名并取负。
 /// 乘以 1 加二百五十日收益和的截面排名；所有时序项按证券计算。
 /// 至少需要 250 行数据，默认两个月预热不足；缺失或非有限量比不补零。
-pub fn alpha039(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha039_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "volume", "returns"]);
     let data = data.with_column(
         op::delta(col("close"), 7.0)?
@@ -1686,7 +1684,7 @@ pub fn alpha039(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 最高价十日样本标准差按证券计算，再按 date 排名并取负。
 /// 最高价与成交量的十日 Pearson 相关按证券计算，与第一项相乘。
 /// 至少需要 10 行数据；相关序列为常数或窗口不完整时返回 null。
-pub fn alpha040(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha040_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["high", "volume"]);
     let data = data.with_column(
         op::stddev(col("high"), 10.0)?
@@ -1719,7 +1717,7 @@ pub fn alpha040(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 当日最高价与最低价的几何均值减去实际 vwap，无时序窗口或截面排名。
 /// 使用普通平方根，不使用 SignedPower；价格乘积为负导致的非有限结果返回 null。
 /// vwap 缺失时保持空值，不用其他价格均值替代。
-pub fn alpha041(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha041_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["high", "low", "vwap"]);
 
     let expression = (col("high") * col("low")).pow(lit(0.5)) - col("vwap");
@@ -1738,7 +1736,7 @@ pub fn alpha041(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 两个价差/价格和分别按 date 做截面平均秩/N，再取排名比值。
 /// 只读取当日数据，无时序预热要求；有效截面秩大于零。
 /// 任一排名输入缺失或非有限时该行结果为空。
-pub fn alpha042(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha042_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["vwap", "close"]);
     let data = data.with_column(
         op::rank(col("vwap") - col("close"))
@@ -1767,7 +1765,7 @@ pub fn alpha042(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 收盘价七日变化取负后取八日时序名次，与量比名次相乘。
 /// 全部按证券计算；名次不除以窗口长度，至少需要 39 行数据。
 /// 成交量均值为零导致的非有限量比及不完整窗口均返回 null。
-pub fn alpha043(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha043_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "close"]);
     let data = data.with_column(
         op::ts_mean(col("volume"), 20.0)?
@@ -1805,7 +1803,7 @@ pub fn alpha043(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 成交量先按 date 做截面排名，与原始最高价按证券计算五日 Pearson 相关并取负。
 /// 最高价不做截面排名；至少需要 5 行数据。
 /// 最高价或成交量排名序列为常数、窗口不完整时返回 null。
-pub fn alpha044(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha044_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["high", "volume"]);
     let data = data.with_column(
         op::rank(col("volume"))
@@ -1835,7 +1833,7 @@ pub fn alpha044(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 收盘价与成交量直接取二日相关；五日、二十日收盘价和也取二日相关后按 date 排名。
 /// 时序计算均按证券分组；至少需要 25 行数据。
 /// 任一相关序列为常数或所需窗口不完整时返回 null。
-pub fn alpha045(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha045_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "volume"]);
     let data = data.with_column(
         op::delay(col("close"), 5.0)?
@@ -1900,7 +1898,7 @@ pub fn alpha045(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 比较相邻两段十日价格变化：slope 大于 0.25 取 -1，小于 0 取 1，其余取单日反向变化。
 /// 0.25 和 0 均落入单日变化分支；阈值为价格变化，非收益率。
 /// 所有延迟按证券计算，至少需要 21 行数据；slope 缺失时返回 null。
-pub fn alpha046(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha046_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close"]);
     let data = data.with_column(
         op::delay(col("close"), 20.0)?
@@ -1969,7 +1967,7 @@ pub fn alpha046(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 最高价五日均值和 vwap 五日延迟按证券计算；第一项为价格与成交量排名权重，
 /// 第二项为 vwap 五日变化的截面排名；至少需要 20 行数据。
 /// 收盘价、adv20 或最高价均值为零导致的非有限计算结果返回 null。
-pub fn alpha047(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha047_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "volume", "high", "vwap"]);
     let data = data.with_column(
         op::rank(lit(1.0) / col("close"))
@@ -2025,7 +2023,7 @@ pub fn alpha047(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 再除以证券内 250 日价格收益平方和；此收益由 close 派生，不读取 returns 列。
 /// 至少需要 252 行数据（含当日），默认两个月预热不足。
 /// 行业缺失时返回 null，单成员行业中性化分子为 0；常数相关或非有限除法返回 null。
-pub fn alpha048(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha048_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close", "industry_l2"]);
     let data = data.with_column(
         op::delta(col("close"), 1.0)?
@@ -2085,7 +2083,7 @@ pub fn alpha048(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 与 Alpha#46 使用相同的两段十日价格变化差，阈值改为 -0.1。
 /// 严格小于 -0.1 时取 1，恰好等于阈值或高于阈值时取单日反向变化。
 /// 所有延迟按证券计算，至少需要 21 行数据；slope 缺失时返回 null。
-pub fn alpha049(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha049_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["close"]);
     let data = data.with_column(
         op::delay(col("close"), 20.0)?
@@ -2133,7 +2131,7 @@ pub fn alpha049(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 成交量与 vwap 先分别按 date 排名，再按证券计算五日 Pearson 相关。
 /// 相关系数按 date 排名，最后按证券取五日最大值并取负。
 /// 至少需要 9 行数据；相关序列为常数或五日最大值窗口不完整时返回 null。
-pub fn alpha050(data: LazyFrame) -> PolarsResult<LazyFrame> {
+pub(crate) fn alpha050_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "vwap"]);
     let data = data.with_column(
         op::rank(col("volume"))
@@ -2170,3 +2168,66 @@ pub fn alpha050(data: LazyFrame) -> PolarsResult<LazyFrame> {
         .otherwise(lit(NULL));
     Ok(finish(data, expression, "alpha050"))
 }
+
+macro_rules! public_factor {
+    ($name:ident, $sorted:ident) => {
+        /// 计算 Alpha 因子；独立调用时自动按证券、日期排序。
+        pub fn $name(data: LazyFrame) -> PolarsResult<LazyFrame> {
+            $sorted(data.sort(
+                ["symbol_id", "market", "instrument_type", "date"],
+                Default::default(),
+            ))
+        }
+    };
+}
+
+public_factor!(alpha001, alpha001_sorted);
+public_factor!(alpha002, alpha002_sorted);
+public_factor!(alpha003, alpha003_sorted);
+public_factor!(alpha004, alpha004_sorted);
+public_factor!(alpha005, alpha005_sorted);
+public_factor!(alpha006, alpha006_sorted);
+public_factor!(alpha007, alpha007_sorted);
+public_factor!(alpha008, alpha008_sorted);
+public_factor!(alpha009, alpha009_sorted);
+public_factor!(alpha010, alpha010_sorted);
+public_factor!(alpha011, alpha011_sorted);
+public_factor!(alpha012, alpha012_sorted);
+public_factor!(alpha013, alpha013_sorted);
+public_factor!(alpha014, alpha014_sorted);
+public_factor!(alpha015, alpha015_sorted);
+public_factor!(alpha016, alpha016_sorted);
+public_factor!(alpha017, alpha017_sorted);
+public_factor!(alpha018, alpha018_sorted);
+public_factor!(alpha019, alpha019_sorted);
+public_factor!(alpha020, alpha020_sorted);
+public_factor!(alpha021, alpha021_sorted);
+public_factor!(alpha022, alpha022_sorted);
+public_factor!(alpha023, alpha023_sorted);
+public_factor!(alpha024, alpha024_sorted);
+public_factor!(alpha025, alpha025_sorted);
+public_factor!(alpha026, alpha026_sorted);
+public_factor!(alpha027, alpha027_sorted);
+public_factor!(alpha028, alpha028_sorted);
+public_factor!(alpha029, alpha029_sorted);
+public_factor!(alpha030, alpha030_sorted);
+public_factor!(alpha031, alpha031_sorted);
+public_factor!(alpha032, alpha032_sorted);
+public_factor!(alpha033, alpha033_sorted);
+public_factor!(alpha034, alpha034_sorted);
+public_factor!(alpha035, alpha035_sorted);
+public_factor!(alpha036, alpha036_sorted);
+public_factor!(alpha037, alpha037_sorted);
+public_factor!(alpha038, alpha038_sorted);
+public_factor!(alpha039, alpha039_sorted);
+public_factor!(alpha040, alpha040_sorted);
+public_factor!(alpha041, alpha041_sorted);
+public_factor!(alpha042, alpha042_sorted);
+public_factor!(alpha043, alpha043_sorted);
+public_factor!(alpha044, alpha044_sorted);
+public_factor!(alpha045, alpha045_sorted);
+public_factor!(alpha046, alpha046_sorted);
+public_factor!(alpha047, alpha047_sorted);
+public_factor!(alpha048, alpha048_sorted);
+public_factor!(alpha049, alpha049_sorted);
+public_factor!(alpha050, alpha050_sorted);

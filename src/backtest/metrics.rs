@@ -28,8 +28,16 @@ fn correlation(x: Expr, y: Expr, ranked: bool) -> Expr {
 /// 校验输入后计算研究指标；不访问数据源、不调用因子算子、不修改输入。
 pub fn run(input: &FactorBacktestInput) -> PolarsResult<FactorBacktestOutput> {
     input.validate()?;
+    let assigned = assign_quantiles(input)?;
+    run_with_assigned(input, assigned)
+}
+
+/// 使用调用方已经计算好的分组，供指标与组合模拟共享同一次截面排名。
+pub(crate) fn run_with_assigned(
+    input: &FactorBacktestInput,
+    base: DataFrame,
+) -> PolarsResult<FactorBacktestOutput> {
     let keys = [col("signal_date"), col("symbol_id"), col("market")];
-    let base = assign_quantiles(input)?;
 
     let mut daily_frames = Vec::new();
     let mut group_frames = Vec::new();

@@ -206,6 +206,7 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         config.universe.exclude_st
     );
     let batch = research::prepare_batch(&config, &db).await?;
+    let portfolio_context = batch.portfolio_context()?;
     if batch_layout {
         std::fs::create_dir_all(&output_dir).with_context(|| {
             format!("failed to create output directory {}", output_dir.display())
@@ -225,7 +226,7 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         } else {
             output_dir.clone()
         };
-        let mut result = match batch.run(spec) {
+        let mut result = match batch.run_with_portfolio(spec, &portfolio_context) {
             Ok(result) => result,
             Err(error) => {
                 if !batch_layout {

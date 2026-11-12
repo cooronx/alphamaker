@@ -317,6 +317,15 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
         );
         let selected = input.clone().select(required);
         let output = (spec.compute)(selected.clone())?.collect()?;
+        let sorted = selected.clone().sort(
+            ["symbol_id", "market", "instrument_type", "date"],
+            Default::default(),
+        );
+        let presorted = (spec.compute_presorted)(sorted)?.collect()?;
+        assert!(
+            presorted.equals_missing(&output),
+            "{name} presorted entry changed factor values"
+        );
         let cutoff = col("date").cast(DataType::Int32).lt(lit(255));
         let prefix = (spec.compute)(selected.filter(cutoff.clone()))?.collect()?;
         let expected = output.clone().lazy().filter(cutoff).collect()?;

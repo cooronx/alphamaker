@@ -34,8 +34,8 @@ mod output;
 mod validation;
 
 pub use input::FactorBacktestInput;
-pub(crate) use metrics::assign_quantiles;
 pub use metrics::run;
+pub(crate) use metrics::{assign_quantiles, run_with_assigned};
 pub use output::FactorBacktestOutput;
 
 pub const PREDICTION_HORIZONS: [u32; 3] = [1, 5, 10];

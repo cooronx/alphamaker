@@ -11,20 +11,15 @@ use polars::prelude::*;
 
 use crate::data::schema::PanelColumn;
 
-use self::alpha101::{
-    alpha001, alpha002, alpha003, alpha004, alpha005, alpha006, alpha007, alpha008, alpha009,
-    alpha010, alpha011, alpha012, alpha013, alpha014, alpha015, alpha016, alpha017, alpha018,
-    alpha019, alpha020, alpha021, alpha022, alpha023, alpha024, alpha025, alpha026, alpha027,
-    alpha028, alpha029, alpha030, alpha031, alpha032, alpha033, alpha034, alpha035, alpha036,
-    alpha037, alpha038, alpha039, alpha040, alpha041, alpha042, alpha043, alpha044, alpha045,
-    alpha046, alpha047, alpha048, alpha049, alpha050,
-};
+use self::alpha101::*;
 
 pub struct FactorSpec {
     pub name: &'static str,
     /// 计算所需的面板列；缺列时运行入口直接报错，避免 schema 漂移。
     pub required_columns: &'static [PanelColumn],
     pub compute: fn(LazyFrame) -> PolarsResult<LazyFrame>,
+    /// 批次已按证券、日期排序时使用的入口，避免每个因子重复排序。
+    pub compute_presorted: fn(LazyFrame) -> PolarsResult<LazyFrame>,
     /// 对 signal_date/symbol_id/market/value 四列结果的可选校验。
     pub check: Option<fn(&DataFrame) -> PolarsResult<()>>,
 }
@@ -155,6 +150,7 @@ pub const ALPHA001: FactorSpec = FactorSpec {
     name: "alpha001",
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha001,
+    compute_presorted: alpha001_sorted,
     check: None,
 };
 
@@ -162,6 +158,7 @@ pub const ALPHA002: FactorSpec = FactorSpec {
     name: "alpha002",
     required_columns: &[PanelColumn::Open, PanelColumn::Close, PanelColumn::Volume],
     compute: alpha002,
+    compute_presorted: alpha002_sorted,
     check: Some(check_correlation_range),
 };
 
@@ -169,6 +166,7 @@ pub const ALPHA003: FactorSpec = FactorSpec {
     name: "alpha003",
     required_columns: &[PanelColumn::Open, PanelColumn::Volume],
     compute: alpha003,
+    compute_presorted: alpha003_sorted,
     check: Some(check_correlation_range),
 };
 
@@ -176,6 +174,7 @@ pub const ALPHA004: FactorSpec = FactorSpec {
     name: "alpha004",
     required_columns: &[PanelColumn::Low],
     compute: alpha004,
+    compute_presorted: alpha004_sorted,
     check: None,
 };
 
@@ -183,6 +182,7 @@ pub const ALPHA005: FactorSpec = FactorSpec {
     name: "alpha005",
     required_columns: &[PanelColumn::Open, PanelColumn::Close, PanelColumn::Vwap],
     compute: alpha005,
+    compute_presorted: alpha005_sorted,
     check: None,
 };
 
@@ -190,6 +190,7 @@ pub const ALPHA006: FactorSpec = FactorSpec {
     name: "alpha006",
     required_columns: &[PanelColumn::Open, PanelColumn::Volume],
     compute: alpha006,
+    compute_presorted: alpha006_sorted,
     check: Some(check_correlation_range),
 };
 
@@ -197,6 +198,7 @@ pub const ALPHA007: FactorSpec = FactorSpec {
     name: "alpha007",
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha007,
+    compute_presorted: alpha007_sorted,
     check: None,
 };
 
@@ -204,6 +206,7 @@ pub const ALPHA008: FactorSpec = FactorSpec {
     name: "alpha008",
     required_columns: &[PanelColumn::Open, PanelColumn::Returns],
     compute: alpha008,
+    compute_presorted: alpha008_sorted,
     check: None,
 };
 
@@ -211,6 +214,7 @@ pub const ALPHA009: FactorSpec = FactorSpec {
     name: "alpha009",
     required_columns: &[PanelColumn::Close],
     compute: alpha009,
+    compute_presorted: alpha009_sorted,
     check: None,
 };
 
@@ -218,6 +222,7 @@ pub const ALPHA010: FactorSpec = FactorSpec {
     name: "alpha010",
     required_columns: &[PanelColumn::Close],
     compute: alpha010,
+    compute_presorted: alpha010_sorted,
     check: None,
 };
 
@@ -225,6 +230,7 @@ pub const ALPHA011: FactorSpec = FactorSpec {
     name: "alpha011",
     required_columns: &[PanelColumn::Vwap, PanelColumn::Close, PanelColumn::Volume],
     compute: alpha011,
+    compute_presorted: alpha011_sorted,
     check: None,
 };
 
@@ -232,6 +238,7 @@ pub const ALPHA012: FactorSpec = FactorSpec {
     name: "alpha012",
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha012,
+    compute_presorted: alpha012_sorted,
     check: None,
 };
 
@@ -239,6 +246,7 @@ pub const ALPHA013: FactorSpec = FactorSpec {
     name: "alpha013",
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha013,
+    compute_presorted: alpha013_sorted,
     check: None,
 };
 
@@ -246,6 +254,7 @@ pub const ALPHA014: FactorSpec = FactorSpec {
     name: "alpha014",
     required_columns: &[PanelColumn::Returns, PanelColumn::Open, PanelColumn::Volume],
     compute: alpha014,
+    compute_presorted: alpha014_sorted,
     check: None,
 };
 
@@ -253,6 +262,7 @@ pub const ALPHA015: FactorSpec = FactorSpec {
     name: "alpha015",
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha015,
+    compute_presorted: alpha015_sorted,
     check: None,
 };
 
@@ -260,6 +270,7 @@ pub const ALPHA016: FactorSpec = FactorSpec {
     name: "alpha016",
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha016,
+    compute_presorted: alpha016_sorted,
     check: None,
 };
 
@@ -267,6 +278,7 @@ pub const ALPHA017: FactorSpec = FactorSpec {
     name: "alpha017",
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha017,
+    compute_presorted: alpha017_sorted,
     check: None,
 };
 
@@ -274,6 +286,7 @@ pub const ALPHA018: FactorSpec = FactorSpec {
     name: "alpha018",
     required_columns: &[PanelColumn::Close, PanelColumn::Open],
     compute: alpha018,
+    compute_presorted: alpha018_sorted,
     check: None,
 };
 
@@ -281,6 +294,7 @@ pub const ALPHA019: FactorSpec = FactorSpec {
     name: "alpha019",
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha019,
+    compute_presorted: alpha019_sorted,
     check: None,
 };
 
@@ -293,6 +307,7 @@ pub const ALPHA020: FactorSpec = FactorSpec {
         PanelColumn::Low,
     ],
     compute: alpha020,
+    compute_presorted: alpha020_sorted,
     check: None,
 };
 
@@ -300,6 +315,7 @@ pub const ALPHA021: FactorSpec = FactorSpec {
     name: "alpha021",
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha021,
+    compute_presorted: alpha021_sorted,
     check: None,
 };
 
@@ -307,6 +323,7 @@ pub const ALPHA022: FactorSpec = FactorSpec {
     name: "alpha022",
     required_columns: &[PanelColumn::High, PanelColumn::Volume, PanelColumn::Close],
     compute: alpha022,
+    compute_presorted: alpha022_sorted,
     check: None,
 };
 
@@ -314,6 +331,7 @@ pub const ALPHA023: FactorSpec = FactorSpec {
     name: "alpha023",
     required_columns: &[PanelColumn::High],
     compute: alpha023,
+    compute_presorted: alpha023_sorted,
     check: None,
 };
 
@@ -321,6 +339,7 @@ pub const ALPHA024: FactorSpec = FactorSpec {
     name: "alpha024",
     required_columns: &[PanelColumn::Close],
     compute: alpha024,
+    compute_presorted: alpha024_sorted,
     check: None,
 };
 
@@ -334,6 +353,7 @@ pub const ALPHA025: FactorSpec = FactorSpec {
         PanelColumn::Close,
     ],
     compute: alpha025,
+    compute_presorted: alpha025_sorted,
     check: None,
 };
 
@@ -341,6 +361,7 @@ pub const ALPHA026: FactorSpec = FactorSpec {
     name: "alpha026",
     required_columns: &[PanelColumn::Volume, PanelColumn::High],
     compute: alpha026,
+    compute_presorted: alpha026_sorted,
     check: None,
 };
 
@@ -348,6 +369,7 @@ pub const ALPHA027: FactorSpec = FactorSpec {
     name: "alpha027",
     required_columns: &[PanelColumn::Volume, PanelColumn::Vwap],
     compute: alpha027,
+    compute_presorted: alpha027_sorted,
     check: None,
 };
 
@@ -360,6 +382,7 @@ pub const ALPHA028: FactorSpec = FactorSpec {
         PanelColumn::Close,
     ],
     compute: alpha028,
+    compute_presorted: alpha028_sorted,
     check: None,
 };
 
@@ -367,6 +390,7 @@ pub const ALPHA029: FactorSpec = FactorSpec {
     name: "alpha029",
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha029,
+    compute_presorted: alpha029_sorted,
     check: None,
 };
 
@@ -374,6 +398,7 @@ pub const ALPHA030: FactorSpec = FactorSpec {
     name: "alpha030",
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha030,
+    compute_presorted: alpha030_sorted,
     check: None,
 };
 
@@ -381,6 +406,7 @@ pub const ALPHA031: FactorSpec = FactorSpec {
     name: "alpha031",
     required_columns: &[PanelColumn::Close, PanelColumn::Volume, PanelColumn::Low],
     compute: alpha031,
+    compute_presorted: alpha031_sorted,
     check: None,
 };
 
@@ -388,6 +414,7 @@ pub const ALPHA032: FactorSpec = FactorSpec {
     name: "alpha032",
     required_columns: &[PanelColumn::Close, PanelColumn::Vwap],
     compute: alpha032,
+    compute_presorted: alpha032_sorted,
     check: None,
 };
 
@@ -395,6 +422,7 @@ pub const ALPHA033: FactorSpec = FactorSpec {
     name: "alpha033",
     required_columns: &[PanelColumn::Open, PanelColumn::Close],
     compute: alpha033,
+    compute_presorted: alpha033_sorted,
     check: None,
 };
 
@@ -402,6 +430,7 @@ pub const ALPHA034: FactorSpec = FactorSpec {
     name: "alpha034",
     required_columns: &[PanelColumn::Returns, PanelColumn::Close],
     compute: alpha034,
+    compute_presorted: alpha034_sorted,
     check: None,
 };
 
@@ -415,6 +444,7 @@ pub const ALPHA035: FactorSpec = FactorSpec {
         PanelColumn::Returns,
     ],
     compute: alpha035,
+    compute_presorted: alpha035_sorted,
     check: None,
 };
 
@@ -428,6 +458,7 @@ pub const ALPHA036: FactorSpec = FactorSpec {
         PanelColumn::Vwap,
     ],
     compute: alpha036,
+    compute_presorted: alpha036_sorted,
     check: None,
 };
 
@@ -435,6 +466,7 @@ pub const ALPHA037: FactorSpec = FactorSpec {
     name: "alpha037",
     required_columns: &[PanelColumn::Open, PanelColumn::Close],
     compute: alpha037,
+    compute_presorted: alpha037_sorted,
     check: None,
 };
 
@@ -442,6 +474,7 @@ pub const ALPHA038: FactorSpec = FactorSpec {
     name: "alpha038",
     required_columns: &[PanelColumn::Close, PanelColumn::Open],
     compute: alpha038,
+    compute_presorted: alpha038_sorted,
     check: None,
 };
 
@@ -453,6 +486,7 @@ pub const ALPHA039: FactorSpec = FactorSpec {
         PanelColumn::Returns,
     ],
     compute: alpha039,
+    compute_presorted: alpha039_sorted,
     check: None,
 };
 
@@ -460,6 +494,7 @@ pub const ALPHA040: FactorSpec = FactorSpec {
     name: "alpha040",
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha040,
+    compute_presorted: alpha040_sorted,
     check: None,
 };
 
@@ -467,6 +502,7 @@ pub const ALPHA041: FactorSpec = FactorSpec {
     name: "alpha041",
     required_columns: &[PanelColumn::High, PanelColumn::Low, PanelColumn::Vwap],
     compute: alpha041,
+    compute_presorted: alpha041_sorted,
     check: None,
 };
 
@@ -474,6 +510,7 @@ pub const ALPHA042: FactorSpec = FactorSpec {
     name: "alpha042",
     required_columns: &[PanelColumn::Vwap, PanelColumn::Close],
     compute: alpha042,
+    compute_presorted: alpha042_sorted,
     check: None,
 };
 
@@ -481,6 +518,7 @@ pub const ALPHA043: FactorSpec = FactorSpec {
     name: "alpha043",
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha043,
+    compute_presorted: alpha043_sorted,
     check: None,
 };
 
@@ -488,6 +526,7 @@ pub const ALPHA044: FactorSpec = FactorSpec {
     name: "alpha044",
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha044,
+    compute_presorted: alpha044_sorted,
     check: None,
 };
 
@@ -495,6 +534,7 @@ pub const ALPHA045: FactorSpec = FactorSpec {
     name: "alpha045",
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha045,
+    compute_presorted: alpha045_sorted,
     check: None,
 };
 
@@ -502,6 +542,7 @@ pub const ALPHA046: FactorSpec = FactorSpec {
     name: "alpha046",
     required_columns: &[PanelColumn::Close],
     compute: alpha046,
+    compute_presorted: alpha046_sorted,
     check: None,
 };
 
@@ -514,6 +555,7 @@ pub const ALPHA047: FactorSpec = FactorSpec {
         PanelColumn::Vwap,
     ],
     compute: alpha047,
+    compute_presorted: alpha047_sorted,
     check: None,
 };
 
@@ -521,6 +563,7 @@ pub const ALPHA048: FactorSpec = FactorSpec {
     name: "alpha048",
     required_columns: &[PanelColumn::Close, PanelColumn::IndustryL2],
     compute: alpha048,
+    compute_presorted: alpha048_sorted,
     check: None,
 };
 
@@ -528,6 +571,7 @@ pub const ALPHA049: FactorSpec = FactorSpec {
     name: "alpha049",
     required_columns: &[PanelColumn::Close],
     compute: alpha049,
+    compute_presorted: alpha049_sorted,
     check: None,
 };
 
@@ -535,6 +579,7 @@ pub const ALPHA050: FactorSpec = FactorSpec {
     name: "alpha050",
     required_columns: &[PanelColumn::Volume, PanelColumn::Vwap],
     compute: alpha050,
+    compute_presorted: alpha050_sorted,
     check: None,
 };
 

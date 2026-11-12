@@ -8,8 +8,8 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, NaiveDate};
 use polars::prelude::{
-    ChunkAgg, CsvWriter, DataFrame, DataType, IntoLazy, JoinArgs, JoinType, PolarsResult,
-    SerWriter, UnionArgs, col, concat, df, lit,
+    ChunkAgg, CsvWriter, DataFrame, DataType, IntoLazy, PolarsResult, SerWriter, UnionArgs, col,
+    concat, df, lit,
 };
 
 use crate::{
@@ -66,6 +66,7 @@ struct PreparedPanel {
     st_exclusions: DataFrame,
     excluded_count: u64,
     star_securities: usize,
+    neutralization: Option<neutralize::Context>,
 }
 
 /// 已完成数据加载和面板准备的一批因子。
@@ -99,15 +100,30 @@ impl PreparedBatch {
         &self.selection.factors
     }
 
+    /// 构建整批因子共享的组合行情和基准上下文。
+    pub fn portfolio_context(&self) -> Result<portfolio::PortfolioContext<'_>> {
+        portfolio::prepare_context(&self.config, &self.panel, &self.benchmark)
+    }
+
     /// 运行一个属于本批次的因子；结果由调用方立即写盘或入库后释放。
     pub fn run(&self, spec: &'static factors::FactorSpec) -> Result<RunResult> {
+        let context = self.portfolio_context()?;
+        self.run_with_portfolio(spec, &context)
+    }
+
+    /// 使用批次级组合上下文运行一个因子，避免重复索引行情和计算基准。
+    pub fn run_with_portfolio(
+        &self,
+        spec: &'static factors::FactorSpec,
+        context: &portfolio::PortfolioContext<'_>,
+    ) -> Result<RunResult> {
         run_prepared(
             &self.config,
             &self.panel,
             spec,
             &self.prepared,
             &self.source,
-            &self.benchmark,
+            context,
         )
     }
 }
@@ -156,7 +172,8 @@ pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Run
         securities_without_events: stats.securities_without_events,
     };
     let prepared = prepare_panel(config, &frame, &loaded.st_events)?;
-    run_prepared(config, &frame, spec, &prepared, &source, &loaded.benchmark)
+    let context = portfolio::prepare_context(config, &frame, &loaded.benchmark)?;
+    run_prepared(config, &frame, spec, &prepared, &source, &context)
         .with_context(|| format!("failed to run factor {}", spec.name))
 }
 
@@ -263,7 +280,8 @@ pub fn run(
     config.validate()?;
     let spec = single_spec(config)?;
     let prepared = prepare_panel(config, panel, st_events)?;
-    run_prepared(config, panel, spec, &prepared, source, benchmark)
+    let context = portfolio::prepare_context(config, panel, benchmark)?;
+    run_prepared(config, panel, spec, &prepared, source, &context)
 }
 
 /// ST 屏蔽、股票池、收益标签和审计统计只依赖日期/股票池，所有因子共用。
@@ -273,11 +291,20 @@ fn prepare_panel(
     st_events: &[StEvent],
 ) -> Result<PreparedPanel> {
     let started = Instant::now();
-    eprintln!("[backtest] Applying universe/ST policy...");
+    eprintln!("[backtest] Sorting panel and applying universe/ST policy...");
+    // Alpha 的滚动算子共享同一次排序，不再在每个因子内部重复排序。
+    let sorted = panel
+        .clone()
+        .lazy()
+        .sort(
+            ["symbol_id", "market", "instrument_type", "date"],
+            Default::default(),
+        )
+        .collect()?;
     let masked = if config.universe.exclude_st {
-        panel::apply_st_mask(panel.clone(), st_events)?
+        panel::apply_st_mask(sorted, st_events)?
     } else {
-        panel::mark_unexcluded(panel.clone())?
+        panel::mark_unexcluded(sorted)?
     };
     let universe = masked
         .clone()
@@ -344,6 +371,17 @@ fn prepare_panel(
         .filter(|symbol| symbol.starts_with("68"))
         .collect::<HashSet<_>>()
         .len();
+    let neutralization =
+        if config.industry_neutralization.is_some() || config.market_cap_neutralization {
+            Some(neutralize::Context::prepare(
+                &masked,
+                neutralization_spec(config)?,
+                config.start,
+                config.end,
+            )?)
+        } else {
+            None
+        };
     eprintln!(
         "[backtest] Shared panel inputs ready in {:.1}s",
         started.elapsed().as_secs_f64()
@@ -355,6 +393,7 @@ fn prepare_panel(
         st_exclusions,
         excluded_count,
         star_securities,
+        neutralization,
     })
 }
 
@@ -365,7 +404,7 @@ fn run_prepared(
     spec: &'static factors::FactorSpec,
     prepared: &PreparedPanel,
     source: &SourceStats,
-    benchmark: &[DailyQuote],
+    portfolio_context: &portfolio::PortfolioContext<'_>,
 ) -> Result<RunResult> {
     config.validate()?;
     for &column in spec.required_columns {
@@ -379,7 +418,13 @@ fn run_prepared(
     }
     let started = Instant::now();
     eprintln!("[backtest] Computing {}...", spec.name);
-    let mut factor_frame = (spec.compute)(prepared.masked.clone().lazy())?
+    // 标签尾部只用于计算未来收益，不参与任何因子滚动或截面计算。
+    let factor_input = prepared
+        .masked
+        .clone()
+        .lazy()
+        .filter(col(schema::PanelColumn::Date.name()).lt_eq(lit(config.end)));
+    let mut factor_frame = (spec.compute_presorted)(factor_input)?
         .filter(during(
             schema::PanelColumn::Date.name(),
             config.start,
@@ -402,8 +447,11 @@ fn run_prepared(
     let raw_factor_values = neutralization_enabled.then(|| factor_frame.clone());
     let mut neutralization = neutralize::Stats::default();
     if neutralization_enabled {
-        let spec = neutralization_spec(config)?;
-        (factor_frame, neutralization) = neutralize_factor(factor_frame, &prepared.masked, spec)?;
+        let context = prepared
+            .neutralization
+            .as_ref()
+            .context("missing shared neutralization context")?;
+        (factor_frame, neutralization) = context.apply(factor_frame)?;
     }
     let star_factor_rows = factor_frame
         .column(schema::PanelColumn::SymbolId.name())?
@@ -425,13 +473,21 @@ fn run_prepared(
         started.elapsed().as_secs_f64()
     );
     let started = Instant::now();
-    let overall = backtest::run(&input)?;
+    input.validate()?;
+    let assigned = backtest::assign_quantiles(&input)?;
+    let overall = backtest::run_with_assigned(&input, assigned.clone())?;
     eprintln!(
         "[backtest] Factor metrics ready in {:.1}s; simulating portfolios...",
         started.elapsed().as_secs_f64()
     );
     let started = Instant::now();
-    let portfolio = portfolio::run(config, panel, &input, benchmark)?;
+    let portfolio = portfolio::run_with_assigned(
+        config,
+        portfolio_context,
+        &input,
+        &PREDICTION_HORIZONS,
+        assigned,
+    )?;
     eprintln!(
         "[backtest] Portfolio simulation finished in {:.1}s",
         started.elapsed().as_secs_f64()
@@ -486,12 +542,15 @@ fn neutralization_spec(config: &ResearchConfig) -> Result<neutralize::Spec> {
     })
 }
 
-/// 使用面板内按历史日期对齐的行业和市值；只让信号日可入池股票参与回归。
+/// 测试用的单次中性化入口；正式批次使用 PreparedPanel 中的共享上下文。
+#[cfg(test)]
 fn neutralize_factor(
     values: DataFrame,
     panel: &DataFrame,
     spec: neutralize::Spec,
 ) -> Result<(DataFrame, neutralize::Stats)> {
+    use polars::prelude::{JoinArgs, JoinType};
+
     let keys = [col("signal_date"), col("symbol_id"), col("market")];
     let mut select = vec![
         col("date").alias("signal_date"),
@@ -1055,9 +1114,10 @@ mod tests {
             })
             .collect();
         let prepared = prepare_panel(&config, &panel, &[])?;
+        let context = portfolio::prepare_context(&config, &panel, &benchmark)?;
         for name in ["alpha001", "alpha003"] {
             let spec = factors::lookup(name).unwrap();
-            let result = run_prepared(&config, &panel, spec, &prepared, &source, &benchmark)?;
+            let result = run_prepared(&config, &panel, spec, &prepared, &source, &context)?;
             assert!(result.audit.contains(&format!("factor={name}")));
             assert_eq!(result.overall.summary.height(), 3);
         }
