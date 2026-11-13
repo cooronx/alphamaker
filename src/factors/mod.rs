@@ -15,6 +15,8 @@ use self::alpha101::*;
 
 pub struct FactorSpec {
     pub name: &'static str,
+    /// 信号日前需要的交易日数，包含嵌套窗口、滞后和 returns 首日空值。
+    pub warmup_days: usize,
     /// 计算所需的面板列；缺列时运行入口直接报错，避免 schema 漂移。
     pub required_columns: &'static [PanelColumn],
     pub compute: fn(LazyFrame) -> PolarsResult<LazyFrame>,
@@ -22,6 +24,19 @@ pub struct FactorSpec {
     pub compute_presorted: fn(LazyFrame) -> PolarsResult<LazyFrame>,
     /// 对 signal_date/symbol_id/market/value 四列结果的可选校验。
     pub check: Option<fn(&DataFrame) -> PolarsResult<()>>,
+}
+
+impl FactorSpec {
+    pub fn validate_warmup(&self, available: usize) -> Result<()> {
+        ensure!(
+            available >= self.warmup_days,
+            "factor {} requires {} warmup trading days before start, got {}; increase warmup_months",
+            self.name,
+            self.warmup_days,
+            available
+        );
+        Ok(())
+    }
 }
 
 /// 代码内维护的因子集合；配置只负责选择组名，不重复定义成员。
@@ -148,6 +163,7 @@ pub fn group_names() -> Vec<&'static str> {
 
 pub const ALPHA001: FactorSpec = FactorSpec {
     name: "alpha001",
+    warmup_days: 24,
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha001,
     compute_presorted: alpha001_sorted,
@@ -156,6 +172,7 @@ pub const ALPHA001: FactorSpec = FactorSpec {
 
 pub const ALPHA002: FactorSpec = FactorSpec {
     name: "alpha002",
+    warmup_days: 7,
     required_columns: &[PanelColumn::Open, PanelColumn::Close, PanelColumn::Volume],
     compute: alpha002,
     compute_presorted: alpha002_sorted,
@@ -164,6 +181,7 @@ pub const ALPHA002: FactorSpec = FactorSpec {
 
 pub const ALPHA003: FactorSpec = FactorSpec {
     name: "alpha003",
+    warmup_days: 9,
     required_columns: &[PanelColumn::Open, PanelColumn::Volume],
     compute: alpha003,
     compute_presorted: alpha003_sorted,
@@ -172,6 +190,7 @@ pub const ALPHA003: FactorSpec = FactorSpec {
 
 pub const ALPHA004: FactorSpec = FactorSpec {
     name: "alpha004",
+    warmup_days: 8,
     required_columns: &[PanelColumn::Low],
     compute: alpha004,
     compute_presorted: alpha004_sorted,
@@ -180,6 +199,7 @@ pub const ALPHA004: FactorSpec = FactorSpec {
 
 pub const ALPHA005: FactorSpec = FactorSpec {
     name: "alpha005",
+    warmup_days: 9,
     required_columns: &[PanelColumn::Open, PanelColumn::Close, PanelColumn::Vwap],
     compute: alpha005,
     compute_presorted: alpha005_sorted,
@@ -188,6 +208,7 @@ pub const ALPHA005: FactorSpec = FactorSpec {
 
 pub const ALPHA006: FactorSpec = FactorSpec {
     name: "alpha006",
+    warmup_days: 9,
     required_columns: &[PanelColumn::Open, PanelColumn::Volume],
     compute: alpha006,
     compute_presorted: alpha006_sorted,
@@ -196,6 +217,7 @@ pub const ALPHA006: FactorSpec = FactorSpec {
 
 pub const ALPHA007: FactorSpec = FactorSpec {
     name: "alpha007",
+    warmup_days: 66,
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha007,
     compute_presorted: alpha007_sorted,
@@ -204,6 +226,7 @@ pub const ALPHA007: FactorSpec = FactorSpec {
 
 pub const ALPHA008: FactorSpec = FactorSpec {
     name: "alpha008",
+    warmup_days: 15,
     required_columns: &[PanelColumn::Open, PanelColumn::Returns],
     compute: alpha008,
     compute_presorted: alpha008_sorted,
@@ -212,6 +235,7 @@ pub const ALPHA008: FactorSpec = FactorSpec {
 
 pub const ALPHA009: FactorSpec = FactorSpec {
     name: "alpha009",
+    warmup_days: 5,
     required_columns: &[PanelColumn::Close],
     compute: alpha009,
     compute_presorted: alpha009_sorted,
@@ -220,6 +244,7 @@ pub const ALPHA009: FactorSpec = FactorSpec {
 
 pub const ALPHA010: FactorSpec = FactorSpec {
     name: "alpha010",
+    warmup_days: 4,
     required_columns: &[PanelColumn::Close],
     compute: alpha010,
     compute_presorted: alpha010_sorted,
@@ -228,6 +253,7 @@ pub const ALPHA010: FactorSpec = FactorSpec {
 
 pub const ALPHA011: FactorSpec = FactorSpec {
     name: "alpha011",
+    warmup_days: 3,
     required_columns: &[PanelColumn::Vwap, PanelColumn::Close, PanelColumn::Volume],
     compute: alpha011,
     compute_presorted: alpha011_sorted,
@@ -236,6 +262,7 @@ pub const ALPHA011: FactorSpec = FactorSpec {
 
 pub const ALPHA012: FactorSpec = FactorSpec {
     name: "alpha012",
+    warmup_days: 1,
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha012,
     compute_presorted: alpha012_sorted,
@@ -244,6 +271,7 @@ pub const ALPHA012: FactorSpec = FactorSpec {
 
 pub const ALPHA013: FactorSpec = FactorSpec {
     name: "alpha013",
+    warmup_days: 4,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha013,
     compute_presorted: alpha013_sorted,
@@ -252,6 +280,7 @@ pub const ALPHA013: FactorSpec = FactorSpec {
 
 pub const ALPHA014: FactorSpec = FactorSpec {
     name: "alpha014",
+    warmup_days: 9,
     required_columns: &[PanelColumn::Returns, PanelColumn::Open, PanelColumn::Volume],
     compute: alpha014,
     compute_presorted: alpha014_sorted,
@@ -260,6 +289,7 @@ pub const ALPHA014: FactorSpec = FactorSpec {
 
 pub const ALPHA015: FactorSpec = FactorSpec {
     name: "alpha015",
+    warmup_days: 4,
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha015,
     compute_presorted: alpha015_sorted,
@@ -268,6 +298,7 @@ pub const ALPHA015: FactorSpec = FactorSpec {
 
 pub const ALPHA016: FactorSpec = FactorSpec {
     name: "alpha016",
+    warmup_days: 4,
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha016,
     compute_presorted: alpha016_sorted,
@@ -276,6 +307,7 @@ pub const ALPHA016: FactorSpec = FactorSpec {
 
 pub const ALPHA017: FactorSpec = FactorSpec {
     name: "alpha017",
+    warmup_days: 23,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha017,
     compute_presorted: alpha017_sorted,
@@ -284,6 +316,7 @@ pub const ALPHA017: FactorSpec = FactorSpec {
 
 pub const ALPHA018: FactorSpec = FactorSpec {
     name: "alpha018",
+    warmup_days: 9,
     required_columns: &[PanelColumn::Close, PanelColumn::Open],
     compute: alpha018,
     compute_presorted: alpha018_sorted,
@@ -292,6 +325,7 @@ pub const ALPHA018: FactorSpec = FactorSpec {
 
 pub const ALPHA019: FactorSpec = FactorSpec {
     name: "alpha019",
+    warmup_days: 250,
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha019,
     compute_presorted: alpha019_sorted,
@@ -300,6 +334,7 @@ pub const ALPHA019: FactorSpec = FactorSpec {
 
 pub const ALPHA020: FactorSpec = FactorSpec {
     name: "alpha020",
+    warmup_days: 1,
     required_columns: &[
         PanelColumn::Open,
         PanelColumn::High,
@@ -313,6 +348,7 @@ pub const ALPHA020: FactorSpec = FactorSpec {
 
 pub const ALPHA021: FactorSpec = FactorSpec {
     name: "alpha021",
+    warmup_days: 19,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha021,
     compute_presorted: alpha021_sorted,
@@ -321,6 +357,7 @@ pub const ALPHA021: FactorSpec = FactorSpec {
 
 pub const ALPHA022: FactorSpec = FactorSpec {
     name: "alpha022",
+    warmup_days: 19,
     required_columns: &[PanelColumn::High, PanelColumn::Volume, PanelColumn::Close],
     compute: alpha022,
     compute_presorted: alpha022_sorted,
@@ -329,6 +366,7 @@ pub const ALPHA022: FactorSpec = FactorSpec {
 
 pub const ALPHA023: FactorSpec = FactorSpec {
     name: "alpha023",
+    warmup_days: 19,
     required_columns: &[PanelColumn::High],
     compute: alpha023,
     compute_presorted: alpha023_sorted,
@@ -337,6 +375,7 @@ pub const ALPHA023: FactorSpec = FactorSpec {
 
 pub const ALPHA024: FactorSpec = FactorSpec {
     name: "alpha024",
+    warmup_days: 199,
     required_columns: &[PanelColumn::Close],
     compute: alpha024,
     compute_presorted: alpha024_sorted,
@@ -345,6 +384,7 @@ pub const ALPHA024: FactorSpec = FactorSpec {
 
 pub const ALPHA025: FactorSpec = FactorSpec {
     name: "alpha025",
+    warmup_days: 19,
     required_columns: &[
         PanelColumn::Returns,
         PanelColumn::Volume,
@@ -359,6 +399,7 @@ pub const ALPHA025: FactorSpec = FactorSpec {
 
 pub const ALPHA026: FactorSpec = FactorSpec {
     name: "alpha026",
+    warmup_days: 10,
     required_columns: &[PanelColumn::Volume, PanelColumn::High],
     compute: alpha026,
     compute_presorted: alpha026_sorted,
@@ -367,6 +408,7 @@ pub const ALPHA026: FactorSpec = FactorSpec {
 
 pub const ALPHA027: FactorSpec = FactorSpec {
     name: "alpha027",
+    warmup_days: 6,
     required_columns: &[PanelColumn::Volume, PanelColumn::Vwap],
     compute: alpha027,
     compute_presorted: alpha027_sorted,
@@ -375,6 +417,7 @@ pub const ALPHA027: FactorSpec = FactorSpec {
 
 pub const ALPHA028: FactorSpec = FactorSpec {
     name: "alpha028",
+    warmup_days: 23,
     required_columns: &[
         PanelColumn::Volume,
         PanelColumn::Low,
@@ -388,6 +431,7 @@ pub const ALPHA028: FactorSpec = FactorSpec {
 
 pub const ALPHA029: FactorSpec = FactorSpec {
     name: "alpha029",
+    warmup_days: 11,
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha029,
     compute_presorted: alpha029_sorted,
@@ -396,6 +440,7 @@ pub const ALPHA029: FactorSpec = FactorSpec {
 
 pub const ALPHA030: FactorSpec = FactorSpec {
     name: "alpha030",
+    warmup_days: 19,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha030,
     compute_presorted: alpha030_sorted,
@@ -404,6 +449,7 @@ pub const ALPHA030: FactorSpec = FactorSpec {
 
 pub const ALPHA031: FactorSpec = FactorSpec {
     name: "alpha031",
+    warmup_days: 30,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume, PanelColumn::Low],
     compute: alpha031,
     compute_presorted: alpha031_sorted,
@@ -412,6 +458,7 @@ pub const ALPHA031: FactorSpec = FactorSpec {
 
 pub const ALPHA032: FactorSpec = FactorSpec {
     name: "alpha032",
+    warmup_days: 234,
     required_columns: &[PanelColumn::Close, PanelColumn::Vwap],
     compute: alpha032,
     compute_presorted: alpha032_sorted,
@@ -420,6 +467,7 @@ pub const ALPHA032: FactorSpec = FactorSpec {
 
 pub const ALPHA033: FactorSpec = FactorSpec {
     name: "alpha033",
+    warmup_days: 0,
     required_columns: &[PanelColumn::Open, PanelColumn::Close],
     compute: alpha033,
     compute_presorted: alpha033_sorted,
@@ -428,6 +476,7 @@ pub const ALPHA033: FactorSpec = FactorSpec {
 
 pub const ALPHA034: FactorSpec = FactorSpec {
     name: "alpha034",
+    warmup_days: 5,
     required_columns: &[PanelColumn::Returns, PanelColumn::Close],
     compute: alpha034,
     compute_presorted: alpha034_sorted,
@@ -436,6 +485,7 @@ pub const ALPHA034: FactorSpec = FactorSpec {
 
 pub const ALPHA035: FactorSpec = FactorSpec {
     name: "alpha035",
+    warmup_days: 32,
     required_columns: &[
         PanelColumn::Volume,
         PanelColumn::Close,
@@ -450,6 +500,7 @@ pub const ALPHA035: FactorSpec = FactorSpec {
 
 pub const ALPHA036: FactorSpec = FactorSpec {
     name: "alpha036",
+    warmup_days: 199,
     required_columns: &[
         PanelColumn::Close,
         PanelColumn::Open,
@@ -464,6 +515,7 @@ pub const ALPHA036: FactorSpec = FactorSpec {
 
 pub const ALPHA037: FactorSpec = FactorSpec {
     name: "alpha037",
+    warmup_days: 200,
     required_columns: &[PanelColumn::Open, PanelColumn::Close],
     compute: alpha037,
     compute_presorted: alpha037_sorted,
@@ -472,6 +524,7 @@ pub const ALPHA037: FactorSpec = FactorSpec {
 
 pub const ALPHA038: FactorSpec = FactorSpec {
     name: "alpha038",
+    warmup_days: 9,
     required_columns: &[PanelColumn::Close, PanelColumn::Open],
     compute: alpha038,
     compute_presorted: alpha038_sorted,
@@ -480,6 +533,7 @@ pub const ALPHA038: FactorSpec = FactorSpec {
 
 pub const ALPHA039: FactorSpec = FactorSpec {
     name: "alpha039",
+    warmup_days: 250,
     required_columns: &[
         PanelColumn::Close,
         PanelColumn::Volume,
@@ -492,6 +546,7 @@ pub const ALPHA039: FactorSpec = FactorSpec {
 
 pub const ALPHA040: FactorSpec = FactorSpec {
     name: "alpha040",
+    warmup_days: 9,
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha040,
     compute_presorted: alpha040_sorted,
@@ -500,6 +555,7 @@ pub const ALPHA040: FactorSpec = FactorSpec {
 
 pub const ALPHA041: FactorSpec = FactorSpec {
     name: "alpha041",
+    warmup_days: 0,
     required_columns: &[PanelColumn::High, PanelColumn::Low, PanelColumn::Vwap],
     compute: alpha041,
     compute_presorted: alpha041_sorted,
@@ -508,6 +564,7 @@ pub const ALPHA041: FactorSpec = FactorSpec {
 
 pub const ALPHA042: FactorSpec = FactorSpec {
     name: "alpha042",
+    warmup_days: 0,
     required_columns: &[PanelColumn::Vwap, PanelColumn::Close],
     compute: alpha042,
     compute_presorted: alpha042_sorted,
@@ -516,6 +573,7 @@ pub const ALPHA042: FactorSpec = FactorSpec {
 
 pub const ALPHA043: FactorSpec = FactorSpec {
     name: "alpha043",
+    warmup_days: 38,
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha043,
     compute_presorted: alpha043_sorted,
@@ -524,6 +582,7 @@ pub const ALPHA043: FactorSpec = FactorSpec {
 
 pub const ALPHA044: FactorSpec = FactorSpec {
     name: "alpha044",
+    warmup_days: 4,
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha044,
     compute_presorted: alpha044_sorted,
@@ -532,6 +591,7 @@ pub const ALPHA044: FactorSpec = FactorSpec {
 
 pub const ALPHA045: FactorSpec = FactorSpec {
     name: "alpha045",
+    warmup_days: 24,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha045,
     compute_presorted: alpha045_sorted,
@@ -540,6 +600,7 @@ pub const ALPHA045: FactorSpec = FactorSpec {
 
 pub const ALPHA046: FactorSpec = FactorSpec {
     name: "alpha046",
+    warmup_days: 20,
     required_columns: &[PanelColumn::Close],
     compute: alpha046,
     compute_presorted: alpha046_sorted,
@@ -548,6 +609,7 @@ pub const ALPHA046: FactorSpec = FactorSpec {
 
 pub const ALPHA047: FactorSpec = FactorSpec {
     name: "alpha047",
+    warmup_days: 19,
     required_columns: &[
         PanelColumn::Close,
         PanelColumn::Volume,
@@ -561,6 +623,7 @@ pub const ALPHA047: FactorSpec = FactorSpec {
 
 pub const ALPHA048: FactorSpec = FactorSpec {
     name: "alpha048",
+    warmup_days: 251,
     required_columns: &[PanelColumn::Close, PanelColumn::IndustryL2],
     compute: alpha048,
     compute_presorted: alpha048_sorted,
@@ -569,6 +632,7 @@ pub const ALPHA048: FactorSpec = FactorSpec {
 
 pub const ALPHA049: FactorSpec = FactorSpec {
     name: "alpha049",
+    warmup_days: 20,
     required_columns: &[PanelColumn::Close],
     compute: alpha049,
     compute_presorted: alpha049_sorted,
@@ -577,6 +641,7 @@ pub const ALPHA049: FactorSpec = FactorSpec {
 
 pub const ALPHA050: FactorSpec = FactorSpec {
     name: "alpha050",
+    warmup_days: 8,
     required_columns: &[PanelColumn::Volume, PanelColumn::Vwap],
     compute: alpha050,
     compute_presorted: alpha050_sorted,

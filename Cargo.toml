@@ -17,3 +17,6 @@ serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 toml = { version = "0.9", default-features = false, features = ["parse", "display", "serde", "std"] }
 uuid = "1"
+
+[build-dependencies]
+sha2 = "0.10.9"

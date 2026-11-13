@@ -132,6 +132,31 @@ impl DatabaseConfig {
         Ok(connection)
     }
 
+    /// 数据源身份参与因子版本，只记录地址和库名，不保存用户名或口令。
+    pub fn factor_source_identity(&self) -> Result<String> {
+        Ok(toml::to_string(
+            &[
+                (
+                    "gildata",
+                    self.db_gildata.host.as_str(),
+                    self.db_gildata.port,
+                    self.db_gildata.database.as_str(),
+                ),
+                (
+                    "cquote",
+                    self.ckdb_cquote.host.as_str(),
+                    self.ckdb_cquote.http_port,
+                    self.ckdb_cquote.dbname.as_str(),
+                ),
+            ]
+            .map(|(kind, host, port, database)| {
+                (kind.to_owned(), format!("{host}:{port}/{database}"))
+            })
+            .into_iter()
+            .collect::<std::collections::BTreeMap<_, _>>(),
+        )?)
+    }
+
     fn ck_client(config: &CkdbConfig) -> clickhouse::Client {
         clickhouse::Client::default()
             .with_url(format!("http://{}:{}", config.host, config.http_port))
@@ -166,6 +191,32 @@ pass = 'private'
         assert_eq!(config.db_gildata.pass, "a$b+c(d)*e=f");
         assert_eq!(config.ckdb_cquote.http_port, 8123);
         assert!(config.factor_connection().is_err());
+        let research: crate::research::ResearchConfig =
+            toml::from_str("factor='alpha003'\nstart='2025-01-01'\nend='2025-01-31'").unwrap();
+        let first = crate::research::FactorVersion::from_config(&research, &config).unwrap();
+        assert_eq!(first.code_version.len(), 64);
+        assert_eq!(first.formula_version.len(), 64);
+        assert!(!first.calculation_config.contains("private"));
+        assert!(!first.calculation_config.contains("a$b"));
+        let mut changed = research.clone();
+        changed.start += chrono::Duration::days(1);
+        changed.fee_rate = 0.001;
+        changed.industry_neutralization = Some("industry_l1".into());
+        assert_eq!(
+            first,
+            crate::research::FactorVersion::from_config(&changed, &config).unwrap()
+        );
+        changed.universe.exclude_st = false;
+        assert_ne!(
+            first,
+            crate::research::FactorVersion::from_config(&changed, &config).unwrap()
+        );
+        changed = research.clone();
+        changed.warmup_months += 1;
+        assert_ne!(
+            first,
+            crate::research::FactorVersion::from_config(&changed, &config).unwrap()
+        );
         for bad in [
             text.replace("3306", "0"),
             text.replace("8123", "70000"),

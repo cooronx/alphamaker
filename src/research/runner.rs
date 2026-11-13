@@ -61,6 +61,7 @@ struct RunStats {
 /// 一批因子共享的输入；构建一次后每个因子只重算因子值与组合。
 struct PreparedPanel {
     masked: DataFrame,
+    warmup_days: usize,
     universe: DataFrame,
     forward_returns: DataFrame,
     st_exclusions: DataFrame,
@@ -143,7 +144,7 @@ pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Run
     let spec = single_spec(config)?;
     let started = Instant::now();
     eprintln!("[backtest] Loading market data for {}...", spec.name);
-    let loaded = loader::load(config, db, spec.required_columns)
+    let loaded = loader::load(config, db, spec.required_columns, Some(spec))
         .await
         .context("failed to load research data")?;
     let source_rows = loaded.quotes.len();
@@ -219,9 +220,18 @@ async fn prepare_batch_with_columns(
 ) -> Result<PreparedBatch> {
     let started = Instant::now();
     eprintln!("[backtest] Loading market data...");
-    let loaded = loader::load(config, db, required_columns)
-        .await
-        .context("failed to load research data")?;
+    let loaded = loader::load(
+        config,
+        db,
+        required_columns,
+        selection
+            .factors
+            .iter()
+            .copied()
+            .max_by_key(|spec| spec.warmup_days),
+    )
+    .await
+    .context("failed to load research data")?;
     let source_rows = loaded.quotes.len();
     eprintln!(
         "[backtest] Loaded {source_rows} bars in {:.1}s; building panel...",
@@ -280,6 +290,7 @@ pub fn run(
     config.validate()?;
     let spec = single_spec(config)?;
     let prepared = prepare_panel(config, panel, st_events)?;
+    spec.validate_warmup(prepared.warmup_days)?;
     let context = portfolio::prepare_context(config, panel, benchmark)?;
     run_prepared(config, panel, spec, &prepared, source, &context)
 }
@@ -386,7 +397,18 @@ fn prepare_panel(
         "[backtest] Shared panel inputs ready in {:.1}s",
         started.elapsed().as_secs_f64()
     );
+    let warmup_days = masked
+        .clone()
+        .lazy()
+        .filter(col("date").lt(lit(config.start)))
+        .select([col("date").n_unique()])
+        .collect()?
+        .column("date")?
+        .u32()?
+        .get(0)
+        .unwrap_or(0) as usize;
     Ok(PreparedPanel {
+        warmup_days,
         masked,
         universe,
         forward_returns,
@@ -407,6 +429,7 @@ fn run_prepared(
     portfolio_context: &portfolio::PortfolioContext<'_>,
 ) -> Result<RunResult> {
     config.validate()?;
+    spec.validate_warmup(prepared.warmup_days)?;
     for &column in spec.required_columns {
         schema::ensure_column(panel, column).with_context(|| {
             format!(
@@ -649,6 +672,7 @@ fn audit_text(
         "neutralization_policy=after raw factor check, before IC and quantiles; per signal date cross-sectional OLS residual on finite eligible factors with enabled industry dummies and log(total market cap); controls fitted jointly with implicit intercept; missing control gives null; no winsorization or standardization; original universe retained for coverage; no portfolio industry or size constraints".to_owned(),
         format!("signal_period={}..{}", config.start, config.end),
         format!("warmup_start={}", config.warmup_start()),
+        format!("required_warmup_trading_days={}", factors::lookup(factor_name).unwrap().warmup_days),
         format!("label_data_end={}", config.label_data_end()),
         format!("source_rows={}", source.source_rows),
         format!("securities={}", source.securities),
@@ -1072,6 +1096,40 @@ mod tests {
     }
 
     #[test]
+    fn warmup_counts_unique_dates_before_start_and_rejects_short_history() -> Result<()> {
+        let mut config: ResearchConfig =
+            toml::from_str("factor='alpha019'\nstart='2025-09-08'\nend='2025-09-09'")?;
+        let frame = sample_panel(3, 270);
+        let prepared = prepare_panel(&config, &frame, &[])?;
+        assert_eq!(prepared.warmup_days, 250);
+        for name in factors::names() {
+            let spec = factors::lookup(name).unwrap();
+            assert!(spec.validate_warmup(spec.warmup_days).is_ok());
+            if spec.warmup_days > 0 {
+                assert!(spec.validate_warmup(spec.warmup_days - 1).is_err());
+            }
+        }
+        factors::ALPHA019.validate_warmup(prepared.warmup_days)?;
+        config.start -= chrono::Duration::days(1);
+        let prepared = prepare_panel(&config, &frame, &[])?;
+        assert_eq!(prepared.warmup_days, 249);
+        let source = SourceStats {
+            source_rows: frame.height(),
+            securities: 3,
+            off_calendar: 0,
+            securities_without_events: 3,
+        };
+        let error = run(&config, &frame, &[], &source, &[]).err().unwrap();
+        assert!(
+            error
+                .to_string()
+                .contains("alpha019 requires 250 warmup trading days")
+        );
+        assert!(error.to_string().contains("got 249"));
+        Ok(())
+    }
+
+    #[test]
     fn prepared_panel_runs_multiple_factors() -> Result<()> {
         let days = 40;
         let panel = sample_panel(3, days);
@@ -1079,7 +1137,7 @@ mod tests {
             factor: None,
             factors: Vec::new(),
             factor_group: None,
-            start: date(2025, 1, 12),
+            start: date(2025, 1, 25),
             end: date(2025, 1, 29),
             warmup_months: 2,
             label_months: 1,

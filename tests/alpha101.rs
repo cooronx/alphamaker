@@ -315,7 +315,7 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
                 .iter()
                 .map(|column| col(column.name())),
         );
-        let selected = input.clone().select(required);
+        let selected = input.clone().select(required.clone());
         let output = (spec.compute)(selected.clone())?.collect()?;
         let sorted = selected.clone().sort(
             ["symbol_id", "market", "instrument_type", "date"],
@@ -326,6 +326,38 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
             presorted.equals_missing(&output),
             "{name} presorted entry changed factor values"
         );
+        // 只保留声明的预热历史，末日有效值覆盖应与完整历史相同。
+        // 不比较排名数值：滚动相关系数的浮点尾差可能打破并列排名。
+        // 截断后的首日 returns 为空，与真实面板构造口径一致。
+        let first_day = DAYS as i32 - 1 - spec.warmup_days as i32;
+        let shortened = input
+            .clone()
+            .filter(col("date").cast(DataType::Int32).gt_eq(lit(first_day)))
+            .with_column(
+                when(col("date").cast(DataType::Int32).eq(lit(first_day)))
+                    .then(lit(NULL))
+                    .otherwise(col("returns"))
+                    .alias("returns"),
+            )
+            .select(required.clone());
+        let last_day = col("date").cast(DataType::Int32).eq(lit(DAYS as i32 - 1));
+        let short = (spec.compute)(shortened)?
+            .filter(last_day.clone())
+            .collect()?;
+        let full = output.clone().lazy().filter(last_day).collect()?;
+        for (a, b) in short
+            .column(name)?
+            .f64()?
+            .iter()
+            .zip(full.column(name)?.f64()?.iter())
+        {
+            assert_eq!(
+                a.is_some(),
+                b.is_some(),
+                "{name}: warmup={} changed validity: {a:?} != {b:?}",
+                spec.warmup_days
+            );
+        }
         let cutoff = col("date").cast(DataType::Int32).lt(lit(255));
         let prefix = (spec.compute)(selected.filter(cutoff.clone()))?.collect()?;
         let expected = output.clone().lazy().filter(cutoff).collect()?;

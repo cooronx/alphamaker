@@ -15,7 +15,7 @@ pub use runner::{
     PreparedBatch, RunResult, SourceStats, YearlyRun, execute, prepare_batch, run, write,
     write_batch_failures, write_batch_summary,
 };
-pub use store::{StoreStats, store_factor};
+pub use store::{FactorVersion, StoreStats, store_factor};
 
 use chrono::NaiveDate;
 use polars::prelude::*;

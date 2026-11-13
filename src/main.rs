@@ -218,6 +218,7 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         None
     };
 
+    let factor_version = research::FactorVersion::from_config(&config, &db)?;
     let mut summaries = Vec::new();
     let mut failures = Vec::new();
     for spec in batch.factors() {
@@ -241,7 +242,14 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         let summary = result.overall.summary.clone();
         research::write(&mut result, &factor_dir)?;
         if let Some(connection) = factor_connection.as_mut() {
-            let stored = research::store_factor(connection, spec.name, &result.factor_values)?;
+            let stored = research::store_factor(
+                connection,
+                spec.name,
+                &result.factor_values,
+                config.start,
+                config.end,
+                &factor_version,
+            )?;
             println!(
                 "Stored factor {} ({}) rows={} range={}..{}",
                 spec.name, stored.factor_id, stored.rows, stored.start_date, stored.end_date

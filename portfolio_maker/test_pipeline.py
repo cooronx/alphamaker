@@ -72,6 +72,11 @@ def synthetic_snapshot(root):
          for row in values.itertuples(index=False)],
     )
 
+    source.executemany(
+        "INSERT INTO factor_version VALUES (?, ?, ?, ?)",
+        [(factor_id, "formula-v1", "policy=1", "code-v1") for factor_id in ids],
+    )
+
     config = MakerConfig(
         dataset=DatasetConfig(
             snapshot_dir=snapshot,
@@ -104,6 +109,24 @@ def check(rust_bin=None):
     with TemporaryDirectory(prefix="portfolio-maker-") as directory:
         root = Path(directory)
         config, source = synthetic_snapshot(root)
+        source.execute("ALTER TABLE factor_version RENAME TO legacy_versions")
+        try:
+            prepare(config, client=source)
+        except ValueError as error:
+            assert "unversioned factor database" in str(error)
+        else:
+            raise AssertionError("legacy schema must reject prepare")
+        source.execute("ALTER TABLE legacy_versions RENAME TO factor_version")
+        # 旧库中缺少版本，prepare 必须拒绝，不能为已有数值猜测版本。
+        source.execute("DELETE FROM factor_version WHERE factor_id=(SELECT factor_id FROM factor_meta WHERE factor_name='alpha001')")
+        try:
+            prepare(config, client=source)
+        except ValueError as error:
+            assert "factor versions" in str(error)
+        else:
+            raise AssertionError("unversioned factor data must be rejected")
+        assert not config.dataset.cache_dir.exists()
+        source.execute("INSERT INTO factor_version SELECT factor_id, 'formula-v1', 'policy=1', 'code-v1' FROM factor_meta WHERE factor_name='alpha001'")
         prepare(config, client=source)
         frame, manifest = load_dataset(config.dataset.cache_dir)
         assert len(frame) == manifest["rows"]
@@ -120,6 +143,45 @@ def check(rust_bin=None):
             assert fold["validation_exit_max"] < fold["prediction_start"]
         prediction = root / "latest.csv"
         assert predict(config, prediction) == 12
+        # 新快照与同名、同 ID 因子允许使用原模型，但三个版本字段必须全部一致。
+        alternate = replace(config, dataset=replace(config.dataset, cache_dir=root / "new_cache"))
+        prepare(alternate, client=source)
+        assert predict(alternate, root / "new_snapshot.csv") == 12
+        alternate_manifest = read_manifest(alternate.dataset.cache_dir)
+        for field in ["formula_version", "calculation_config", "code_version"]:
+            changed = json.loads(json.dumps(alternate_manifest))
+            changed["factor_versions"]["alpha001"][field] += "-changed"
+            (alternate.dataset.cache_dir / "manifest.json").write_text(json.dumps(changed))
+            rejected = root / f"wrong_{field}.csv"
+            try:
+                predict(alternate, rejected)
+            except ValueError as error:
+                assert "factor versions differ" in str(error)
+            else:
+                raise AssertionError(f"changed {field} must reject prediction")
+            assert not rejected.exists()
+        model_manifest_path = config.training.output_dir / "manifest.json"
+        saved_model_manifest = model_manifest_path.read_text()
+        legacy_model = json.loads(saved_model_manifest)
+        legacy_model.pop("factor_versions")
+        model_manifest_path.write_text(json.dumps(legacy_model))
+        try:
+            predict(config, root / "legacy_model.csv")
+        except ValueError as error:
+            assert "factor versions" in str(error)
+        else:
+            raise AssertionError("legacy model must reject prediction")
+        model_manifest_path.write_text(saved_model_manifest)
+        # 缺版本的旧缓存不能被新训练流程静默接受。
+        changed.pop("factor_versions")
+        (alternate.dataset.cache_dir / "manifest.json").write_text(json.dumps(changed))
+        try:
+            train(replace(alternate, training=replace(alternate.training, output_dir=root / "legacy_run")))
+        except ValueError as error:
+            assert "factor versions" in str(error)
+        else:
+            raise AssertionError("legacy cache must reject training")
+        assert not (root / "legacy_run").exists()
         scores = pd.read_csv(root / "run" / "scores.csv")
         latest = pd.read_csv(prediction)
         np.testing.assert_allclose(latest.score, scores.loc[scores.signal_date == latest.signal_date.iloc[0], "score"])

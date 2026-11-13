@@ -18,3 +18,12 @@ CREATE TABLE IF NOT EXISTS factor_data
     updated_at TIMESTAMP DEFAULT current_timestamp NOT NULL,
     PRIMARY KEY (factor_id, dt, symbol)
 );
+
+-- 因子当前计算口径；旧库原有数据没有此记录，必须完整重算后才能用于新训练。
+CREATE TABLE IF NOT EXISTS factor_version
+(
+    factor_id UUID PRIMARY KEY,
+    formula_version VARCHAR NOT NULL,
+    calculation_config VARCHAR NOT NULL,
+    code_version VARCHAR NOT NULL
+);

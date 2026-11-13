@@ -2,12 +2,13 @@
 //!
 //! `factor_meta.factor_id` 默认由 DuckDB 的 `uuid()` 生成；同名因子复用已有 id，
 //! 并累计维护数据日期范围。`factor_data.symbol` 使用带市场后缀的规范完整代码，
-//! 例如 `000001.XSHE`。主键 UPSERT 保留原 ReplacingMergeTree 的去重覆盖语义。
+//! 例如 `000001.XSHE`。重算区间内的旧值整体替换，区间外保持不变。
 
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
-use duckdb::{Connection, params};
+use duckdb::{Connection, OptionalExt, params};
 use polars::prelude::DataFrame;
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -18,31 +19,77 @@ pub struct StoreStats {
     pub end_date: NaiveDate,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct FactorRange {
-    rows: usize,
-    start_date: NaiveDate,
-    end_date: NaiveDate,
+/// 原始因子的计算口径；源码哈希包含未提交修改，配置中不含连接口令。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FactorVersion {
+    pub formula_version: String,
+    pub calculation_config: String,
+    pub code_version: String,
+}
+
+impl FactorVersion {
+    pub fn from_config(
+        config: &super::ResearchConfig,
+        db: &crate::sources::config::DatabaseConfig,
+    ) -> Result<Self> {
+        #[derive(Serialize)]
+        struct CalculationConfig {
+            policy_version: u32,
+            warmup_months: u32,
+            prefixes: Vec<String>,
+            exclude_st: bool,
+            sources: String,
+        }
+        let mut prefixes: Vec<_> = config
+            .universe
+            .active_prefixes()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        prefixes.sort();
+        prefixes.dedup();
+        Ok(Self {
+            formula_version: env!("FACTOR_FORMULA_VERSION").into(),
+            code_version: env!("FACTOR_CODE_VERSION").into(),
+            calculation_config: toml::to_string(&CalculationConfig {
+                policy_version: 1,
+                warmup_months: config.warmup_months,
+                prefixes,
+                exclude_st: config.universe.exclude_st,
+                sources: db.factor_source_identity()?,
+            })?,
+        })
+    }
 }
 
 /// 在一个事务中写入一个因子的元信息和全部有限因子值。
 ///
-/// 同名因子复用原有 UUID；元信息日期范围取新旧数据的并集。
-/// 空值、NaN 和无穷大不会入库。
+/// 同名因子复用原有 UUID；元信息记录已计算区间的日期范围并集。
+/// start..=end 内的旧值全部替换；空值、NaN 和无穷大不会入库，仍会清除对应旧值。
 pub fn store_factor(
     connection: &mut Connection,
     factor_name: &str,
     factor_values: &DataFrame,
+    start: NaiveDate,
+    end: NaiveDate,
+    version: &FactorVersion,
 ) -> Result<StoreStats> {
     ensure!(
         !factor_name.trim().is_empty(),
         "factor name must not be empty"
     );
-    let range = factor_range(factor_values)?;
+    ensure!(start <= end, "invalid factor replacement range");
     ensure!(
-        range.rows > 0,
-        "factor {factor_name} has no finite values to store"
+        [
+            &version.formula_version,
+            &version.calculation_config,
+            &version.code_version
+        ]
+        .iter()
+        .all(|value| !value.trim().is_empty()),
+        "factor version fields must not be empty"
     );
+    let rows = factor_rows(factor_values, start, end)?;
 
     let transaction = connection
         .transaction()
@@ -56,7 +103,7 @@ pub fn store_factor(
                  end_date = greatest(factor_meta.end_date, excluded.end_date),
                  updated_at = now()
              RETURNING factor_id, start_date, end_date",
-            params![factor_name, range.start_date, range.end_date],
+            params![factor_name, start, end],
             |row| {
                 Ok((
                     row.get::<_, Uuid>(0)?,
@@ -67,9 +114,30 @@ pub fn store_factor(
         )
         .context("failed to upsert factor metadata")?;
 
+    let previous = transaction.query_row(
+        "SELECT formula_version, calculation_config, code_version FROM factor_version WHERE factor_id = ?",
+        params![factor_id],
+        |row| Ok(FactorVersion { formula_version: row.get(0)?, calculation_config: row.get(1)?, code_version: row.get(2)? }),
+    ).optional()?;
+    if previous.as_ref() != Some(version) {
+        let outside: bool = transaction.query_row(
+            "SELECT EXISTS(SELECT 1 FROM factor_data WHERE factor_id = ? AND (dt < ? OR dt > ?))",
+            params![factor_id, start, end],
+            |row| row.get(0),
+        )?;
+        ensure!(
+            start <= start_date && end >= end_date && !outside,
+            "factor {factor_name} version changed or is unknown; recompute the full stored range {start_date}..{end_date}, or use a new factor database"
+        );
+        transaction.execute(
+            "INSERT INTO factor_version VALUES (?, ?, ?, ?) ON CONFLICT (factor_id) DO UPDATE SET formula_version=excluded.formula_version, calculation_config=excluded.calculation_config, code_version=excluded.code_version",
+            params![factor_id, version.formula_version, version.calculation_config, version.code_version],
+        )?;
+    }
+
     eprintln!(
         "[store] Writing {} factor values for {factor_name} ({factor_id})...",
-        range.rows
+        rows
     );
     let dates = factor_values
         .column("signal_date")
@@ -92,7 +160,7 @@ pub fn store_factor(
         .f64()
         .context("factor values value must be Float64")?;
 
-    // Appender 批量写入临时表，再用一条 UPSERT 合并，避免逐行更新主表。
+    // 先暂存全部有效值，验证成功后在同一事务内替换整个重算区间。
     transaction
         .execute_batch(
             "CREATE TEMPORARY TABLE factor_data_stage (
@@ -132,18 +200,21 @@ pub fn store_factor(
             .context("failed to flush factor_data appender")?;
     }
     ensure!(
-        written == range.rows,
+        written == rows,
         "factor value row count changed during save: {} != {}",
         written,
-        range.rows
+        rows
     );
     transaction
         .execute(
+            "DELETE FROM factor_data WHERE factor_id = ? AND dt BETWEEN ? AND ?",
+            params![factor_id, start, end],
+        )
+        .context("failed to clear factor replacement range")?;
+    transaction
+        .execute(
             "INSERT INTO factor_data (factor_id, dt, symbol, value)
-             SELECT factor_id, dt, symbol, value FROM factor_data_stage
-             ON CONFLICT (factor_id, dt, symbol) DO UPDATE SET
-                 value = excluded.value,
-                 updated_at = now()",
+             SELECT factor_id, dt, symbol, value FROM factor_data_stage",
             [],
         )
         .context("failed to merge factor_data staging rows")?;
@@ -162,47 +233,34 @@ pub fn store_factor(
     })
 }
 
-fn factor_range(frame: &DataFrame) -> Result<FactorRange> {
-    let dates = frame
-        .column("signal_date")
-        .context("factor values are missing signal_date")?
-        .date()
-        .context("factor values signal_date must be Date")?;
-    let values = frame
-        .column("value")
-        .context("factor values are missing value")?
-        .f64()
-        .context("factor values value must be Float64")?;
-    ensure!(
-        dates.len() == values.len(),
-        "factor values signal_date and value lengths differ"
-    );
-    let mut start_date = None;
-    let mut end_date = None;
-    let mut rows = 0;
-    for (date, value) in dates.as_date_iter().zip(values.iter()) {
-        if !value.is_some_and(f64::is_finite) {
-            continue;
-        }
+fn factor_rows(frame: &DataFrame, start: NaiveDate, end: NaiveDate) -> Result<usize> {
+    let dates = frame.column("signal_date")?.date()?;
+    let values = frame.column("value")?.f64()?;
+    for date in dates.as_date_iter() {
         let date = date.context("factor value row is missing signal_date")?;
-        start_date = Some(start_date.map_or(date, |current: NaiveDate| current.min(date)));
-        end_date = Some(end_date.map_or(date, |current: NaiveDate| current.max(date)));
-        rows += 1;
+        ensure!(
+            date >= start && date <= end,
+            "factor value date {date} outside replacement range {start}..{end}"
+        );
     }
-    let (Some(start_date), Some(end_date)) = (start_date, end_date) else {
-        anyhow::bail!("factor values contain no finite values");
-    };
-    Ok(FactorRange {
-        rows,
-        start_date,
-        end_date,
-    })
+    Ok(values
+        .iter()
+        .filter(|value| value.is_some_and(f64::is_finite))
+        .count())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use polars::prelude::{Int32Chunked, IntoSeries, NamedFrom, Series};
+
+    fn version() -> FactorVersion {
+        FactorVersion {
+            formula_version: "formula-v1".into(),
+            calculation_config: "policy=1".into(),
+            code_version: "code-v1".into(),
+        }
+    }
 
     fn frame(dates: &[i32], values: &[Option<f64>]) -> DataFrame {
         let dates = Int32Chunked::new("signal_date".into(), dates)
@@ -222,19 +280,200 @@ mod tests {
     }
 
     #[test]
-    fn range_ignores_null_and_nonfinite_values() -> Result<()> {
-        let values = [Some(1.0), None, Some(f64::NAN)];
-        let range = factor_range(&frame(&[20_000, 20_001, 20_002], &values))?;
-        assert_eq!(range.rows, 1);
-        assert_eq!(range.start_date.to_string(), "2024-10-04");
-        assert_eq!(range.end_date.to_string(), "2024-10-04");
+    fn version_changes_require_full_replacement_and_legacy_data_is_not_relabelled() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.execute_batch(include_str!("../../init.sql"))?;
+        let start = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+        let middle = start + chrono::Duration::days(1);
+        let end = start + chrono::Duration::days(2);
+        let values = frame(
+            &[20_090, 20_091, 20_092],
+            &[Some(1.0), Some(2.0), Some(3.0)],
+        );
+        let initial = version();
+        let first = store_factor(&mut connection, "test", &values, start, end, &initial)?;
+        for next in [
+            FactorVersion {
+                formula_version: "formula-v2".into(),
+                ..initial.clone()
+            },
+            FactorVersion {
+                calculation_config: "policy=2".into(),
+                ..initial.clone()
+            },
+            FactorVersion {
+                code_version: "code-v2".into(),
+                ..initial.clone()
+            },
+        ] {
+            let error = store_factor(
+                &mut connection,
+                "test",
+                &values.slice(1, 1),
+                middle,
+                middle,
+                &next,
+            )
+            .unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("recompute the full stored range")
+            );
+            let saved: String = connection.query_row(
+                "SELECT formula_version FROM factor_version WHERE factor_id=?",
+                params![first.factor_id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(saved, initial.formula_version);
+            let replaced = store_factor(&mut connection, "test", &values, start, end, &next)?;
+            assert_eq!(replaced.factor_id, first.factor_id);
+            store_factor(&mut connection, "test", &values, start, end, &initial)?;
+        }
+        // 旧库初始化只建表，不给旧值补上当前源码版本。
+        connection.execute_batch("DROP TABLE factor_version")?;
+        connection.execute_batch(include_str!("../../init.sql"))?;
+        assert!(
+            store_factor(
+                &mut connection,
+                "test",
+                &values.slice(1, 1),
+                middle,
+                middle,
+                &initial
+            )
+            .is_err()
+        );
+        let count: i64 =
+            connection.query_row("SELECT count(*) FROM factor_version", [], |row| row.get(0))?;
+        assert_eq!(count, 0);
+        let old: f64 = connection.query_row(
+            "SELECT value FROM factor_data WHERE factor_id=? AND dt=?",
+            params![first.factor_id, middle],
+            |row| row.get(0),
+        )?;
+        assert_eq!(old, 2.0);
+        store_factor(&mut connection, "test", &values, start, end, &initial)?;
         Ok(())
     }
 
     #[test]
-    fn range_rejects_frames_without_finite_values() {
-        let error = factor_range(&frame(&[20_000, 20_001, 20_002], &[None; 3])).unwrap_err();
-        assert!(error.to_string().contains("no finite values"));
+    fn replacement_clears_stale_values_preserves_other_dates_and_rolls_back() -> Result<()> {
+        let mut connection = Connection::open_in_memory()?;
+        connection.execute_batch(include_str!("../../init.sql"))?;
+        let start = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+        let middle = start + chrono::Duration::days(1);
+        let end = start + chrono::Duration::days(2);
+        let original = frame(
+            &[20_090, 20_091, 20_092],
+            &[Some(1.0), Some(2.0), Some(3.0)],
+        );
+        let first = store_factor(&mut connection, "test", &original, start, end, &version())?;
+        let other = store_factor(&mut connection, "other", &original, start, end, &version())?;
+        let count = |connection: &Connection, id: Uuid| -> Result<i64> {
+            Ok(connection.query_row(
+                "SELECT count(*) FROM factor_data WHERE factor_id = ?",
+                params![id],
+                |row| row.get(0),
+            )?)
+        };
+        // 被移出股票池的证券没有输入行，也必须清掉；零值仍然有效。
+        let replacement = frame(&[20_091; 3], &[Some(0.0), None, Some(f64::NAN)]).slice(0, 1);
+        store_factor(
+            &mut connection,
+            "test",
+            &replacement,
+            middle,
+            middle,
+            &version(),
+        )?;
+        let rows: Vec<(String, f64)> = connection
+            .prepare("SELECT symbol, value FROM factor_data WHERE factor_id = ? ORDER BY dt")?
+            .query_map(params![first.factor_id], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })?
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(
+            rows,
+            vec![
+                ("000001.XSHE".into(), 1.0),
+                ("000001.XSHE".into(), 0.0),
+                ("000003.XSHE".into(), 3.0)
+            ]
+        );
+        // 写入重复键失败，删除与元信息扩展都必须回滚。
+        let mut duplicate = frame(&[20_091; 3], &[Some(9.0); 3]);
+        duplicate.with_column(Series::new("symbol_id".into(), ["000001"; 3]).into())?;
+        duplicate.with_column(Series::new("market".into(), ["XSHE"; 3]).into())?;
+        assert!(
+            store_factor(
+                &mut connection,
+                "test",
+                &duplicate,
+                start,
+                end + chrono::Duration::days(1),
+                &FactorVersion {
+                    code_version: "broken-code".into(),
+                    ..version()
+                },
+            )
+            .is_err()
+        );
+        assert_eq!(count(&connection, first.factor_id)?, 3);
+        let value: f64 = connection.query_row(
+            "SELECT value FROM factor_data WHERE factor_id = ? AND dt = ?",
+            params![first.factor_id, middle],
+            |row| row.get(0),
+        )?;
+        assert_eq!(value, 0.0);
+        let stored_end: NaiveDate = connection.query_row(
+            "SELECT end_date FROM factor_meta WHERE factor_id = ?",
+            params![first.factor_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(stored_end, end);
+        let saved_code: String = connection.query_row(
+            "SELECT code_version FROM factor_version WHERE factor_id=?",
+            params![first.factor_id],
+            |row| row.get(0),
+        )?;
+        assert_eq!(saved_code, version().code_version);
+        // 全空/非有限值及完全没有行的重算，也能清除历史结果。
+        let missing = frame(&[20_091; 3], &[None, Some(f64::NAN), Some(f64::INFINITY)]);
+        let result = store_factor(
+            &mut connection,
+            "test",
+            &missing,
+            middle,
+            middle,
+            &version(),
+        )?;
+        assert_eq!(result.rows, 0);
+        assert_eq!(result.factor_id, first.factor_id);
+        assert_eq!(count(&connection, first.factor_id)?, 2);
+        assert!(
+            store_factor(
+                &mut connection,
+                "test",
+                &original,
+                middle,
+                middle,
+                &version()
+            )
+            .is_err()
+        );
+        assert_eq!(count(&connection, first.factor_id)?, 2);
+        store_factor(
+            &mut connection,
+            "test",
+            &original.clear(),
+            start,
+            end,
+            &version(),
+        )?;
+        assert_eq!(count(&connection, first.factor_id)?, 0);
+        assert_eq!(count(&connection, other.factor_id)?, 3);
+        Ok(())
     }
 
     #[test]
@@ -248,6 +487,9 @@ mod tests {
             &mut connection,
             name,
             &frame(&dates, &[Some(1.0), None, Some(2.0)]),
+            NaiveDate::from_ymd_opt(2025, 1, 2).unwrap(),
+            NaiveDate::from_ymd_opt(2025, 1, 4).unwrap(),
+            &version(),
         )?;
         assert_eq!(first.rows, 2);
         assert_eq!(first.start_date.to_string(), "2025-01-02");
@@ -257,6 +499,9 @@ mod tests {
             &mut connection,
             name,
             &frame(&dates, &[Some(3.0), None, Some(4.0)]),
+            first.start_date,
+            first.end_date,
+            &version(),
         )?;
         assert_eq!(first.factor_id, second.factor_id);
         assert_eq!(first.start_date, second.start_date);

@@ -33,6 +33,7 @@ pub async fn load(
     config: &ResearchConfig,
     db: &DatabaseConfig,
     required_columns: &[PanelColumn],
+    warmup_factor: Option<&crate::factors::FactorSpec>,
 ) -> Result<LoadedData> {
     config.validate()?;
     let start = config.warmup_start();
@@ -46,6 +47,13 @@ pub async fn load(
         "Shanghai/Shenzhen calendars disagree or are empty"
     );
     let calendar = TradingCalendar::new(shanghai)?;
+    if let Some(spec) = warmup_factor {
+        spec.validate_warmup(
+            calendar
+                .as_slice()
+                .partition_point(|day| *day < config.start),
+        )?;
+    }
     eprintln!("[data] Loading adjustment events...");
     let adjustments = query_adjusting_factors(&mut conn, end)?;
     eprintln!("[data] Loading ST history...");
