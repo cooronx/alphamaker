@@ -235,7 +235,7 @@ pub(crate) fn alpha006_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
 /// 输入列：date、symbol_id、market、instrument_type、volume、close。
 /// adv20 按常见 Alpha101 实现使用成交量 20 日滚动均值，保持与 volume 同量纲；
 /// 比较和时序计算均按证券分组。窗口缺失时条件为空，不进入缩量分支。
-/// 60 日时序排名需要约 3 个月预热；默认 2 个月预热会返回空值。
+/// 60 日时序排名需要约 3 个月预热
 pub(crate) fn alpha007_sorted(data: LazyFrame) -> PolarsResult<LazyFrame> {
     let data = prepare(data, &["volume", "close"]).with_columns([
         op::ts_mean(col("volume"), 20.0)?
