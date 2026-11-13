@@ -16,6 +16,7 @@ from .data import (
     KEYS,
     digest,
     factor_ids_by_name,
+    factor_versions,
     load_verified_dataset,
     read_manifest,
 )
@@ -292,6 +293,7 @@ def _build_run_manifest(
         "features": features,
         "folds": folds,
         "factor_ids": factor_ids_by_name(dataset_manifest["factor_metadata"]),
+        "factor_versions": factor_versions(dataset_manifest),
         "dataset_manifest_sha256": digest(config.dataset.cache_dir / "manifest.json"),
         "snapshot_hashes": dataset_manifest["snapshot_hashes"],
         "config": _manifest_config(config, params),
@@ -370,6 +372,9 @@ def predict(config: MakerConfig, output: str | Path, date=None) -> int:
         raise ValueError("prediction features/order differ from model")
     if run["factor_ids"] != factor_ids_by_name(dataset["factor_metadata"]):
         raise ValueError("prediction factor IDs differ from training data")
+
+    if factor_versions(run) != factor_versions(dataset):
+        raise ValueError("prediction factor versions differ from training data; use matching factors or retrain")
 
     date = frame.signal_date.max() if date is None else pd.Timestamp(date)
     available = sorted(

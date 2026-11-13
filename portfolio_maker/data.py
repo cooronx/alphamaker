@@ -51,6 +51,24 @@ def factor_names_by_id(rows: Iterable[Sequence[Any]]) -> dict[str, str]:
     return {str(row[1]): row[0] for row in rows}
 
 
+def factor_versions(manifest: dict[str, Any]) -> dict[str, dict[str, str]]:
+    """拒绝没有可追溯口径的旧缓存或模型。"""
+    versions = manifest.get("factor_versions")
+    fields = {"formula_version", "calculation_config", "code_version"}
+    if (
+        not isinstance(versions, dict)
+        or set(versions) != set(manifest["features"])
+        or any(
+            not isinstance(record, dict)
+            or set(record) != fields
+            or any(not isinstance(value, str) or not value.strip() for value in record.values())
+            for record in versions.values()
+        )
+    ):
+        raise ValueError("missing or invalid factor versions; recompute unversioned factors and prepare/train again")
+    return versions
+
+
 def stock_keys(frame: pd.DataFrame) -> pd.DataFrame:
     frame = frame.copy()
     frame["signal_date"] = pd.to_datetime(frame["signal_date"])
@@ -142,7 +160,12 @@ def prepare(config: MakerConfig, client=None) -> dict[str, Any]:
 
     owned_client = client is None
     client = factor_client(options.database_config) if owned_client else client
+    transaction_open = False
     try:
+        client.execute("BEGIN TRANSACTION")
+        transaction_open = True
+        if not client.execute("SELECT count(*) FROM information_schema.tables WHERE table_name = 'factor_version'").fetchone()[0]:
+            raise ValueError("unversioned factor database; recompute factors with the current Rust binary")
         rows = client.execute(
             "SELECT factor_name, factor_id, start_date, end_date FROM factor_meta "
             f"WHERE factor_name IN ({_placeholders(features)})",
@@ -153,6 +176,16 @@ def prepare(config: MakerConfig, client=None) -> dict[str, Any]:
         id_to_name = factor_names_by_id(rows)
         if len(id_to_name) != len(features):
             raise ValueError("factor IDs are not unique")
+
+        version_rows = client.execute(
+            "SELECT m.factor_name, v.formula_version, v.calculation_config, v.code_version "
+            "FROM factor_meta m LEFT JOIN factor_version v USING (factor_id) "
+            f"WHERE m.factor_name IN ({_placeholders(features)})", features,
+        ).fetchall()
+        versions = factor_versions({"features": features, "factor_versions": {
+            row[0]: dict(zip(("formula_version", "calculation_config", "code_version"), row[1:]))
+            for row in version_rows
+        }})
 
         output.mkdir(parents=True)
         batches = []
@@ -168,10 +201,13 @@ def prepare(config: MakerConfig, client=None) -> dict[str, Any]:
                             "labeled_rows": int(frame.future_return.notna().sum())})
             print(f"[prepare] {month}: {len(frame):,} stock-days", flush=True)
 
+        client.execute("COMMIT")
+        transaction_open = False
         manifest = {
             "format_version": FORMAT_VERSION, "horizon": HORIZON, "label_lag": LABEL_LAG,
             "created_at": datetime.now(timezone.utc).isoformat(),
             "snapshot_hashes": hashes, "features": features,
+            "factor_versions": versions,
             "signal_start": str(metadata["research"]["start"]),
             "signal_end": str(metadata["research"]["end"]),
             "factor_metadata": [list(map(str, row)) for row in rows], "batches": batches,
@@ -180,6 +216,8 @@ def prepare(config: MakerConfig, client=None) -> dict[str, Any]:
         (output / "manifest.json").write_text(json.dumps(manifest, indent=2, ensure_ascii=False))
         return manifest
     finally:
+        if transaction_open:
+            client.execute("ROLLBACK")
         if owned_client:
             client.close()
 
@@ -193,6 +231,7 @@ def load_dataset(directory: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
         or manifest["label_lag"] != LABEL_LAG
     ):
         raise ValueError("unsupported training dataset")
+    factor_versions(manifest)
     frames = []
     for batch in manifest["batches"]:
         path = directory / batch["file"]
