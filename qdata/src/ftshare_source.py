@@ -296,7 +296,7 @@ class FTShare:
                     volume=integer(raw.get("volume")), amount=number(raw.get("turnover")), source="ftshare")
 
     def factor_rows(self, raw, start, end):
-        """保留供应商的绝对累计尺度；首条为观测基准，后续只保存变化日。"""
+        """保留供应商的绝对累计尺度；保留每个观测日以便覆盖历史更正。"""
         unique = {}
         for r in raw:
             item = security(r["symbol"])
@@ -308,12 +308,8 @@ class FTShare:
             if key in unique and unique[key] != value:
                 raise ValueError("同日累计因子冲突")
             unique[key] = value
-        result, previous = [], {}
-        for (sid, dt), value in sorted(unique.items()):
-            if previous.get(sid) != value:
-                result.append(dict(security_id=sid, ex_date=dt, cumulative_factor=value, source="ftshare"))
-            previous[sid] = value
-        return result
+        return [dict(security_id=sid, ex_date=dt, cumulative_factor=value, source="ftshare")
+                for (sid, dt), value in sorted(unique.items())]
 
     def fetch_suspensions(self, symbols, kind, start, end):
         metadata = self.securities(symbols, kind)

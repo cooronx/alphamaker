@@ -79,16 +79,11 @@ def download_all(db, start, end, cache=None, report=print):
         report(f"[4/7] 同步 {len(indices)} 个沪深指数的日线")
         totals["bars"] += index_bars(db, ft, indices, trading, failures=failures, report=report)
 
-        report("[5/7] 按交易日批量同步 FTShare 累计因子，保存首个观测值与变化日")
-        previous_factors = {}
+        report("[5/7] 按交易日批量同步 FTShare 累计因子")
         for i, d in enumerate(trading, 1):
             def factors():
                 rows = ft.daily("factors", stocks, d)
-                changed = [r for r in rows if previous_factors.get(r["security_id"]) != r["cumulative_factor"]]
-                counts = save(db, "factors", changed, [], symbols, "stock", d, d)
-                # 提交成功后才推进观测值，失败批次不能让后续变化被误判成已保存。
-                previous_factors.update((r["security_id"], r["cumulative_factor"]) for r in rows)
-                return counts
+                return save(db, "factors", rows, [], symbols, "stock", d, d)
             run(f"累计因子 {i}/{len(trading)} {d}", "factors", factors)
 
         report("[6/7] 按月同步历史 ST／*ST 与简称，自动合并有效区间")

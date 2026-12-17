@@ -158,7 +158,7 @@ def check_download():
         assert any("跳过" in m and "limits" in m and "日线" in m for m in messages)
         assert db.execute("SELECT count(*) FROM daily_market_cap").fetchone() == (1,)
 
-    # 跨日批量因子只保存首个观测和变化日，不能每天重设为1或漏掉新因子。
+    # 跨日批量因子保存全部观测，不能每天重设为1或漏掉新因子。
     trading = [d + timedelta(days=i) for i in range(3)]
     def fetch_three(dataset, *args, **options):
         if dataset == "calendar":
@@ -178,14 +178,14 @@ def check_download():
     with duckdb.connect(":memory:") as db, patch.multiple("qdata.download", **clients):
         initialize(db)
         summary = download_all(db, d, trading[-1], report=lambda message: None)
-        assert summary["factors"] == 2
+        assert summary["factors"] == 3
         assert summary["bars"] == 8
         assert db.execute("SELECT count(*) FROM daily_bar WHERE security_id=? AND source='ftshare'",
                           [future["security_id"]]).fetchone() == (2,)
         assert len(next(call.args[1] for call in reversed(ft.daily.call_args_list)
                         if call.args[0] == "limits")) == 2
         assert db.execute("SELECT ex_date,cumulative_factor FROM adjustment_factor ORDER BY ex_date").fetchall() == [
-            (d, factor["cumulative_factor"]), (trading[-1], factor["cumulative_factor"] + 1)]
+            (d, factor["cumulative_factor"]), (trading[1], factor["cumulative_factor"]), (trading[-1], factor["cumulative_factor"] + 1)]
 
     # FTShare 指数空响应必须报告未完成。
     extra = security("000985.SH", "index", "ftshare")

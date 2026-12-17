@@ -159,7 +159,7 @@ def _bulk(db, dataset, rows):
             f"SELECT count(*) FROM _qdata_batch b LEFT JOIN {table} t ON {condition} WHERE t.security_id IS NULL").fetchone() != (0,):
         raise ValueError("限价或停牌存在没有日线的记录")
     if dataset == "factors" and db.execute("""SELECT count(*) FROM adjustment_factor t
-            JOIN _qdata_batch b ON t.security_id=b.security_id WHERE t.source<>b.source""").fetchone() != (0,):
+            JOIN (SELECT DISTINCT security_id, source FROM _qdata_batch) b USING (security_id) WHERE t.source<>b.source""").fetchone() != (0,):
         raise ValueError("一只股票的复权因子序列禁止混用来源")
     if db.execute("SELECT count(*) FROM (SELECT " + ",".join(keys)
                   + " FROM _qdata_batch GROUP BY " + ",".join(keys) + " HAVING count(*) > 1)").fetchone() != (0,):

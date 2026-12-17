@@ -383,7 +383,14 @@ def check_ftshare_batches():
     source.client.stock_adjust_factor.return_value = raw
     rows, _ = source.fetch("factors", [stock["symbol"]], "stock", d, end, metadata=[stock])
     assert [(r["ex_date"], r["cumulative_factor"]) for r in rows] == [
-        (d, Decimal("169.9760751570")), (date(2026, 6, 12), Decimal("175.5693330106"))]
+        (d, Decimal("169.9760751570")), (date(2026, 6, 12), Decimal("175.5693330106")),
+        (end, Decimal("175.5693330106"))]
+    with duckdb.connect(":memory:") as db:
+        initialize(db)
+        write_batch(db, "factors", rows, [security("000001.SZ", source="ftshare")])
+        corrected = source.factor_rows([r | dict(ex_adj_factor="2") for r in raw], d, end)
+        write_batch(db, "factors", corrected)
+        assert db.execute("SELECT count(*), max(cumulative_factor) FROM adjustment_factor").fetchone() == (3, 2)
     assert all(r["source"] == "ftshare" for r in rows)
     assert source.client.stock_adjust_factor.call_args.kwargs["page_size"] == 2000
     assert source.client.stock_adjust_factor.call_args.kwargs["all_pages"] is True
@@ -429,7 +436,7 @@ def check_ftshare_batches():
     assert source.daily("suspensions", [stock], d)[0]["is_suspended"] is False
     source.client.suspension_list.return_value = [dict(symbol="000001.SZ", suspension_type="unknown")]
     rejects(lambda: source.daily("suspensions", [stock], d))
-    print("通过：FTShare 批量日线、全天停牌、绝对累计因子、压缩变化日、分页及错误数据校验")
+    print("通过：FTShare 批量日线、全天停牌、绝对累计因子、逐日更正、分页及错误数据校验")
 
 
 def check_ftshare_rate_limit():
