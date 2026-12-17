@@ -238,4 +238,4 @@ cargo test --release sources::gildata::risk::tests --lib -- --ignored --nocaptur
 
 完整重算会更新当前版本；数据库不并存同名因子的多个版本。历史实验通过独立库、
 冻结的训练缓存和模型 manifest 保留。Python 训练与预测的版本核对及旧数据升级流程
-见 `portfolio_maker/README.md`。
+见独立仓库 Portfolio Maker 的 README。平级部署时，路径为 `../portfoliomaker/README.md`（相对于 PrismAlpha 仓库根目录）。
