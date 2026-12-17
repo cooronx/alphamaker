@@ -7,7 +7,7 @@ from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
 
-from .common import DATA_DIR, day, intervals, security
+from .common import DATA_DIR, day, intervals, lifetime, security
 
 
 @contextmanager
@@ -88,6 +88,7 @@ def industry_rows(history, mapping, symbols, start, end):
     result, metadata = [], []
     for symbol, changes in sorted(by_stock.items()):
         item = security(symbol, "stock", "akshare")
+        first, until = lifetime(item)
         metadata.append(item)
         # 同日更正只取最新更新；若同更新时间对应多个行业，拒绝猜测。
         latest = {}
@@ -99,7 +100,7 @@ def industry_rows(history, mapping, symbols, start, end):
         raw = []
         for i, effective in enumerate(ordered):
             stop = ordered[i + 1] if i + 1 < len(ordered) else end + timedelta(days=1)
-            left, right = max(effective, start), min(stop, end + timedelta(days=1))
+            left, right = max(effective, start, first), min(stop, end + timedelta(days=1), until)
             if left >= right:
                 continue
             code = latest[effective][0]

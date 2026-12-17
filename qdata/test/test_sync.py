@@ -326,7 +326,7 @@ def check_code_switch():
     source.client.namechange.return_value = []
     source.client.company_list.return_value = []
     source.client.stock_description.side_effect = lambda **kw: (
-        [] if kw["symbol_id"] == "300114.XSHE" else [dict(symbol="302132.SZ")])
+        [] if kw["symbol_id"] == "300114.XSHE" else [dict(symbol="302132.SZ", listing_date="20100827")])
     stocks = source.securities([], "stock")
     symbols = [item["symbol"] for item in stocks]
     assert sorted(symbols) == ["300114.XSHE", "302132.XSHE"]
@@ -337,7 +337,14 @@ def check_code_switch():
     source.calendar = Mock(return_value=[dict(calendar_date=d, is_open=True) for d in (before, after)])
     raw = [dict(ts_millis=millis(d), open="10", high="12", low="9", close="11",
                 volume=100, turnover="1100") for d in (before, after)]
-    source.client.stock_candlesticks.return_value = raw
+    source.client.stock_candlesticks.side_effect = lambda **kw: [
+        r for r in raw if kw["since_ts_millis"] <= r["ts_millis"] <= kw["until_ts_millis"]]
+    assert old[0]["source"] == "manual"
+    for dt, code in [(before, "300114"), (after, "302132")]:
+        source.client.stock_adjust_factor.return_value = [
+            dict(symbol=r["symbol"], trade_date=dt, ex_adj_factor="2") for r in stocks]
+        assert [r["security_id"] for r in source.daily("factors", stocks, dt)] == [f"stock:{code}.XSHE"]
+        assert [r["security_id"] for r in source.status(stocks, dt, dt, [dt])] == [f"stock:{code}.XSHE"]
     source.client.stock_candlesticks_daily.side_effect = [
         [row | dict(trade_code=s) for s in symbols] for row in raw]
     with duckdb.connect(":memory:") as db, patch("qdata.sync.FTShare", return_value=source), patch(

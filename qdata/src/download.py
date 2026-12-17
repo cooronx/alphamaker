@@ -4,9 +4,9 @@ from contextlib import ExitStack
 from datetime import date
 
 from .akshare_source import AKShare
-from .common import DATA_DIR, windows
+from .common import DATA_DIR, active, windows
 from .ftshare_source import FTShare, FTShareRateLimit
-from .sync import active, index_bars, save, stock_day
+from .sync import index_bars, save, stock_day
 
 
 def download_all(db, start, end, cache=None, report=print):

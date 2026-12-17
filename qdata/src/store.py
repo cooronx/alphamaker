@@ -196,14 +196,14 @@ def _bulk(db, dataset, rows):
 def _upsert_securities(db, rows):
     """合并代码映射；AKShare 行业附带的简表不能覆盖 FTShare 证券资料。"""
     for original in rows:
-        if original.get("source") not in ("ftshare", "akshare"):
-            raise ValueError("证券来源必须为 ftshare / akshare")
+        if original.get("source") not in ("ftshare", "akshare", "manual"):
+            raise ValueError("证券来源必须为 ftshare / akshare / manual")
         row = dict(original)
         old = _existing(db, "security", ("security_id",), row)
         if old:
             # 空值不清空已知资料；行业源只补自己的代码映射。
             row = {k: v for k, v in row.items() if v is not None}
-            if original["source"] == "akshare" and old["source"] == "ftshare":
+            if original["source"] in ("akshare", "manual") and old["source"] == "ftshare":
                 row = {"security_id": original["security_id"]}
             merged = dict(old["source_codes"])
             for name, mapping in original.get("source_codes", {}).items():

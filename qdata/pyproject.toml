@@ -22,7 +22,7 @@ packages = ["qdata"]
 package-dir = {qdata = "src"}
 
 [tool.setuptools.package-data]
-qdata = ["init.sql", "geotrust-intermediate.pem"]
+qdata = ["init.sql", "code_changes.csv", "geotrust-intermediate.pem"]
 
 [tool.setuptools.exclude-package-data]
 qdata = [".env"]

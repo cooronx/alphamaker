@@ -6,8 +6,8 @@ from datetime import date
 from itertools import groupby
 
 from .akshare_source import AKShare
-from .common import security
-from .ftshare_source import CODE_SWITCH, NEW_SYMBOL, OLD_SYMBOL, FTShare, FTShareRateLimit
+from .common import HISTORICAL, active, security
+from .ftshare_source import FTShare, FTShareRateLimit
 from .hithink_source import HiThink
 from .store import TABLES, write_batch
 
@@ -17,22 +17,17 @@ def batches(symbols):
         yield symbols[i:i + 10]
 
 
-def active(item, start, end):
-    return ((not item.get("listed_date") or item["listed_date"] <= end)
-            and (not item.get("delisted_date") or item["delisted_date"] > start))
-
-
 def stock_day(stocks, d, rows, end, cache, failures, report=print):
     """FTShare 优先，同花顺仅在首次缺日时按证券补采至年末。"""
-    invalid = NEW_SYMBOL if d < CODE_SWITCH else OLD_SYMBOL
-    rows = [r for r in rows if r["security_id"] != f"stock:{invalid}"]
+    eligible = {r["security_id"] for r in stocks if active(r, d, d)}
+    rows = [r for r in rows if r["security_id"] in eligible]
     seen = {r["security_id"] for r in rows}
     for item in stocks:
         sid = item["security_id"]
-        if sid in seen or item["symbol"] == invalid or not active(item, d, d):
+        if sid in seen or sid not in eligible:
             continue
         # 同花顺历史批量接口不接受已退市证券（业务码 3001）。
-        if item["symbol"] == OLD_SYMBOL or (item.get("delisted_date") and item["delisted_date"] <= date.today()):
+        if item["symbol"] in HISTORICAL or item.get("delisted_date"):
             report(f"{sid} {d} FTShare 无日线，同花顺不支持已退市或失效代码")
             continue
         if sid not in cache or cache[sid][0] != d.year:
@@ -143,7 +138,8 @@ def sync(db, dataset, symbols, kind, start, end, *, all_symbols=False):
             if failures:
                 raise RuntimeError(failures[0])
             seen = {r["security_id"] for r in rows}
-            missing = [s for s in symbols if f"stock:{s}" not in seen]
+            missing = [r["symbol"] for r in metadata if r["security_id"] not in seen
+                       and any(active(r, d, d) for d in trading)]
             if missing:
                 raise ValueError(f"股票日线为空：{','.join(missing)}")
             return save(db, dataset, rows, metadata, symbols, kind, start, end)

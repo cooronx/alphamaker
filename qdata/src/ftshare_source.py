@@ -1,17 +1,13 @@
 """FTShare 格式只在此处出现，外部只接收内部记录。"""
 
 import re
+from copy import deepcopy
 from bisect import bisect_right
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .common import ROOT, day, days, integer, intervals, millis, number, security
-
-
-# 证券目录只列现代码，行情接口在换码前后都会返回两个代码。
-OLD_SYMBOL, NEW_SYMBOL = "300114.XSHE", "302132.XSHE"
-CODE_SWITCH = date(2025, 2, 17)
+from .common import HISTORICAL, ROOT, active, lifetime, day, days, integer, intervals, millis, number, security
 
 
 # 各板块首批注册制新股的上市日。
@@ -109,12 +105,11 @@ class FTShare:
                     item["source_codes"]["ftshare"]["company_code"] = codes.pop()
             rows.append(item)
         returned = {r["symbol"] for r in rows}
-        if kind == "stock" and OLD_SYMBOL not in returned and (
-                OLD_SYMBOL in symbols or (not symbols and NEW_SYMBOL in returned)):
-            old = security("300114.SZ", source="ftshare")
-            old.update(listed_date=date(2010, 8, 27), board="chinext")
-            rows.append(old)
-            returned.add(OLD_SYMBOL)
+        if kind == "stock":
+            for symbol, (successor, item) in HISTORICAL.items():
+                if symbol not in returned and (symbol in symbols or (not symbols and successor in returned)):
+                    rows.append(deepcopy(item))
+                    returned.add(symbol)
         if symbols and set(symbols) != returned:
             raise ValueError("部分证券未返回基础信息，已停止整批同步")
         return rows
@@ -229,7 +224,12 @@ class FTShare:
         if dataset == "status":
             return self.status(metadata, start, end), metadata
         result = []
+        requested_start, requested_end = start, end
         for item in metadata:
+            if not active(item, requested_start, requested_end):
+                continue
+            first, until = lifetime(item)
+            start, end = max(requested_start, first), min(requested_end, until - timedelta(days=1))
             symbol, sid = item["symbol"], item["security_id"]
             if dataset == "factors":
                 raw = self.rows("stock_adjust_factor", True, symbol=symbol,
@@ -247,12 +247,6 @@ class FTShare:
                 # 单次最多12个自然月，按年切分，避免把多年行情拆成逐月重复请求。
                 for year in range(start.year, end.year + 1):
                     left, right = max(start, date(year, 1, 1)), min(end, date(year, 12, 31))
-                    if item.get("listed_date"):
-                        left = max(left, item["listed_date"])
-                    if item.get("delisted_date"):
-                        right = min(right, item["delisted_date"] - timedelta(days=1))
-                    if left > right:
-                        continue
                     raw = self.rows(method, symbol=symbol, interval_unit="day", adjust_kind="none",
                                     since_ts_millis=millis(left), until_ts_millis=millis(right + timedelta(days=1)) - 1)
                     # 逐段检查，避免早年为空、近年有数据时把多年区间误报为成功。
@@ -269,6 +263,8 @@ class FTShare:
                                    end_date=end.strftime("%Y%m%d"), instrument_type="stock"):
                     if security(r.get("symbol") or r["ts_code"])["security_id"] != sid:
                         raise ValueError("限价接口返回错误证券")
+                    if not start <= day(r["trade_date"]) <= end:
+                        raise ValueError("限价日期超出证券有效范围")
                     if row := self.limit_row(item, r):
                         result.append(row)
             elif dataset == "market_cap":
@@ -276,6 +272,8 @@ class FTShare:
                                    start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d")):
                     if r["stock_code"] != item["code"]:
                         raise ValueError("市值接口返回错误证券")
+                    if not start <= day(r["trade_date"]) <= end:
+                        raise ValueError("市值日期超出证券有效范围")
                     value = number(r.get("total_market_cap"))
                     if value is not None:
                         result.append(dict(security_id=sid, trade_date=day(r["trade_date"]),
@@ -313,9 +311,7 @@ class FTShare:
         for d in sorted(r["calendar_date"] for r in self.calendar(start, end)
                         if r["market"] == "XSHG" and r["is_open"]):
             raw = self.rows("suspension_list", True, trade_date=d.strftime("%Y%m%d"))
-            active = [item for item in metadata if item.get("listed_date") and d >= item["listed_date"]
-                      and (not item.get("delisted_date") or d < item["delisted_date"])]
-            result.extend(self.suspension_rows(raw, active, d))
+            result.extend(self.suspension_rows(raw, [r for r in metadata if active(r, d, d)], d))
         return result, metadata
 
     def suspension_rows(self, raw, metadata, d):
@@ -351,19 +347,19 @@ class FTShare:
         result = []
         for item in metadata:
             name_ranges = self.name_ranges(item)
-            # 换码不等于公司退市，旧代码的风险状态只跟踪到换码前。
-            until = CODE_SWITCH if item["symbol"] == OLD_SYMBOL else item.get("delisted_date")
+            first, until = lifetime(item)
             boundaries = sorted({start, end + timedelta(days=1)} | set(trading)
                                 | {d for a, b, _, _ in name_ranges for d in (a, b) if start <= d <= end}
-                                | {d for d in (item.get("listed_date"), until) if d and start <= d <= end})
+                                | {d for d in (first, until) if d and start <= d <= end})
             raw = []
             for left, right in zip(boundaries, boundaries[1:]):
+                if not first <= left < until:
+                    continue
                 name, retiring = next(((n, flag) for a, b, n, flag in name_ranges if a <= left < b),
                                       (None, False))
                 prior = bisect_right(trading, left) - 1
                 state = None
-                active = item.get("listed_date") and left >= item["listed_date"] and (not until or left < until)
-                if prior >= 0 and active:
+                if prior >= 0 and item.get("listed_date"):
                     risk = risk_by_day[trading[prior]].get(item["code"])
                     if risk:
                         state = {"ST": "st", "*ST": "star_st"}.get(risk["risk_type"])
@@ -374,12 +370,13 @@ class FTShare:
                 if state is not None or name:
                     raw.append(dict(security_id=item["security_id"], effective_date=left, valid_to=right,
                                     risk_status=state, name=name, source="ftshare",
-                                    is_delisting=retiring and (not until or left < until)))
+                                    is_delisting=retiring))
             result.extend(intervals(raw, ("risk_status", "name", "is_delisting")))
         return result
 
     def daily(self, dataset, metadata, d):
         """全市场单日批量接口；不逐股重复请求整段历史。"""
+        metadata = [r for r in metadata if active(r, d, d)]
         by_code = {r["code"]: r for r in metadata}
         result = []
         if dataset in ("bars", "factors"):
