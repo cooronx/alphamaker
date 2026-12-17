@@ -1,4 +1,4 @@
-"""python -m qdata.test_download：一键全表流程、批量写入和自动字典检查。"""
+"""python -m test.test_download：一键全表流程、批量写入和自动字典检查。"""
 
 from contextlib import chdir
 from datetime import date, timedelta
@@ -9,12 +9,12 @@ from unittest.mock import Mock, patch
 import duckdb
 import pandas as pd
 
-from .__main__ import main
-from .akshare_source import default_mapping, industry_rows
-from .common import security
-from .download import download_all
-from .ftshare_source import FTShareRateLimit
-from .store import initialize, write_batch
+from qdata.__main__ import main
+from qdata.akshare_source import default_mapping, industry_rows
+from qdata.common import security
+from qdata.download import download_all
+from qdata.ftshare_source import FTShareRateLimit
+from qdata.store import initialize, write_batch
 
 
 def check_bulk_decimal():
@@ -41,7 +41,7 @@ def check_bulk_decimal():
                 else:
                     row["trade_date"] = dt
                     if dataset == "bars":
-                        row.update(open=value, high=value, low=value, close=value, amount=None)
+                        row.update(source="hithink", open=value, high=value, low=value, close=value, amount=None)
                     elif dataset == "limits":
                         row.pop("source")
                         row.update(has_price_limit=True, limit_up=value, limit_down=Decimal("1.0000"),
@@ -63,7 +63,7 @@ def check_download():
     retired = security("000002.SZ", source="ftshare") | dict(delisted_date=d)
     sid = stock["security_id"]
     bar = dict(security_id=sid, trade_date=d, open=Decimal(10), high=Decimal(12), low=Decimal(9),
-               close=Decimal(11), volume=100, amount=Decimal(1100), source="ftshare")
+               close=Decimal(11), volume=100, amount=Decimal(1100), source="hithink")
     limit = dict(security_id=sid, trade_date=d, has_price_limit=True,
                  limit_up=Decimal(12), limit_down=Decimal(9), price_limit_source="ftshare")
     cap = dict(security_id=sid, trade_date=d, total_market_cap=Decimal(1000000), source="ftshare")
@@ -78,22 +78,29 @@ def check_download():
     def fetch_ft(dataset, symbols, kind, start, end, **options):
         if dataset == "calendar":
             return [dict(market=m, calendar_date=d, is_open=True, source="ftshare") for m in ("XSHG", "XSHE")], []
-        if dataset == "bars":
-            assert options["metadata"] == [index]
-            return [dict(security_id=index["security_id"], trade_date=d, open=Decimal(3000), high=Decimal(3100),
-                         low=Decimal(2900), close=Decimal(3050), volume=200, amount=Decimal(610000), source="ftshare")], []
+        if dataset == "bars" and kind == "index":
+            return ([index_rows[0] | dict(trade_date=start + timedelta(days=i)) for i in range((end-start).days+1)]
+                    if symbols == [index["symbol"]] else []), []
         raise AssertionError(dataset)
+    ths = Mock()
+    ths.stock_days.side_effect = lambda symbols, days: ([bar | dict(trade_date=day)] for day in days)
+    index_rows = [dict(security_id=index["security_id"], trade_date=d, open=Decimal(3000),
+                                   high=Decimal(3100), low=Decimal(2900), close=Decimal(3050),
+                                   volume=200, amount=Decimal(610000), source="ftshare")]
     ft.fetch.side_effect = fetch_ft
-    daily_rows = dict(bars=[bar], limits=[limit], market_cap=[cap], factors=[factor],
+    daily_rows = dict(limits=[limit], market_cap=[cap], factors=[factor],
                       suspensions=[dict(security_id=sid, trade_date=d, is_suspended=False, suspension_source="ftshare")])
     ft.daily.side_effect = lambda dataset, metadata, day: daily_rows[dataset]
     ft.status.return_value = [state]
     ak.fetch.return_value = [industry], []
-    clients = dict(FTShare=lambda: ft, AKShare=lambda: ak)
+    clients = dict(HiThink=lambda: ths, FTShare=lambda: ft, AKShare=lambda: ak)
 
     with duckdb.connect(":memory:") as db, patch.multiple("qdata.download", **clients):
         initialize(db)
         summary = download_all(db, d, d, report=lambda message: None)
+        ths.batch.assert_not_called()
+        assert dict(db.execute("SELECT security_id,source FROM daily_bar").fetchall()) == {
+            sid: "hithink", index["security_id"]: "ftshare"}
         assert summary["bars"] == 2 and summary["industry"] == 1
         assert summary["suspensions"] == 1 and summary["factors"] == 1
         assert db.execute("SELECT cumulative_factor,source FROM adjustment_factor").fetchone() == (
@@ -103,7 +110,6 @@ def check_download():
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (count,)
         assert db.execute("SELECT close,limit_up,is_suspended FROM daily_bar WHERE security_id=?", [sid]).fetchone() == (
             Decimal(11), Decimal(12), False)
-        assert ak.fetch.call_args.kwargs.get("industry_map") is None
         download_all(db, d, d, report=lambda message: None)
         assert db.execute("SELECT count(*) FROM daily_bar").fetchone() == (2,)
 
@@ -137,11 +143,11 @@ def check_download():
 
     # 日线重试耗尽时，跳过依赖日线的限价，独立的市值仍须入库。
     ft.daily.reset_mock()
-    def bars_failure(dataset, metadata, day):
-        if dataset == "bars":
-            raise RuntimeError("FTShare 日线请求失败")
-        return daily_rows[dataset]
-    ft.daily.side_effect = bars_failure
+    ft.daily.side_effect = lambda dataset, metadata, day: daily_rows[dataset]
+    def bars_failure(symbols, days):
+        yield from ()
+    stock_days = ths.stock_days.side_effect
+    ths.stock_days.side_effect = bars_failure
     with duckdb.connect(":memory:") as db, patch.multiple("qdata.download", **clients):
         initialize(db)
         messages = []
@@ -151,11 +157,12 @@ def check_download():
             assert "1 项失败" in str(exc), str(exc)
         else:
             raise AssertionError("日线失败必须汇总报错")
-        assert [call.args[0] for call in ft.daily.call_args_list] == ["bars", "market_cap", "factors"]
+        assert [call.args[0] for call in ft.daily.call_args_list] == ["market_cap", "factors"]
         assert any("跳过" in m and "limits" in m and "日线" in m for m in messages)
         assert db.execute("SELECT count(*) FROM daily_market_cap").fetchone() == (1,)
 
     # 跨日批量因子只保存首个观测和变化日，不能每天重设为1或漏掉新因子。
+    ths.stock_days.side_effect = stock_days
     trading = [d + timedelta(days=i) for i in range(3)]
     def fetch_three(dataset, *args, **options):
         if dataset == "calendar":
@@ -176,16 +183,19 @@ def check_download():
         assert db.execute("SELECT ex_date,cumulative_factor FROM adjustment_factor ORDER BY ex_date").fetchall() == [
             (d, factor["cumulative_factor"]), (trading[-1], factor["cumulative_factor"] + 1)]
 
-    # 官方修复中的指数空响应必须报未完成，不能当作成功或静默改成其他来源。
-    ft.fetch.side_effect = lambda dataset, *args, **options: ([], []) if dataset == "bars" else fetch_three(dataset, *args, **options)
+    # FTShare 指数空响应必须报告未完成。
+    extra = security("000985.SH", "index", "ftshare")
+    ft.securities.side_effect = lambda symbols, kind: [stock] if kind == "stock" else [index, extra]
     with duckdb.connect(":memory:") as db, patch.multiple("qdata.download", **clients):
         initialize(db)
         try:
             download_all(db, d, trading[-1], report=lambda message: None)
         except RuntimeError as exc:
-            assert "1 项失败" in str(exc) and "指数日线为空" in str(exc)
+            assert "1 项失败" in str(exc) and "000985.XSHG" in str(exc) and "指数日线为空" in str(exc)
         else:
             raise AssertionError("指数历史空响应不能宣称全部完成")
+        assert db.execute("SELECT DISTINCT security_id FROM daily_bar WHERE security_id LIKE 'index:%'").fetchall() == [
+            (index["security_id"],)]
         assert all(call.args[0] == "industry" for call in ak.fetch.call_args_list)
 
     dictionary = pd.DataFrame([
@@ -198,16 +208,16 @@ def check_download():
         mapping = default_mapping(folder)
         again = default_mapping(folder)
         get.assert_called_once()
-        assert mapping == again and mapping[-1]["level1_code"] == "480000" and mapping[-1]["level2_code"] == "480300"
+        assert mapping == again and mapping["480301"]["level1_code"] == "480000" and mapping["480301"]["level2_code"] == "480300"
         rows, _ = industry_rows([dict(symbol="000001", industry_code="480301", start_date="20210730")],
                                 mapping, [stock["symbol"]], date(2022, 1, 1), d)
         assert rows[0]["scheme_version"] == "2021" and rows[0]["level1_code"] == "480000"
     with TemporaryDirectory() as folder, chdir(folder), patch("qdata.__main__.download_all") as all_tables:
-        with patch("sys.argv", ["qdata", "sync", "all", "--start", "20220101", "--end", "20260926"]):
+        with patch("sys.argv", ["qdata", "sync", "all", "--db", ".data/qdata.duckdb", "--start", "20220101", "--end", "20260926"]):
             main()
         assert all_tables.call_args.args[1:] == (date(2022, 1, 1), date(2026, 9, 26))
         with patch("qdata.__main__.sync", return_value=dict(fetched=1, written=1)) as sync:
-            with patch("sys.argv", ["qdata", "sync", "factors", "--symbols", "000001.SZ",
+            with patch("sys.argv", ["qdata", "sync", "factors", "--db", ".data/qdata.duckdb", "--symbols", "000001.SZ",
                                     "--start", "20260623", "--end", "20260623"]):
                 main()
             assert sync.call_args.args[1:4] == ("factors", ["000001.SZ"], "stock")

@@ -2,12 +2,12 @@
 
 from contextlib import ExitStack
 from datetime import date
-from pathlib import Path
 
 from .akshare_source import AKShare
-from .common import windows
+from .common import DATA_DIR, windows
 from .ftshare_source import FTShare, FTShareRateLimit
-from .sync import save
+from .hithink_source import HiThink
+from .sync import index_bars, save
 
 
 def active(item, start, end):
@@ -37,6 +37,7 @@ def download_all(db, start, end, cache=None, report=print):
             return False
 
     with ExitStack() as stack:
+        ths = HiThink()
         ft = FTShare()
         stack.callback(ft.close)
         ak = AKShare()
@@ -59,11 +60,13 @@ def download_all(db, start, end, cache=None, report=print):
         totals["calendar"] += counts["fetched"]
         trading = sorted({r["calendar_date"] for r in calendar if r["is_open"]})
 
-        report("[3/7] 按交易日同步 FTShare 全市场日线、涨跌停价、停牌和历史总市值")
+        report("[3/7] 下载同花顺全市场日线，按日同步 FTShare 涨跌停价、停牌和历史总市值")
+        stock_days = ths.stock_days(symbols, trading)
+        stack.callback(stock_days.close)
         for i, d in enumerate(trading, 1):
             daily_stocks = []
             def bars():
-                rows = ft.daily("bars", stocks, d)
+                rows = next(stock_days, [])
                 if not rows:
                     raise ValueError("交易日全市场行情为空，不能确认历史覆盖")
                 counts = save(db, "bars", rows, [], symbols, "stock", d, d)
@@ -77,18 +80,13 @@ def download_all(db, start, end, cache=None, report=print):
                     report(f"跳过 交易日 {i}/{len(trading)} {d} / {dataset}：当日日线同步失败，补采日线后重试")
                     continue
                 def daily(dataset=dataset):
-                    rows = ft.daily(dataset, daily_stocks if dataset == "suspensions" else stocks, d)
+                    rows = ft.daily(dataset, daily_stocks if dataset in ("limits", "suspensions") else stocks, d)
                     return save(db, dataset, rows, [], symbols, "stock", d, d)
                 run(f"交易日 {i}/{len(trading)} {d} / {dataset}", dataset, daily)
 
+        stock_days.close()
         report(f"[4/7] 同步 {len(indices)} 个沪深指数的日线")
-        for i, item in enumerate(indices, 1):
-            def index_bars():
-                rows, _ = ft.fetch("bars", [item["symbol"]], "index", start, end, metadata=[item])
-                if not rows:
-                    raise ValueError("指数日线为空，不能确认历史覆盖")
-                return save(db, "bars", rows, [], [item["symbol"]], "index", start, end)
-            run(f"指数 {i}/{len(indices)} {item['symbol']}", "bars", index_bars)
+        totals["bars"] += index_bars(db, ft, indices, trading, failures=failures, report=report)
 
         report("[5/7] 按交易日批量同步 FTShare 累计因子，保存首个观测值与变化日")
         previous_factors = {}
@@ -113,7 +111,7 @@ def download_all(db, start, end, cache=None, report=print):
         report("[7/7] 自动下载申万行业历史、分类字典并转换入库")
         def industry():
             rows, _ = ak.fetch("industry", symbols, "stock", start, end,
-                               cache=cache or Path(".data/qdata-cache"))
+                               cache=cache or DATA_DIR / "qdata-cache")
             if not rows:
                 raise ValueError("行业历史为空，不能确认历史覆盖")
             return save(db, "industry", rows, [], symbols, "stock", start, end)

@@ -3,11 +3,10 @@
 import re
 from bisect import bisect_right
 from datetime import date, datetime, timedelta
-from pathlib import Path
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .common import day, days, integer, intervals, millis, number, security
+from .common import ROOT, day, days, integer, intervals, millis, number, security
 
 
 class FTShareRateLimit(RuntimeError):
@@ -22,7 +21,7 @@ class FTShare:
         from dotenv import load_dotenv
         from requests.adapters import HTTPAdapter
         from urllib3.util.retry import Retry
-        load_dotenv(Path(__file__).with_name(".env"), override=False)
+        load_dotenv(ROOT / ".env", override=False)
         self.client = ftshare.market_api(timeout=30)
         self._names = {}
         self.client.session.mount("https://", HTTPAdapter(max_retries=Retry(
@@ -58,9 +57,16 @@ class FTShare:
         if kind == "index":
             raw = self.rows("index_description_all", True)
             wanted = set(symbols)
+            # 目录里的沪市代码和日线代码可能不同。只按六位代码和全名共同匹配。
+            csi = {(r["symbol"].split(".")[0], r["full_name"]) for r in raw
+                   if r["symbol"].endswith(".CSI") and r.get("full_name")}
             # 上游混有 h50009.SH 等其他代码体系，本期主键仅支持六位沪深代码。
             raw = [r for r in raw if re.fullmatch(r"[0-9]{6}\.(SH|SZ|XSHG|XSHE)", r["symbol"])]
             raw = [r for r in raw if not wanted or security(r["symbol"], kind)["symbol"] in wanted]
+            if any(r["symbol"].endswith((".SH", ".XSHG")) for r in raw):
+                csi.update((r["index_code"], r["index_name"])
+                           for r in self.rows("index_description_list", True, page_size=100)
+                           if r["index_orig"] == "中证指数" and r.get("index_name"))
         else:
             raw = []
             for symbol in symbols or [None]:
@@ -75,6 +81,8 @@ class FTShare:
             if kind == "stock" and r["symbol"].startswith(("900", "200")):
                 continue  # B股币种不同，不当作人民币A股入库。
             item = security(r["symbol"], kind, "ftshare")
+            if kind == "index" and item["market"] == "XSHG" and (item["code"], r.get("full_name")) in csi:
+                item["source_codes"]["ftshare"]["symbol"] = item["code"] + ".CSI"
             board = r.get("board")
             boards = {"xshg-main": "main", "xshe-main": "main", "xshg-star": "star", "xshe-chi-next": "chinext"}
             if board is not None and board not in boards:
@@ -136,6 +144,8 @@ class FTShare:
                 result.extend(converted)
             elif dataset == "bars":
                 method = "stock_candlesticks" if kind == "stock" else "index_candlesticks"
+                if kind == "index":
+                    symbol = item["source_codes"]["ftshare"]["symbol"]
                 # 单次最多12个自然月，按年切分，避免把多年行情拆成逐月重复请求。
                 for year in range(start.year, end.year + 1):
                     left, right = max(start, date(year, 1, 1)), min(end, date(year, 12, 31))
@@ -149,7 +159,7 @@ class FTShare:
                                     since_ts_millis=millis(left), until_ts_millis=millis(right + timedelta(days=1)) - 1)
                     # 逐段检查，避免早年为空、近年有数据时把多年区间误报为成功。
                     # 纯休市区间可以合法为空；上市前和退市后的已知区间已在上面裁掉。
-                    if not raw and any(r["is_open"] for r in self.calendar(left, right)):
+                    if not raw and (options.get("trading_days") or any(r["is_open"] for r in self.calendar(left, right))):
                         raise ValueError(f"{symbol} {left} 至 {right} 日线为空，不能确认历史覆盖")
                     for r in raw:
                         row = self.bar_row(r, item)
@@ -159,7 +169,7 @@ class FTShare:
             elif dataset == "limits":
                 for r in self.rows("stk_limit", True, symbol=symbol, start_date=start.strftime("%Y%m%d"),
                                    end_date=end.strftime("%Y%m%d"), instrument_type="stock"):
-                    if security(r["ts_code"])["security_id"] != sid:
+                    if security(r.get("symbol") or r["ts_code"])["security_id"] != sid:
                         raise ValueError("限价接口返回错误证券")
                     up, down = number(r.get("up_limit")), number(r.get("down_limit"))
                     if up is not None and down is not None:
@@ -320,7 +330,7 @@ class FTShare:
         elif dataset == "limits":
             raw = self.rows("stk_limit", True, instrument_type="stock", trade_date=d.strftime("%Y%m%d"), page_size=500)
             for r in raw:
-                full_code = r["ts_code"]
+                full_code = r.get("symbol") or r["ts_code"]
                 if full_code.endswith((".BJ", ".BJSE")) or full_code.startswith(("900", "200")):
                     continue
                 sid = security(full_code)["security_id"]

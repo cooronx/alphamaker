@@ -1,14 +1,13 @@
-"""直接调用 AKShare 取得行业历史；分类字典可本地提供，不能猜历史版本。"""
+"""用申万官方 2021 版字典解析 AKShare 行业历史。"""
 
-import csv
 import os
 from contextlib import contextmanager
-from datetime import date
+from datetime import date, timedelta
 from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
 
-from .common import day, intervals, security
+from .common import DATA_DIR, day, intervals, security
 
 
 @contextmanager
@@ -51,21 +50,23 @@ def default_mapping(cache):
     first = {r["一级行业名称"]: r["行业代码"] for r in rows if not r["二级行业名称"]}
     second = {(r["一级行业名称"], r["二级行业名称"]): r["行业代码"]
               for r in rows if r["二级行业名称"] and not r["三级行业名称"]}
-    result = []
+    result = {}
     for r in rows:
-        result.append(dict(industry_code=r["行业代码"], scheme_version="2021",
-                           valid_from=date(2021, 7, 30), valid_to=date.max,
-                           level1_code=first[r["一级行业名称"]], level1_name=r["一级行业名称"],
-                           level2_code=second.get((r["一级行业名称"], r["二级行业名称"])),
-                           level2_name=r["二级行业名称"]))
+        code = r["行业代码"]
+        level1 = first.get(r["一级行业名称"])
+        if not code or not level1 or code in result:
+            raise ValueError(f"申万行业代码缺失、重复或无一级分类：{code}")
+        result[code] = dict(level1_code=level1, level1_name=r["一级行业名称"],
+                            level2_code=second.get((r["一级行业名称"], r["二级行业名称"])),
+                            level2_name=r["二级行业名称"])
+    if not result:
+        raise ValueError("申万行业字典为空")
     if not path.exists():
         path.write_bytes(payload)
     return result
 
 
 def industry_rows(history, mapping, symbols, start, end):
-    """mapping 为有版本及有效期的内部字典，避免旧行业套当前名称。"""
-    from datetime import timedelta
     wanted = set(symbols)
     by_stock = {}
     for r in history:
@@ -102,19 +103,10 @@ def industry_rows(history, mapping, symbols, start, end):
             if left >= right:
                 continue
             code = latest[effective][0]
-            # 分类版本变更本身也可形成边界，不把一版的字典用到另一版。
-            candidates = [m for m in mapping if m["industry_code"] == code
-                          and m["valid_from"] < right and m["valid_to"] > left]
-            boundaries = sorted({left, right} | {d for m in candidates for d in (m["valid_from"], m["valid_to"])
-                                               if left < d < right})
-            for a, b in zip(boundaries, boundaries[1:]):
-                matches = [m for m in candidates if m["valid_from"] <= a < m["valid_to"]]
-                if len(matches) != 1:
-                    raise ValueError(f"行业字典缺失或重叠：{symbol} 行业 {code}，{a}；需要对应版本映射")
-                m = matches[0]
-                raw.append(dict(security_id=item["security_id"], scheme="shenwan", scheme_version=m["scheme_version"],
-                                effective_date=a, valid_to=b, level1_code=m["level1_code"], level1_name=m.get("level1_name") or None,
-                                level2_code=m.get("level2_code") or None, level2_name=m.get("level2_name") or None, source="akshare"))
+            if code not in mapping:
+                raise ValueError(f"申万 2021 版字典缺少行业代码：{symbol} {code}，{left}")
+            raw.append(dict(security_id=item["security_id"], scheme="shenwan", scheme_version="2021",
+                            effective_date=left, valid_to=right, source="akshare", **mapping[code]))
         result.extend(intervals(raw, ("scheme_version", "level1_code", "level1_name", "level2_code", "level2_name")))
     return result, metadata
 
@@ -129,28 +121,16 @@ class AKShare:
     def close(self):
         pass
 
-    def fetch(self, dataset, symbols, kind, start, end, industry_map=None, cache=None, **options):
+    def fetch(self, dataset, symbols, kind, start, end, *, cache=None):
         if dataset not in self.datasets:
             raise ValueError(f"AKShare 适配器目前仅支持 industry")
         if kind != "stock":
             raise ValueError("行业归属仅支持股票")
-        cache = cache or Path(".data/qdata-cache")
+        if start < date(2021, 7, 30):
+            raise ValueError("申万行业历史仅支持 2021-07-30 起的日期")
+        cache = cache or DATA_DIR / "qdata-cache"
         with shenwan_tls(cache):
-            if industry_map:
-                with open(industry_map, encoding="utf-8-sig", newline="") as stream:
-                    mapping = list(csv.DictReader(stream))
-            else:
-                mapping = default_mapping(cache)
+            mapping = default_mapping(cache)
             frame = self.client.stock_industry_clf_hist_sw()
-        if not mapping:
-            raise ValueError("行业字典为空")
-        for m in mapping:
-            for key in ("industry_code", "scheme_version", "level1_code"):
-                if not m.get(key):
-                    raise ValueError(f"行业字典缺少 {key}")
-            m["valid_from"] = day(m.get("valid_from")) or date.min
-            m["valid_to"] = day(m.get("valid_to")) or date.max
-            if m["valid_from"] >= m["valid_to"]:
-                raise ValueError("行业字典有效区间无效")
         history = frame.astype(object).where(frame.notna(), None).to_dict("records")
         return industry_rows(history, mapping, symbols, start, end)

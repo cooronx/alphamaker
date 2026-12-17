@@ -19,6 +19,12 @@ TABLES = {
 }
 
 
+def source_for(dataset, kind="stock"):
+    if dataset == "bars" and kind == "index":
+        return "ftshare"
+    return {"industry": "akshare", "bars": "hithink"}.get(dataset, "ftshare")
+
+
 def initialize(db):
     db.execute(files("qdata").joinpath("init.sql").read_text(encoding="utf-8"))
 
@@ -87,9 +93,11 @@ def write_batch(db, dataset, rows, securities=()):
     try:
         _upsert_securities(db, securities)
         source_field = {"limits": "price_limit_source", "suspensions": "suspension_source"}.get(dataset, "source")
-        expected = "akshare" if dataset == "industry" else "ftshare"
-        if dataset != "security" and any(row.get(source_field) != expected for row in rows):
-            raise ValueError(f"{dataset} 来源必须为 {expected}")
+        if dataset != "security":
+            for row in rows:
+                expected = source_for(dataset, row.get("security_id", "").partition(":")[0])
+                if row.get(source_field) != expected:
+                    raise ValueError(f"{dataset} 来源必须为 {expected}")
         if dataset == "security":
             _upsert_securities(db, rows)
         elif dataset in ("status", "industry"):

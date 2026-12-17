@@ -1,15 +1,14 @@
-"""执行 python qdata/test_schema.py，验证真实 DuckDB 建表和约束。"""
-
-from pathlib import Path
+"""执行 python -m test.test_schema，验证真实 DuckDB 建表和约束。"""
 
 import duckdb
 
+from qdata.store import initialize
+
 
 def check_schema() -> None:
-    sql = Path(__file__).with_name("init.sql").read_text(encoding="utf-8")
     with duckdb.connect(":memory:") as db:
-        db.execute(sql)
-        db.execute(sql)
+        initialize(db)
+        initialize(db)
         assert {row[0] for row in db.execute("SHOW TABLES").fetchall()} == {
             "security", "trade_calendar", "daily_bar", "adjustment_factor",
             "security_status", "daily_market_cap", "industry_membership",
