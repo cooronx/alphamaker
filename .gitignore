@@ -7,3 +7,5 @@
 *.duckdb
 *.duckdb.*
 /config.local.toml
+
+/agent_docs/
