@@ -1,0 +1,8 @@
+/target
+.data
+.docs
+/config.local.toml
+__pycache__/
+.venv/
+*.egg-info/
+.vscode/

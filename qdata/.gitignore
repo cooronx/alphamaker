@@ -1,0 +1,13 @@
+.env
+.env.*
+!.env.example
+.venv/
+.data/
+*.duckdb
+*.duckdb.*
+*.egg-info/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+build/
+dist/

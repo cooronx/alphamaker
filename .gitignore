@@ -1,8 +1,9 @@
-/target
-.data
-.docs
-/config.local.toml
-__pycache__/
+/.monorepo/
+.env
+.env.*
+!.env.example
 .venv/
-*.egg-info/
-.vscode/
+.data/
+*.duckdb
+*.duckdb.*
+/config.local.toml
