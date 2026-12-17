@@ -261,7 +261,7 @@ mod tests {
         UPDATE daily_bar SET has_price_limit=true,price_limit_source='ftshare',limit_down=9.999999,limit_up=12.345
         WHERE trade_date='2025-01-06' AND security_id LIKE 'stock:%';
         INSERT INTO adjustment_factor VALUES ('stock:000001.XSHE','2025-01-02',2,'test',now());
-        INSERT INTO security_status VALUES ('stock:000001.XSHE','2025-01-02','2025-01-03','star_st',NULL,'test',now());
+        INSERT INTO security_status(security_id,effective_date,valid_to,risk_status,name,source,updated_at) VALUES ('stock:000001.XSHE','2025-01-02','2025-01-03','star_st',NULL,'test',now());
         INSERT INTO industry_membership VALUES ('stock:000001.XSHE','shenwan','2021','2025-01-02','2025-01-03','a',NULL,'b',NULL,'test',now());
         INSERT INTO daily_market_cap VALUES ('stock:000001.XSHE','2025-01-02',100,'test',now());")?;
         drop(db);

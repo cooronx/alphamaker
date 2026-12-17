@@ -106,7 +106,7 @@ def write_batch(db, dataset, rows, securities=()):
             group_keys = keys[:-1]
             for row in rows:
                 groups.setdefault(tuple(row[k] for k in group_keys), []).append(row)
-            fields = ("risk_status", "name") if dataset == "status" else (
+            fields = ("risk_status", "name", "is_delisting") if dataset == "status" else (
                 "level1_code", "level1_name", "level2_code", "level2_name")
             for group in groups.values():
                 if not db.execute("SELECT 1 FROM security WHERE security_id = ?", [group[0]["security_id"]]).fetchone():

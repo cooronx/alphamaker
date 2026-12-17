@@ -100,6 +100,9 @@ CREATE TABLE IF NOT EXISTS security_status (
     CHECK (risk_status IS NOT NULL OR name IS NOT NULL)
 );
 
+-- 旧库未重采历史简称时保留未知，不能默认视为正常。
+ALTER TABLE security_status ADD COLUMN IF NOT EXISTS is_delisting BOOLEAN;
+
 CREATE TABLE IF NOT EXISTS daily_market_cap (
     security_id VARCHAR NOT NULL,
     trade_date DATE NOT NULL,

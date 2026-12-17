@@ -58,6 +58,7 @@ def check_sync():
         limits = dict(security_id=sid, trade_date=d, has_price_limit=True, limit_up=Decimal(12),
                       limit_down=Decimal(9), price_limit_source="ftshare")
         source = FTShare.__new__(FTShare)
+        source._names = {sid: []}
         ref = source.limit_row(ft, dict(trade_date=d, pre_close="10.230000"))
         write_batch(db, "limits", [ref])
         assert db.execute("SELECT pre_close,has_price_limit,price_limit_source FROM daily_bar").fetchone() == (
@@ -148,6 +149,7 @@ def check_sync():
 
     # FTShare 转换使用真实接口契约；fake 只替代网络，不替代适配器或数据库。
     source = FTShare.__new__(FTShare)
+    source._names = {}
     source.securities = lambda symbols, kind: [ft]
     def rows_for(name, *args, **params):
         if name == "stock_candlesticks":
@@ -241,6 +243,8 @@ def check_hithink():
 def check_ipo_limits():
     source = FTShare.__new__(FTShare)
     source.client = Mock()
+    source._names = {}
+    source.client.namechange.return_value = []
     source._open_days = {}
     stock = security("601091.SH") | dict(board="main", listed_date=date(2026, 9, 17))
     fifth = date(2026, 9, 23)
@@ -270,17 +274,55 @@ def check_ipo_limits():
         assert not source.ipo_no_limit(item | dict(listed_date=first - timedelta(days=3)), first)
 
 
+def check_delisting():
+    first, second = date(2023, 6, 12), date(2023, 6, 13)
+    source = FTShare.__new__(FTShare)
+    source.client = Mock()
+    source._names = {}
+    source._open_days = {}
+    source.client.trading_calendar.return_value = {"data": dict(
+        market="cn", start_date=20230610, end_date=20230613, trade_dates=[20230612, 20230613])}
+    source.client.risk_warning_stocks.return_value = [dict(stock_code="000001", risk_type="ST")]
+    with duckdb.connect(":memory:") as db:
+        initialize(db)
+        for code, name in [("688086.SH", "退市紫晶"), ("000038.SZ", "大通退")]:
+            item = security(code, source="ftshare") | dict(listed_date=date(2010, 1, 1))
+            source.client.namechange.return_value = [
+                dict(trade_code=code, name=name, start_date="20230610", end_date=None),
+                dict(trade_code=code, name="*ST旧名", start_date="20230101", end_date="20230609")]
+            raw = dict(symbol=code, trade_date=second, up_limit=11, down_limit=9, pre_close=10)
+            assert source.limit_row(item, raw)["has_price_limit"]
+            assert source.limit_row(item, raw | dict(trade_date=date(2023, 6, 9)))["has_price_limit"]
+            source.client.stk_limit.return_value = [raw | dict(trade_date=first)]
+            candle = dict(ts_millis=millis(first), open=10, high=11, low=9, close=10, volume=100, turnover=1000)
+            source.client.stock_candlesticks.return_value = [candle]
+            assert source.daily("limits", [item], first)[0]["has_price_limit"] is True
+            source.client.stock_candlesticks.return_value = [candle | dict(open=8, low=8)]
+            rows = source.daily("limits", [item], first)
+            assert rows[0]["has_price_limit"] is False and rows[0]["pre_close"] == 10
+            source.client.stk_limit.return_value = [raw | dict(trade_date=first, up_limit=None, down_limit=None)]
+            assert source.fetch("limits", [item["symbol"]], "stock", first, first, metadata=[item])[0] == rows
+            states = source.status([item], first, second, trading=[first, second])
+            assert states[0]["risk_status"] == "normal" and states[0]["is_delisting"] is True
+            write_batch(db, "status", states, [item])
+            write_batch(db, "status", source.status([item], second, second, trading=[second]))
+        assert db.execute("SELECT count(*) FROM security_status WHERE is_delisting AND risk_status='normal'").fetchone() == (2,)
+        assert source.client.namechange.call_count == 2
+        source.client.trading_calendar.assert_called_once()
+
+
 def check_code_switch():
     before, after = date(2025, 2, 14), date(2025, 2, 17)
     source = FTShare.__new__(FTShare)
     source.client = Mock()
+    source._names = {}
+    source.client.namechange.return_value = []
     source.client.company_list.return_value = []
     source.client.stock_description.side_effect = lambda **kw: (
         [] if kw["symbol_id"] == "300114.XSHE" else [dict(symbol="302132.SZ")])
     stocks = source.securities([], "stock")
     symbols = [item["symbol"] for item in stocks]
     assert sorted(symbols) == ["300114.XSHE", "302132.XSHE"]
-    source.client.namechange.return_value = []
     source.client.risk_warning_stocks.return_value = [dict(stock_code="000001", risk_type="ST")]
     old = source.securities(["300114.XSHE"], "stock")
     states = source.status(old, before, after, trading=[before, after])
@@ -306,6 +348,8 @@ def check_ftshare_batches():
     """批量日线及因子使用真实字段，保留累计尺度并拒绝错误日期／空值。"""
     source = FTShare.__new__(FTShare)
     source.client = Mock()
+    source._names = {}
+    source.client.namechange.return_value = []
     stock = security("000001.SZ", source="ftshare")
     other = security("600000.SH", source="ftshare")
     source.client.index_description_all.return_value = [dict(symbol="h50009.SH"), dict(symbol="000300.SH", full_name="沪深300指数")]
@@ -427,6 +471,7 @@ def check_ftshare_rate_limit():
 if __name__ == "__main__":
     check_hithink()
     check_ipo_limits()
+    check_delisting()
     check_code_switch()
     check_ftshare_batches()
     check_ftshare_env()

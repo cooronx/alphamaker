@@ -152,6 +152,46 @@ class FTShare:
             current -= timedelta(days=1)
         return True
 
+    def name_ranges(self, item):
+        """使用历史简称的原始生效区间，不能用本次同步起点推断首日。"""
+        sid = item["security_id"]
+        if sid not in self._names:
+            symbol = item["code"] + (".SH" if item["market"] == "XSHG" else ".SZ")
+            ranges = []
+            for r in self.rows("namechange", trade_code=symbol):
+                if security(r["trade_code"])["security_id"] != sid:
+                    raise ValueError("曾用名接口返回错误证券")
+                left, right = day(r.get("start_date")), day(r.get("end_date"))
+                if left:
+                    name = r["name"].strip()
+                    retiring = name.startswith("退市") or name.endswith("退")
+                    ranges.append((left, right + timedelta(days=1) if right else date.max, name, retiring))
+            ranges.sort()
+            if any(a[1] > b[0] for a, b in zip(ranges, ranges[1:])):
+                raise ValueError("曾用名区间重叠")
+            self._names[sid] = ranges
+        return self._names[sid]
+
+    def delisting_first_day(self, item, d):
+        start = None
+        for left, right, _, retiring in reversed(self.name_ranges(item)):
+            if left > d:
+                continue
+            if not retiring or (right <= d and right != start):
+                break
+            start = left
+        if start is None:
+            return False
+        # 增量下载可能从整理期中间开始，回看至上一交易日即可。
+        current = d
+        while current >= start:
+            if current not in self._open_days:
+                self.calendar(max(start, current - timedelta(days=30)), current)
+            if self._open_days[current] != (current == d):
+                return False
+            current -= timedelta(days=1)
+        return True
+
     def limit_row(self, item, raw):
         d = day(raw["trade_date"])
         row = dict(security_id=item["security_id"], trade_date=d, price_limit_source="ftshare")
@@ -159,11 +199,19 @@ class FTShare:
         if pre_close is not None and pre_close > 0:
             row["pre_close"] = pre_close
         up, down = number(raw.get("up_limit")), number(raw.get("down_limit"))
+        both_null = raw.get("up_limit", False) is None and raw.get("down_limit", False) is None
+        if self.delisting_first_day(item, d):
+            if both_null:
+                return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
+            # 旧规过渡股首日仍有限价。只在开盘价已越界时纠正残留的 ST 限价。
+            if up is not None and down is not None and up >= down > 0:
+                bars, _ = self.fetch("bars", [item["symbol"]], "stock", d, d, metadata=[item], allow_empty=True)
+                if len(bars) == 1 and bars[0]["volume"] and not down <= bars[0]["open"] <= up:
+                    return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
         if up is not None and down is not None:
             return dict(row, has_price_limit=True, limit_up=up, limit_down=down)
         # 只接受接口明确返回的双 null，不能把单边缺价或异常占位符当作无限价。
-        if (raw.get("up_limit", False) is None and raw.get("down_limit", False) is None
-                and self.ipo_no_limit(item, d)):
+        if both_null and self.ipo_no_limit(item, d):
             return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
         # 参考价可独立有效，不推断涨跌停状态。
         if "pre_close" in row:
@@ -312,29 +360,16 @@ class FTShare:
                 risk_by_day[d][code] = risk
         result = []
         for item in metadata:
-            if not hasattr(self, "_names"):
-                self._names = {}
-            if item["security_id"] not in self._names:
-                symbol = item["code"] + (".SH" if item["market"] == "XSHG" else ".SZ")
-                self._names[item["security_id"]] = self.rows("namechange", trade_code=symbol)
-            names = self._names[item["security_id"]]
-            name_ranges = []
-            for r in names:
-                if security(r["trade_code"])["security_id"] != item["security_id"]:
-                    raise ValueError("曾用名接口返回错误证券")
-                left, right = day(r.get("start_date")), day(r.get("end_date"))
-                if left:  # 最早曾用名起点未知，不伪造。
-                    name_ranges.append((left, right + timedelta(days=1) if right else date.max, r["name"]))
+            name_ranges = self.name_ranges(item)
             # 换码不等于公司退市，旧代码的风险状态只跟踪到换码前。
             until = CODE_SWITCH if item["symbol"] == OLD_SYMBOL else item.get("delisted_date")
             boundaries = sorted({start, end + timedelta(days=1)} | set(trading)
-                                | {d for a, b, _ in name_ranges for d in (a, b) if start <= d <= end}
+                                | {d for a, b, _, _ in name_ranges for d in (a, b) if start <= d <= end}
                                 | {d for d in (item.get("listed_date"), until) if d and start <= d <= end})
             raw = []
             for left, right in zip(boundaries, boundaries[1:]):
-                name = [n for a, b, n in name_ranges if a <= left < b]
-                if len(name) > 1:
-                    raise ValueError("曾用名区间重叠")
+                name, retiring = next(((n, flag) for a, b, n, flag in name_ranges if a <= left < b),
+                                      (None, False))
                 prior = bisect_right(trading, left) - 1
                 state = None
                 active = item.get("listed_date") and left >= item["listed_date"] and (not until or left < until)
@@ -348,8 +383,8 @@ class FTShare:
                         state = "normal"  # 成功拉完整当日名单且在上市区间，才认定正常。
                 if state is not None or name:
                     raw.append(dict(security_id=item["security_id"], effective_date=left, valid_to=right,
-                                    risk_status=state, name=name[0] if name else None, source="ftshare"))
-            result.extend(intervals(raw, ("risk_status", "name")))
+                                    risk_status=state, name=name, is_delisting=retiring and active, source="ftshare"))
+            result.extend(intervals(raw, ("risk_status", "name", "is_delisting")))
         return result
 
     def daily(self, dataset, metadata, d):
