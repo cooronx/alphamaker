@@ -11,7 +11,7 @@ from qdata.common import day, integer, millis, number, security
 from qdata.ftshare_source import FTShare
 from qdata.hithink_source import HiThink
 from qdata.store import initialize, write_batch
-from qdata.sync import batches, check_indices, sync
+from qdata.sync import batches, check_indices, save, sync
 
 
 def rejects(call):
@@ -139,7 +139,14 @@ def check_sync():
         assert db.execute("SELECT count(*) FROM daily_bar WHERE source='ftshare'").fetchone() == (3,)
 
         ft_client.fetch.return_value = ([primary], [])
-        sync(db, "bars", ["000001.SZ"], "stock", d, last)
+        try:
+            sync(db, "bars", ["000001.SZ"], "stock", d, last)
+        except RuntimeError as exc:
+            assert "共 2 项" in str(exc)
+        else:
+            raise AssertionError("部分缺日必须报告")
+        rejects(lambda: save(db, "industry", [], [], [], "stock", start, end))
+        rejects(lambda: save(db, "industry", rows, [], [], "stock", start, end - timedelta(days=2)))
         assert ths.return_value.batch.call_count == 1
 
         assert sync(db, "industry", ["000001.XSHE"], "stock", start, end)["written"] == 2

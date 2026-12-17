@@ -42,6 +42,8 @@ def download_all(db, start, end, cache=None, report=print):
         if not stocks:
             raise ValueError("请求区间内证券列表为空，不能继续全表同步")
         for kind, rows in (("stock", stocks), ("index", indices)):
+            if not rows:
+                continue
             counts = save(db, "security", rows, [], [], kind, start, end)
             totals["security"] += counts["fetched"]
         symbols = [r["symbol"] for r in stocks]
@@ -97,8 +99,6 @@ def download_all(db, start, end, cache=None, report=print):
         def industry():
             rows, _ = ak.fetch("industry", symbols, "stock", start, end,
                                cache=cache or DATA_DIR / "qdata-cache")
-            if not rows:
-                raise ValueError("行业历史为空，不能确认历史覆盖")
             return save(db, "industry", rows, [], symbols, "stock", start, end)
         run("申万行业历史 / AKShare", "industry", industry)
 
