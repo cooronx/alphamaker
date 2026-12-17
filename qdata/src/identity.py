@@ -40,13 +40,12 @@ def apply_changes(db, changes):
         raise ValueError("沪深换码时间线为空")
     db.execute("BEGIN")
     try:
-        for periods in groups:
-            _merge(db, periods)
+        written = sum(_merge(db, periods) for periods in groups)
         db.execute("COMMIT")
     except BaseException:
         db.execute("ROLLBACK")
         raise
-    return dict(fetched=len(changes), written=len(changes))
+    return dict(fetched=len(changes), written=written)
 
 
 def _merge(db, periods):
@@ -71,7 +70,7 @@ def _merge(db, periods):
             actual = db.execute("""SELECT symbol,valid_from,valid_to,first_trade_date,last_trade_date
                                    FROM security_symbol_history WHERE security_id=? ORDER BY valid_from""", [sid]).fetchall()
             if actual == periods:
-                return
+                return 0
         for other in ids[1:]:
             for table in ("daily_bar", "daily_suspension", "daily_market_cap", "adjustment_factor",
                           "security_status", "industry_membership"):
@@ -97,6 +96,7 @@ def _merge(db, periods):
     db.executemany("""INSERT INTO security_symbol_history
         (security_id,instrument_type,symbol,valid_from,valid_to,first_trade_date,last_trade_date,source)
         VALUES (?,'stock',?,?,?,?,?,'ftshare_timeline')""", [(sid,*p) for p in periods])
+    return len(periods) - 1
 
 
 def aliases(db):

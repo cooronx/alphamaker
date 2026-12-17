@@ -403,12 +403,27 @@ def check_code_switch():
         later = dict(old=event["new"], new="302133.XSHE", start=after, switch=date(2026,1,1),
                      last_trade=None, first_trade=None)
         apply_changes(db, [later, event])
-        apply_changes(db, [event, later])
+        assert apply_changes(db, [event, later])["written"] == 0
         assert db.execute("SELECT security_id,symbol FROM security").fetchall() == [(sid, later["new"])]
         rejects(lambda: apply_changes(db, [event, later, event]))
         rejects(lambda: apply_changes(db, [event]))
         assert db.execute("SELECT count(*) FROM security_symbol_history").fetchone() == (3,)
         assert db.execute("SELECT DISTINCT security_id FROM daily_bar").fetchall() == [(sid,)]
+    # 历史库曾将两个代码分别建档，同一天存在两份事实时不能自动挑一份。
+    with duckdb.connect(":memory:") as db:
+        initialize(db)
+        items = [security(symbol, source="ftshare") for symbol in symbols]
+        write_batch(db, "security", items)
+        write_batch(db, "factors", [
+            dict(security_id=item["security_id"], ex_date=before, cumulative_factor=i, source="ftshare")
+            for i, item in enumerate(items, 1)])
+        rejects(lambda: apply_changes(db, [event]))
+        assert db.execute("SELECT count(*) FROM security").fetchone() == (2,)
+        assert db.execute("SELECT count(DISTINCT security_id) FROM adjustment_factor").fetchone() == (2,)
+        db.execute("UPDATE adjustment_factor SET ex_date=? WHERE cumulative_factor=2", [after])
+        assert apply_changes(db, [event])["written"] == 1
+        assert db.execute("SELECT count(*), count(DISTINCT security_id) FROM adjustment_factor").fetchone() == (2, 1)
+
 
 
 def check_ftshare_batches():
