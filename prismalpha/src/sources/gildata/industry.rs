@@ -4,7 +4,10 @@ use mysql::{params, prelude::Queryable};
 
 use crate::domain::{IndustryMembership, IndustryScheme, InstrumentType, SecurityId};
 
-use super::{market::from_juyuan, universe::STOCK_UNIVERSE_FILTER};
+use super::{
+    market::from_juyuan,
+    universe::{STOCK_CATEGORY, STOCK_UNIVERSE_FILTER},
+};
 
 const SQL: &str = r#"
 SELECT sm.SecuCode, sm.SecuMarket,
@@ -51,7 +54,7 @@ SELECT sm.SecuCode, sm.SecuMarket,
        DATE(k.CancelDate), k.ID
 FROM secumain sm
 JOIN lc_stibexgindustry k ON k.CompanyCode = sm.CompanyCode
-WHERE sm.SecuCategory = 1 AND sm.SecuMarket = 83 AND sm.ListedSector = 7
+WHERE {stock_category} AND sm.SecuMarket = 83 AND sm.ListedSector = 7
   AND k.Standard = 38
   AND k.EffectiveDate < DATE_ADD(:end, INTERVAL 1 DAY)
   AND k.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
@@ -81,7 +84,9 @@ pub fn query_stock_industries(
     conn: &mut impl Queryable,
     date: NaiveDate,
 ) -> Result<Vec<IndustryMembership>> {
-    let sql = SQL.replace("{stock_universe}", STOCK_UNIVERSE_FILTER);
+    let sql = SQL
+        .replace("{stock_universe}", STOCK_UNIVERSE_FILTER)
+        .replace("{stock_category}", STOCK_CATEGORY);
     conn.exec_iter(sql, params! { "date" => date })
         .context("failed to query stock industries")?
         .map(|row| {
@@ -117,7 +122,8 @@ pub fn query_stock_industry_history(
     end: NaiveDate,
 ) -> Result<Vec<IndustryMembership>> {
     let sentinel = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-    conn.exec_iter(HISTORY_SQL, params! { "end" => end })
+    let sql = HISTORY_SQL.replace("{stock_category}", STOCK_CATEGORY);
+    conn.exec_iter(sql, params! { "end" => end })
         .context("failed to query stock industry history")?
         .map(|row| {
             let (
@@ -189,6 +195,10 @@ mod tests {
         ] {
             let date = NaiveDate::from_ymd_opt(date.0, date.1, date.2).unwrap();
             let rows = query_stock_industries(&mut conn, date)?;
+            assert!(
+                rows.iter()
+                    .any(|r| r.security.code == "689009" && r.level2.as_deref() == Some("280400"))
+            );
             let ordinary = rows
                 .iter()
                 .find(|r| r.security.code == "601899" && r.security.market == Market::Shanghai)

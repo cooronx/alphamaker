@@ -4,7 +4,7 @@ use mysql::{params, prelude::Queryable};
 
 use crate::domain::{AdjustmentEvent, InstrumentType, SecurityId};
 
-use super::market::from_juyuan;
+use super::{market::from_juyuan, universe::STOCK_CATEGORY};
 
 const SQL: &str = r#"
 SELECT sm.SecuCode AS symbol_id, sm.SecuMarket AS market,
@@ -18,7 +18,7 @@ UNION ALL
 SELECT sm.SecuCode, sm.SecuMarket, DATE(a.ExDiviDate), a.RatioAdjustingFactor
 FROM lc_stibadjustingfactor a
 JOIN secumain sm ON sm.InnerCode = a.InnerCode
-WHERE sm.SecuCategory = 1 AND sm.SecuMarket = 83 AND sm.ListedSector = 7
+WHERE {stock_category} AND sm.SecuMarket = 83 AND sm.ListedSector = 7
   AND a.ExDiviDate < DATE_ADD(:end, INTERVAL 1 DAY)
 ORDER BY event_date, symbol_id, market
 "#;
@@ -34,7 +34,8 @@ pub fn query_adjusting_factors(
     conn: &mut impl Queryable,
     end: NaiveDate,
 ) -> Result<Vec<AdjustmentEvent>> {
-    conn.exec_iter(SQL, params! { "end" => end })
+    let sql = SQL.replace("{stock_category}", STOCK_CATEGORY);
+    conn.exec_iter(sql, params! { "end" => end })
         .context("failed to query adjusting factors")?
         .map(|row| {
             let (symbol_id, market, date, factor): (String, i32, NaiveDate, f64) =
@@ -102,6 +103,7 @@ mod tests {
             );
             assert!(rows.iter().any(|r| r.security.code == "688001"
                 && r.security.market == crate::domain::Market::Shanghai));
+            assert!(rows.iter().any(|r| r.security.code == "689009"));
             let star_event = rows.iter().find(|r| {
                 r.security.code == "688001"
                     && r.security.market == crate::domain::Market::Shanghai

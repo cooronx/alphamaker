@@ -1,6 +1,11 @@
+// 科创板已上市存托凭证在聚源属于 41，排除未上市的占位代码。
+pub(super) const STOCK_CATEGORY: &str = r#"(sm.SecuCategory = 1 OR
+    (sm.SecuCategory = 41 AND sm.SecuMarket = 83 AND sm.ListedSector = 7
+     AND sm.ListedDate IS NOT NULL))"#;
+
 // 共用同一历史股票池；SQL 中证券主表的别名固定为 sm，日期参数为 :date。
 pub(super) const STOCK_UNIVERSE_FILTER: &str = r#"
-sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90, 18)
+{stock_category} AND sm.SecuMarket IN (83, 90, 18)
   AND sm.ListedSector IN (1, 6, 7, 8)
   AND sm.ListedDate < DATE_ADD(:date, INTERVAL 1 DAY)
   AND (CASE WHEN sm.ListedSector = 7 THEN (

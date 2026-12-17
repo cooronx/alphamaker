@@ -6,7 +6,7 @@ use mysql::{params, prelude::Queryable};
 
 use super::{
     market::{from_juyuan, to_juyuan},
-    universe::STOCK_UNIVERSE_FILTER,
+    universe::{STOCK_CATEGORY, STOCK_UNIVERSE_FILTER},
 };
 use crate::domain::{InstrumentType, Market, SecurityId, StEvent, StockRisk};
 
@@ -57,6 +57,7 @@ pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<V
         .collect();
     let sql = STOCK_RISKS_SQL
         .replace("{stock_universe}", STOCK_UNIVERSE_FILTER)
+        .replace("{stock_category}", STOCK_CATEGORY)
         .replace("{st_flags}", ST_FLAGS);
     let rows: Vec<StockRisk> = conn
         .exec_iter(sql, params! { "date" => date })
@@ -136,11 +137,11 @@ fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Ve
                         n.NoticeType, n.Content, n.ID
                  FROM lc_stibspecialnotice n
                  JOIN secumain sm ON sm.InnerCode = n.InnerCode
-                 WHERE sm.SecuCategory = 1 AND sm.SecuMarket = 83 AND sm.ListedSector = 7
+                 WHERE {stock_category} AND sm.SecuMarket = 83 AND sm.ListedSector = 7
                    AND n.NoticeType IN (101011, 101319, 101320, 101327, 101328)
                    AND (n.NoticeStartDate IS NULL OR n.NoticeStartDate < DATE_ADD(:end, INTERVAL 1 DAY))
                    AND (n.InfoPublDate IS NULL OR n.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY))
-                 ORDER BY sm.SecuCode, DATE(n.NoticeStartDate), n.InfoPublDate, n.ID"#;
+                 ORDER BY sm.SecuCode, DATE(n.NoticeStartDate), n.InfoPublDate, n.ID"#.replace("{stock_category}", STOCK_CATEGORY);
     let mut events = Vec::new();
     for row in conn
         .exec_iter(sql, params! { "end" => end })
@@ -190,7 +191,7 @@ pub fn query_stock_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Resu
                   DATE(st.InfoPublDate), {ST_FLAGS}
            FROM lc_specialtrade st
            JOIN secumain sm ON sm.InnerCode = st.InnerCode
-           WHERE sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90)
+           WHERE {STOCK_CATEGORY} AND sm.SecuMarket IN (83, 90)
              AND st.SpecialTradeTime < DATE_ADD(:end, INTERVAL 1 DAY)
              AND st.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
            ORDER BY sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime), st.InfoPublDate, st.ID"#

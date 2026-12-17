@@ -4,7 +4,7 @@ use mysql::{params, prelude::Queryable};
 
 use crate::domain::{InstrumentType, MarketCap, SecurityId};
 
-use super::market::from_juyuan;
+use super::{market::from_juyuan, universe::STOCK_CATEGORY};
 
 const SQL: &str = r#"
 SELECT sm.SecuCode AS symbol_id, sm.SecuMarket AS market,
@@ -22,8 +22,7 @@ SELECT sm.SecuCode, sm.SecuMarket, DATE(m.TradingDay), m.TotalMV
 FROM lc_stibperformance m
 STRAIGHT_JOIN secumain sm ON m.InnerCode = sm.InnerCode
 WHERE m.InnerCode IN ({inner_codes})
-  AND sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90, 18)
-  AND sm.ListedSector = 7
+  AND {stock_category} AND sm.SecuMarket = 83 AND sm.ListedSector = 7
   AND sm.ListedDate < DATE_ADD(m.TradingDay, INTERVAL 1 DAY)
   AND m.TradingDay >= :start AND m.TradingDay < DATE_ADD(:end, INTERVAL 1 DAY)
   AND m.TotalMV IS NOT NULL
@@ -44,11 +43,11 @@ pub fn query_stock_market_caps(
     // MySQL 5.6 直接关联时只用 InnerCode 索引前缀，扫描每只股票的全部历史。
     // 先取得整数编码，让市值表按 (InnerCode, TradingDay) 做范围扫描。
     let inner_codes: Vec<i32> = conn
-        .query(
-            "SELECT InnerCode FROM secumain
-         WHERE SecuCategory = 1 AND SecuMarket IN (83, 90, 18)
-           AND ListedSector IN (1, 6, 7, 8)",
-        )
+        .query(format!(
+            "SELECT InnerCode FROM secumain sm
+         WHERE {STOCK_CATEGORY} AND SecuMarket IN (83, 90, 18)
+           AND ListedSector IN (1, 6, 7, 8)"
+        ))
         .context("failed to query stock inner codes")?;
     if inner_codes.is_empty() {
         return Ok(Vec::new());
@@ -58,7 +57,9 @@ pub fn query_stock_market_caps(
         .map(i32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let sql = SQL.replace("{inner_codes}", &inner_codes);
+    let sql = SQL
+        .replace("{inner_codes}", &inner_codes)
+        .replace("{stock_category}", STOCK_CATEGORY);
     let mut market_caps = Vec::new();
     for (chunk_start, chunk_end) in yearly_chunks(start, end) {
         let rows = conn
@@ -158,6 +159,7 @@ mod tests {
                 .unwrap();
             assert!((row.total - expected).abs() < 0.01);
         }
+        assert!(rows.iter().any(|r| r.security.code == "689009"));
         assert!(rows.iter().any(|r| r.security.market == Market::Beijing));
         assert!(rows.iter().any(|r| r.date == end));
         assert!(rows.iter().all(|r| r.date >= start && r.date <= end));
