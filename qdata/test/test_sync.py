@@ -10,6 +10,7 @@ from qdata.akshare_source import AKShare, industry_rows
 from qdata.common import day, integer, millis, number, security
 from qdata.ftshare_source import FTShare
 from qdata.hithink_source import HiThink
+from qdata.rules import ipo_no_limit
 from qdata.store import initialize, write_batch
 from qdata.sync import batches, check_indices, save, sync
 
@@ -265,7 +266,7 @@ def check_ipo_limits():
     source.client.stk_limit.return_value = [raw]
     rows = source.daily("limits", [stock], fifth)
     assert rows == [dict(security_id=stock["security_id"], trade_date=fifth, has_price_limit=False,
-                         limit_up=None, limit_down=None, price_limit_source="ftshare")]
+                         limit_up=None, limit_down=None, price_limit_source="derived:ftshare:ipo_first_five")]
     assert source.fetch("limits", [stock["symbol"]], "stock", fifth, fifth, metadata=[stock])[0] == rows
     source.client.trading_calendar.assert_called_once()
     source._open_days[date(2026, 9, 24)] = True
@@ -280,8 +281,8 @@ def check_ipo_limits():
     for board, first in [("main", date(2023, 4, 10)), ("chinext", date(2020, 8, 24)), ("star", date(2019, 7, 22))]:
         source._open_days[first] = True
         item = dict(board=board, listed_date=first)
-        assert source.ipo_no_limit(item, first)
-        assert not source.ipo_no_limit(item | dict(listed_date=first - timedelta(days=3)), first)
+        assert ipo_no_limit(item, first, source.is_open)
+        assert not ipo_no_limit(item | dict(listed_date=first - timedelta(days=3)), first, source.is_open)
 
 
 def check_delisting():
@@ -314,6 +315,11 @@ def check_delisting():
             source.client.stk_limit.return_value = [raw | dict(trade_date=first, up_limit=None, down_limit=None)]
             unlimited = source.fetch("limits", [item["symbol"]], "stock", first, first, metadata=[item])[0]
             assert unlimited[0]["has_price_limit"] is False and unlimited[0]["pre_close"] == 10
+            assert unlimited[0]["price_limit_source"] == "derived:ftshare:delisting_first_day"
+            write_batch(db, "bars", [source.bar_row(candle, item)], [item])
+            write_batch(db, "limits", unlimited)
+            assert db.execute("SELECT price_limit_source FROM daily_bar WHERE security_id=?",
+                              [item["security_id"]]).fetchone() == ("derived:ftshare:delisting_first_day",)
             states = source.status([item], first, second, trading=[first, second])
             assert states[0]["risk_status"] == "normal" and states[0]["is_delisting"] is True
             unknown = source.status([item | dict(listed_date=None)], first, first, trading=[first])

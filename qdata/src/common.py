@@ -1,8 +1,6 @@
 """内部记录使用数据库列名及 Python date / Decimal，不泄漏 SDK 数据帧。"""
 
-import csv
 import re
-from importlib.resources import files
 from collections.abc import Iterator
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -67,30 +65,6 @@ def security(symbol: str, kind: str = "stock", source: str | None = None) -> dic
     if source:
         result.update(source=source, source_codes={source: {"symbol": str(symbol), "company_code": None}})
     return result
-
-
-# 换码不等于退市。代码有效期与公司上市期分别记录，统一取交集。
-HISTORICAL = {}
-VALID_FROM = {}
-VALID_TO = {}
-with files("qdata").joinpath("code_changes.csv").open(encoding="utf-8") as changes:
-    for change in csv.DictReader(changes):
-        old = security(change["old_symbol"], source="manual")
-        new = security(change["new_symbol"])
-        old.update(listed_date=day(change["listed_date"]), board=change["board"])
-        HISTORICAL[old["symbol"]] = (new["symbol"], old)
-        VALID_FROM[new["security_id"]] = VALID_TO[old["security_id"]] = date.fromisoformat(change["effective_date"])
-
-
-def lifetime(item):
-    sid = item["security_id"]
-    return (max(item.get("listed_date") or date.min, VALID_FROM.get(sid, date.min)),
-            min(item.get("delisted_date") or date.max, VALID_TO.get(sid, date.max)))
-
-
-def active(item, start, end):
-    left, right = lifetime(item)
-    return left <= end and start < right and left < right
 
 
 def days(start: date, end: date) -> Iterator[date]:

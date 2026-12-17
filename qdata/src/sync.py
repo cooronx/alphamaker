@@ -6,7 +6,8 @@ from datetime import date, timedelta
 from itertools import groupby
 
 from .akshare_source import AKShare
-from .common import HISTORICAL, active, security
+from .common import security
+from .rules import HISTORICAL, active
 from .ftshare_source import FTShare, FTShareRateLimit
 from .hithink_source import HiThink
 from .store import TABLES, write_batch

@@ -4,7 +4,8 @@ from contextlib import ExitStack
 from datetime import date
 
 from .akshare_source import AKShare
-from .common import DATA_DIR, active, windows
+from .common import DATA_DIR, windows
+from .rules import active
 from .ftshare_source import FTShare, FTShareRateLimit
 from .sync import index_bars, save, stock_day
 

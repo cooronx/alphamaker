@@ -7,7 +7,8 @@ from importlib.resources import files
 from io import BytesIO
 from pathlib import Path
 
-from .common import DATA_DIR, day, intervals, lifetime, security
+from .common import DATA_DIR, day, intervals, security
+from .rules import lifetime
 
 
 @contextmanager

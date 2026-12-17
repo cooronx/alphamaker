@@ -1,17 +1,12 @@
 """FTShare 格式只在此处出现，外部只接收内部记录。"""
 
 import re
-from copy import deepcopy
-from bisect import bisect_right
 from datetime import date, datetime, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
-from .common import HISTORICAL, ROOT, active, lifetime, day, days, integer, intervals, millis, number, security
-
-
-# 各板块首批注册制新股的上市日。
-IPO_START = {"star": date(2019, 7, 22), "chinext": date(2020, 8, 24), "main": date(2023, 4, 10)}
+from .common import ROOT, day, days, integer, millis, number, security
+from .rules import active, include_historical, lifetime, status_rows, unlimited_source
 
 
 class FTShareRateLimit(RuntimeError):
@@ -104,13 +99,9 @@ class FTShare:
                 if codes:
                     item["source_codes"]["ftshare"]["company_code"] = codes.pop()
             rows.append(item)
-        returned = {r["symbol"] for r in rows}
         if kind == "stock":
-            for symbol, (successor, item) in HISTORICAL.items():
-                if symbol not in returned and (symbol in symbols or (not symbols and successor in returned)):
-                    rows.append(deepcopy(item))
-                    returned.add(symbol)
-        if symbols and set(symbols) != returned:
+            include_historical(rows, symbols)
+        if symbols and set(symbols) != {r["symbol"] for r in rows}:
             raise ValueError("部分证券未返回基础信息，已停止整批同步")
         return rows
 
@@ -127,25 +118,10 @@ class FTShare:
         return [dict(market=m, calendar_date=d, is_open=d in trading, source="ftshare")
                 for m in ("XSHG", "XSHE") for d in days(start, end)]
 
-    def ipo_no_limit(self, item, d):
-        listed = item.get("listed_date")
-        first = IPO_START.get(item.get("board"))
-        if not d or not listed or not first or not first <= listed <= d:
-            return False
-        # 全量下载复用交易日历；增量同步可能从上市第二天开始，向前补查。
-        count = 0
-        current = d
-        while current >= listed:
-            if current not in self._open_days:
-                self.calendar(max(listed, current - timedelta(days=30)), current)
-            if self._open_days[current]:
-                count += 1
-                if count > 5:
-                    return False
-            elif current in (listed, d):
-                return False
-            current -= timedelta(days=1)
-        return True
+    def is_open(self, d, earliest):
+        if d not in self._open_days:
+            self.calendar(max(earliest, d - timedelta(days=30)), d)
+        return self._open_days[d]
 
     def name_ranges(self, item):
         """使用历史简称的原始生效区间，不能用本次同步起点推断首日。"""
@@ -159,33 +135,12 @@ class FTShare:
                 left, right = day(r.get("start_date")), day(r.get("end_date"))
                 if left:
                     name = r["name"].strip()
-                    retiring = name.startswith("退市") or name.endswith("退")
-                    ranges.append((left, right + timedelta(days=1) if right else date.max, name, retiring))
+                    ranges.append((left, right + timedelta(days=1) if right else date.max, name))
             ranges.sort()
             if any(a[1] > b[0] for a, b in zip(ranges, ranges[1:])):
                 raise ValueError("曾用名区间重叠")
             self._names[sid] = ranges
         return self._names[sid]
-
-    def delisting_first_day(self, item, d):
-        start = None
-        for left, right, _, retiring in reversed(self.name_ranges(item)):
-            if left > d:
-                continue
-            if not retiring or (right <= d and right != start):
-                break
-            start = left
-        if start is None:
-            return False
-        # 增量下载可能从整理期中间开始，回看至上一交易日即可。
-        current = d
-        while current >= start:
-            if current not in self._open_days:
-                self.calendar(max(start, current - timedelta(days=30)), current)
-            if self._open_days[current] != (current == d):
-                return False
-            current -= timedelta(days=1)
-        return True
 
     def limit_row(self, item, raw):
         d = day(raw["trade_date"])
@@ -195,13 +150,13 @@ class FTShare:
             row["pre_close"] = pre_close
         up, down = number(raw.get("up_limit")), number(raw.get("down_limit"))
         both_null = raw.get("up_limit", False) is None and raw.get("down_limit", False) is None
-        if both_null and self.delisting_first_day(item, d):
-            return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
         if up is not None and down is not None:
             return dict(row, has_price_limit=True, limit_up=up, limit_down=down)
         # 只接受接口明确返回的双 null，不能把单边缺价或异常占位符当作无限价。
-        if both_null and self.ipo_no_limit(item, d):
-            return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
+        if both_null:
+            source = unlimited_source(item, d, self.name_ranges(item), self.is_open)
+            if source:
+                return dict(row, has_price_limit=False, limit_up=None, limit_down=None, price_limit_source=source)
         # 参考价可独立有效，不推断涨跌停状态。
         if "pre_close" in row:
             return dict(row, has_price_limit=None, limit_up=None, limit_down=None)
@@ -345,43 +300,21 @@ class FTShare:
             risks = self.rows("risk_warning_stocks", True, date=d.strftime("%Y%m%d"))
             if not risks:
                 raise ValueError(f"{d} 风险名单为空，无法区分无风险股与历史覆盖缺失")
+            seen = {}
             risk_by_day[d] = {}
             for risk in risks:
                 code = risk["stock_code"]
                 if not isinstance(code, str) or len(code) != 6 or not code.isascii() or not code.isdigit():
                     raise ValueError("风险名单的股票代码格式变化")
-                if code in risk_by_day[d] and risk_by_day[d][code] != risk:
+                state = {"ST": "st", "*ST": "star_st"}.get(risk["risk_type"])
+                if state is None:
+                    raise ValueError(f"未知风险类型：{risk['risk_type']}")
+                if code in seen and seen[code] != risk:
                     raise ValueError("风险名单含冲突的证券记录")
-                risk_by_day[d][code] = risk
-        result = []
-        for item in metadata:
-            name_ranges = self.name_ranges(item)
-            first, until = lifetime(item)
-            boundaries = sorted({start, end + timedelta(days=1)} | {d for d in trading if d >= start}
-                                | {d for a, b, _, _ in name_ranges for d in (a, b) if start <= d <= end}
-                                | {d for d in (first, until) if d and start <= d <= end})
-            raw = []
-            for left, right in zip(boundaries, boundaries[1:]):
-                if not first <= left < until:
-                    continue
-                name, retiring = next(((n, flag) for a, b, n, flag in name_ranges if a <= left < b),
-                                      (None, False))
-                prior = bisect_right(trading, left) - 1
-                state = None
-                if prior >= 0 and trading[prior] >= first and item.get("listed_date"):
-                    risk = risk_by_day[trading[prior]].get(item["code"])
-                    if risk:
-                        state = {"ST": "st", "*ST": "star_st"}.get(risk["risk_type"])
-                        if state is None:
-                            raise ValueError(f"未知风险类型：{risk['risk_type']}")
-                    else:
-                        state = "normal"  # 成功拉完整当日名单且在上市区间，才认定正常。
-                if state is not None or name:
-                    raw.append(dict(security_id=item["security_id"], effective_date=left, valid_to=right,
-                                    risk_status=state, name=name, source="ftshare",
-                                    is_delisting=retiring))
-            result.extend(intervals(raw, ("risk_status", "name", "is_delisting")))
-        return result
+                seen[code] = risk
+                risk_by_day[d][code] = state
+        return [row for item in metadata for row in status_rows(
+            item, start, end, trading, risk_by_day, self.name_ranges(item), "ftshare")]
 
     def daily(self, dataset, metadata, d):
         """全市场单日批量接口；不逐股重复请求整段历史。"""

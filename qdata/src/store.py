@@ -4,6 +4,7 @@ from importlib.resources import files
 from typing import Any
 
 from .common import intervals
+from .rules import DELISTING_LIMIT, IPO_LIMIT
 
 
 TABLES = {
@@ -97,6 +98,8 @@ def write_batch(db, dataset, rows, securities=()):
         if dataset != "security":
             for row in rows:
                 expected = sources_for(dataset, row.get("security_id", "").partition(":")[0])
+                if dataset == "limits" and row.get("has_price_limit") is False:
+                    expected = (*expected, IPO_LIMIT, DELISTING_LIMIT)
                 if row.get(source_field) not in expected:
                     raise ValueError(f"{dataset} 来源必须为 {' / '.join(expected)}")
         if dataset == "security":
