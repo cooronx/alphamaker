@@ -229,6 +229,37 @@ def check_hithink():
     print("通过：同花顺分批、股票不复权、指数代码和日期校验、Parquet 筛选及缺失日")
 
 
+def check_ipo_limits():
+    source = FTShare.__new__(FTShare)
+    source.client = Mock()
+    source._open_days = {}
+    stock = security("601091.SH") | dict(board="main", listed_date=date(2026, 9, 17))
+    fifth = date(2026, 9, 23)
+    source.client.trading_calendar.return_value = {"data": dict(
+        market="cn", start_date=20260917, end_date=20260923,
+        trade_dates=[20260917, 20260918, 20260921, 20260922, 20260923])}
+    raw = dict(symbol="601091.SH", trade_date=20260923, up_limit=None, down_limit=None)
+    source.client.stk_limit.return_value = [raw]
+    rows = source.daily("limits", [stock], fifth)
+    assert rows == [dict(security_id=stock["security_id"], trade_date=fifth, has_price_limit=False,
+                         limit_up=None, limit_down=None, price_limit_source="ftshare")]
+    assert source.fetch("limits", [stock["symbol"]], "stock", fifth, fifth, metadata=[stock])[0] == rows
+    source.client.trading_calendar.assert_called_once()
+    source._open_days[date(2026, 9, 24)] = True
+    assert source.limit_row(stock, raw | dict(trade_date=20260924)) is None
+    assert source.limit_row(stock, raw | dict(trade_date=20260919)) is None
+    assert source.limit_row(stock, raw | dict(up_limit="33")) is None
+    assert source.limit_row(stock, {"trade_date": fifth}) is None
+    assert source.limit_row(stock, raw | dict(up_limit="33", down_limit="27"))["has_price_limit"]
+    assert source.limit_row(stock | dict(board=None), raw) is None
+    assert source.limit_row(stock | dict(listed_date=None), raw) is None
+    for board, first in [("main", date(2023, 4, 10)), ("chinext", date(2020, 8, 24)), ("star", date(2019, 7, 22))]:
+        source._open_days[first] = True
+        item = dict(board=board, listed_date=first)
+        assert source.ipo_no_limit(item, first)
+        assert not source.ipo_no_limit(item | dict(listed_date=first - timedelta(days=3)), first)
+
+
 def check_ftshare_batches():
     """批量日线及因子使用真实字段，保留累计尺度并拒绝错误日期／空值。"""
     source = FTShare.__new__(FTShare)
@@ -353,6 +384,7 @@ def check_ftshare_rate_limit():
 
 if __name__ == "__main__":
     check_hithink()
+    check_ipo_limits()
     check_ftshare_batches()
     check_ftshare_env()
     check_ftshare_rate_limit()

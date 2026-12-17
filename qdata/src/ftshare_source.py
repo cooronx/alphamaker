@@ -9,6 +9,10 @@ from zoneinfo import ZoneInfo
 from .common import ROOT, day, days, integer, intervals, millis, number, security
 
 
+# 各板块首批注册制新股的上市日。
+IPO_START = {"star": date(2019, 7, 22), "chinext": date(2020, 8, 24), "main": date(2023, 4, 10)}
+
+
 class FTShareRateLimit(RuntimeError):
     """上游限额使继续请求无效，终止本轮同步。"""
 
@@ -24,6 +28,7 @@ class FTShare:
         load_dotenv(ROOT / ".env", override=False)
         self.client = ftshare.market_api(timeout=30)
         self._names = {}
+        self._open_days = {}
         self.client.session.mount("https://", HTTPAdapter(max_retries=Retry(
             total=2, backoff_factor=1, backoff_max=10,
             status_forcelist=(500, 502, 503, 504), allowed_methods=("GET",),
@@ -111,8 +116,43 @@ class FTShare:
         trading = {day(d) for d in data["trade_dates"]}
         if any(d is None or d < start or d > end for d in trading):
             raise ValueError("交易日历含无效日期")
+        self._open_days.update((d, d in trading) for d in days(start, end))
         return [dict(market=m, calendar_date=d, is_open=d in trading, source="ftshare")
                 for m in ("XSHG", "XSHE") for d in days(start, end)]
+
+    def ipo_no_limit(self, item, d):
+        listed = item.get("listed_date")
+        first = IPO_START.get(item.get("board"))
+        if not d or not listed or not first or not first <= listed <= d:
+            return False
+        # 全量下载复用交易日历；增量同步可能从上市第二天开始，向前补查。
+        count = 0
+        current = d
+        while current >= listed:
+            if current not in self._open_days:
+                self.calendar(max(listed, current - timedelta(days=30)), current)
+            if self._open_days[current]:
+                count += 1
+                if count > 5:
+                    return False
+            elif current in (listed, d):
+                return False
+            current -= timedelta(days=1)
+        return True
+
+    def limit_row(self, item, raw):
+        d = day(raw["trade_date"])
+        if "up_limit" not in raw or "down_limit" not in raw:
+            return None
+        up, down = number(raw["up_limit"]), number(raw["down_limit"])
+        # 只接受接口明确返回的双 null，不能把单边缺价或异常占位符当作无限价。
+        if raw["up_limit"] is None and raw["down_limit"] is None:
+            if not self.ipo_no_limit(item, d):
+                return None
+        elif up is None or down is None:
+            return None
+        return dict(security_id=item["security_id"], trade_date=d, has_price_limit=up is not None,
+                    limit_up=up, limit_down=down, price_limit_source="ftshare")
 
     def fetch(self, dataset, symbols, kind, start, end, **options):
         if dataset not in self.datasets:
@@ -171,10 +211,8 @@ class FTShare:
                                    end_date=end.strftime("%Y%m%d"), instrument_type="stock"):
                     if security(r.get("symbol") or r["ts_code"])["security_id"] != sid:
                         raise ValueError("限价接口返回错误证券")
-                    up, down = number(r.get("up_limit")), number(r.get("down_limit"))
-                    if up is not None and down is not None:
-                        result.append(dict(security_id=sid, trade_date=day(r["trade_date"]), has_price_limit=True,
-                                           limit_up=up, limit_down=down, price_limit_source="ftshare"))
+                    if row := self.limit_row(item, r):
+                        result.append(row)
             elif dataset == "market_cap":
                 for r in self.rows("eastmoney_stock_valuation", True, symbol=item["code"],
                                    start_date=start.strftime("%Y%m%d"), end_date=end.strftime("%Y%m%d")):
@@ -337,10 +375,8 @@ class FTShare:
                 item = by_code.get(full_code.split(".")[0])
                 if not item or item["security_id"] != sid:
                     continue
-                up, down = number(r.get("up_limit")), number(r.get("down_limit"))
-                if up is not None and down is not None:
-                    result.append(dict(security_id=sid, trade_date=day(r["trade_date"]), has_price_limit=True,
-                                       limit_up=up, limit_down=down, price_limit_source="ftshare"))
+                if row := self.limit_row(item, r):
+                    result.append(row)
         elif dataset == "market_cap":
             raw = self.rows("eastmoney_stock_valuation", True, trade_date=d.strftime("%Y%m%d"))
             for r in raw:
