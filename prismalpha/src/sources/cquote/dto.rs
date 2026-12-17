@@ -29,6 +29,11 @@ impl TryFrom<CquoteDailyBarRow> for DailyQuote {
             .with_context(|| format!("unknown CQuote market suffix: {}", row.market))?;
         let instrument_type = InstrumentType::try_from(row.instrument_type)
             .with_context(|| format!("unknown CQuote instrument type: {}", row.instrument_type))?;
+        // CQuote 用双零表示无涨跌幅限制。保留单侧零值和其他已给出的限价。
+        let (up, down) = match (row.limit_up, row.limit_down) {
+            (Some(0.0), Some(0.0)) => (None, None),
+            (up, down) => (up.and_then(finite), down.and_then(finite)),
+        };
         Ok(Self {
             security: SecurityId::new(row.symbol_id, market, instrument_type),
             date: row.date,
@@ -41,8 +46,8 @@ impl TryFrom<CquoteDailyBarRow> for DailyQuote {
             vwap: None,
             limits: TradingLimits {
                 unknown_price_limit: false,
-                up: row.limit_up.and_then(finite),
-                down: row.limit_down.and_then(finite),
+                up,
+                down,
                 suspended: None,
             },
         })
@@ -55,4 +60,38 @@ fn finite(value: f64) -> Option<f64> {
 
 fn positive(value: f64) -> Option<f64> {
     (value.is_finite() && value > 0.0).then_some(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_paired_zero_limits_mean_unrestricted() {
+        let row = CquoteDailyBarRow {
+            symbol_id: "301551".into(),
+            market: "XSHE".into(),
+            instrument_type: InstrumentType::Stock as u8,
+            date: NaiveDate::from_ymd_opt(2024, 9, 30).unwrap(),
+            open: 59.0,
+            high: 181.0,
+            low: 59.0,
+            close: 181.0,
+            volume: 100.0,
+            amount: 10000.0,
+            limit_up: Some(0.0),
+            limit_down: Some(0.0),
+        };
+        let quote = DailyQuote::try_from(row.clone()).unwrap();
+        assert_eq!(quote.limits, TradingLimits::default());
+        for (up, down) in [(59.0, 48.0), (59.0, 0.0), (0.0, 48.0)] {
+            let quote = DailyQuote::try_from(CquoteDailyBarRow {
+                limit_up: Some(up),
+                limit_down: Some(down),
+                ..row.clone()
+            })
+            .unwrap();
+            assert_eq!((quote.limits.up, quote.limits.down), (Some(up), Some(down)));
+        }
+    }
 }

@@ -148,6 +148,17 @@ mod tests {
         assert_eq!(row.volume, Some(543028364.0));
         assert_eq!(row.amount, Some(6467438837.0));
 
+        // 无线传媒上市初期，CQuote 的涨跌停价均为 0。
+        let ipo = [SecurityId::new(
+            "301551",
+            Market::Shenzhen,
+            InstrumentType::Stock,
+        )];
+        let rows = query_stock_daily(&client, &ipo, start, start).await?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].open, Some(59.0));
+        assert_eq!(rows[0].limits, crate::domain::TradingLimits::default());
+
         let indexes = [
             SecurityId::new("000001", Market::Shanghai, InstrumentType::Index),
             SecurityId::new("000001", Market::Beijing, InstrumentType::Index),
