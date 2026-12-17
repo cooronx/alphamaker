@@ -6,15 +6,17 @@ use crate::domain::{IndustryMembership, IndustryScheme, InstrumentType, Security
 
 use super::{
     market::from_juyuan,
-    universe::{STOCK_CATEGORY, STOCK_UNIVERSE_FILTER},
+    universe::{CODE_PERIODS, STOCK_CATEGORY, STOCK_UNIVERSE_FILTER},
 };
 
 const SQL: &str = r#"
-SELECT sm.SecuCode, sm.SecuMarket,
+SELECT COALESCE(c.SecuCode, sm.SecuCode), sm.SecuMarket,
        COALESCE(i.FirstIndustryCode, k.FirstIndustryCode),
        COALESCE(i.SecondIndustryCode, k.SecondIndustryCode),
        COALESCE(i.ThirdIndustryCode, k.ThirdIndustryCode)
 FROM secumain sm
+{code_periods}
+  AND c.BeginDate <= :date AND (c.StopDate IS NULL OR c.StopDate > :date)
 LEFT JOIN lc_exgindustry i ON sm.ListedSector <> 7 AND i.ID = (
     SELECT n.ID FROM lc_exgindustry n
     WHERE n.CompanyCode = sm.CompanyCode AND n.Standard = 38
@@ -32,19 +34,26 @@ WHERE {stock_universe}
   AND (i.ID IS NOT NULL OR k.ID IS NOT NULL)
   AND (i.CancelDate IS NULL OR i.CancelDate >= DATE_ADD(:date, INTERVAL 1 DAY))
   AND (k.CancelDate IS NULL OR k.CancelDate >= DATE_ADD(:date, INTERVAL 1 DAY))
-ORDER BY sm.SecuCode, sm.SecuMarket
+ORDER BY 1, 2
 "#;
 
 const HISTORY_SQL: &str = r#"
-SELECT sm.SecuCode AS symbol_id, sm.SecuMarket AS market,
-       DATE(i.InfoPublDate) AS effective_date,
+SELECT COALESCE(c.SecuCode, sm.SecuCode) AS symbol_id, sm.SecuMarket AS market,
+       DATE(GREATEST(i.InfoPublDate, COALESCE(c.BeginDate, i.InfoPublDate))) AS effective_date,
        DATE(i.InfoPublDate) AS published_date,
        i.FirstIndustryCode, i.SecondIndustryCode, i.ThirdIndustryCode,
-       DATE(i.CancelDate) AS cancel_date, i.ID AS record_id
+       DATE(CASE WHEN c.StopDate IS NOT NULL AND
+                      (i.CancelDate IS NULL OR i.CancelDate <= '1900-01-01' OR c.StopDate < i.CancelDate)
+                 THEN c.StopDate ELSE i.CancelDate END) AS cancel_date, i.ID AS record_id
 FROM secumain sm
 JOIN lc_exgindustry i ON i.CompanyCode = sm.CompanyCode
+{code_periods}
 WHERE sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90, 18)
   AND sm.ListedSector <> 7
+  AND (c.BeginDate IS NULL OR c.BeginDate <= :end)
+  AND (c.StopDate IS NULL OR c.StopDate > i.InfoPublDate)
+  AND (c.BeginDate IS NULL OR i.CancelDate IS NULL OR i.CancelDate <= '1900-01-01'
+       OR i.CancelDate > c.BeginDate)
   AND i.Standard = 38
   AND i.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
 UNION ALL
@@ -86,7 +95,8 @@ pub fn query_stock_industries(
 ) -> Result<Vec<IndustryMembership>> {
     let sql = SQL
         .replace("{stock_universe}", STOCK_UNIVERSE_FILTER)
-        .replace("{stock_category}", STOCK_CATEGORY);
+        .replace("{stock_category}", STOCK_CATEGORY)
+        .replace("{code_periods}", CODE_PERIODS);
     conn.exec_iter(sql, params! { "date" => date })
         .context("failed to query stock industries")?
         .map(|row| {
@@ -114,7 +124,7 @@ pub fn query_stock_industries(
 }
 
 /// 读取截至 end 的申万行业变更历史，按证券、生效日期排序。
-/// 每条记录描述从 `as_of` 起生效的行业归属；`valid_to` 为源数据的取消日。
+/// 每条记录描述从 `as_of` 起生效的行业归属；跨换码日的归属按正式代码有效期拆分。
 /// 普通股票以 InfoPublDate 作为生效日；科创板取 EffectiveDate 与 InfoPublDate
 /// 的较晚者，避免在公告前使用行业分类。
 pub fn query_stock_industry_history(
@@ -122,7 +132,9 @@ pub fn query_stock_industry_history(
     end: NaiveDate,
 ) -> Result<Vec<IndustryMembership>> {
     let sentinel = NaiveDate::from_ymd_opt(1900, 1, 1).unwrap();
-    let sql = HISTORY_SQL.replace("{stock_category}", STOCK_CATEGORY);
+    let sql = HISTORY_SQL
+        .replace("{stock_category}", STOCK_CATEGORY)
+        .replace("{code_periods}", CODE_PERIODS);
     conn.exec_iter(sql, params! { "end" => end })
         .context("failed to query stock industry history")?
         .map(|row| {
@@ -209,6 +221,30 @@ mod tests {
                 .unwrap();
             assert_eq!(ordinary.level3.as_deref(), Some(ordinary_code));
             assert_eq!(star.level3.as_deref(), Some(star_code));
+        }
+
+        let switch = NaiveDate::from_ymd_opt(2025, 2, 17).unwrap();
+        let history = query_stock_industry_history(&mut conn, switch)?;
+        for (date, expected, absent) in [
+            (
+                NaiveDate::from_ymd_opt(2025, 2, 14).unwrap(),
+                "300114",
+                "302132",
+            ),
+            (switch, "302132", "300114"),
+        ] {
+            let daily = query_stock_industries(&mut conn, date)?;
+            for rows in [&daily, &history] {
+                let active = |code: &str| {
+                    rows.iter()
+                        .rev()
+                        .find(|r| r.security.code == code && r.as_of <= date)
+                        .filter(|r| r.valid_to.is_none_or(|until| date < until))
+                };
+                assert_eq!(active(expected).unwrap().level2.as_deref(), Some("650500"));
+                assert!(active(absent).is_none());
+                assert_eq!(active("689009").unwrap().level2.as_deref(), Some("280400"));
+            }
         }
 
         // 科创板行业记录早于上市，不能提前把股票放进历史股票池。

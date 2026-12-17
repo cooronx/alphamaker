@@ -6,7 +6,7 @@ use mysql::{params, prelude::Queryable};
 
 use super::{
     market::{from_juyuan, to_juyuan},
-    universe::{STOCK_CATEGORY, STOCK_UNIVERSE_FILTER},
+    universe::{CODE_PERIODS, STOCK_CATEGORY, STOCK_UNIVERSE_FILTER},
 };
 use crate::domain::{InstrumentType, Market, SecurityId, StEvent, StockRisk};
 
@@ -21,7 +21,7 @@ const ST_FLAGS: &str = r#"
 "#;
 
 const STOCK_RISKS_SQL: &str = r#"
-SELECT sm.SecuCode AS symbol_id, sm.SecuMarket,
+SELECT COALESCE(c.SecuCode, sm.SecuCode) AS symbol_id, sm.SecuMarket,
        {st_flags},
        DATEDIFF(:date, sm.ListedDate) < 60 AS is_new,
        EXISTS (
@@ -32,6 +32,8 @@ SELECT sm.SecuCode AS symbol_id, sm.SecuMarket,
                   OR sr.ResumptionDate >= DATE_ADD(:date, INTERVAL 1 DAY))
        ) AS is_suspended
 FROM secumain sm
+{code_periods}
+  AND c.BeginDate <= :date AND (c.StopDate IS NULL OR c.StopDate > :date)
 LEFT JOIN lc_specialtrade st ON st.ID = (
     SELECT n.ID FROM lc_specialtrade n
     WHERE n.InnerCode = sm.InnerCode
@@ -40,7 +42,7 @@ LEFT JOIN lc_specialtrade st ON st.ID = (
     ORDER BY DATE(n.SpecialTradeTime) DESC, n.InfoPublDate DESC, n.ID DESC LIMIT 1
 )
 WHERE {stock_universe}
-ORDER BY sm.SecuCode, sm.SecuMarket
+ORDER BY 1, 2
 "#;
 
 pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<Vec<StockRisk>> {
@@ -58,6 +60,7 @@ pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<V
     let sql = STOCK_RISKS_SQL
         .replace("{stock_universe}", STOCK_UNIVERSE_FILTER)
         .replace("{stock_category}", STOCK_CATEGORY)
+        .replace("{code_periods}", CODE_PERIODS)
         .replace("{st_flags}", ST_FLAGS);
     let rows: Vec<StockRisk> = conn
         .exec_iter(sql, params! { "date" => date })
@@ -187,11 +190,14 @@ fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Ve
 /// 普通股票使用 lc_specialtrade；科创板补充 lc_stibspecialnotice 历史简称变更。
 pub fn query_stock_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Vec<StEvent>> {
     let sql = format!(
-        r#"SELECT sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime),
+        r#"SELECT COALESCE(c.SecuCode, sm.SecuCode), sm.SecuMarket, DATE(st.SpecialTradeTime),
                   DATE(st.InfoPublDate), {ST_FLAGS}
            FROM lc_specialtrade st
            JOIN secumain sm ON sm.InnerCode = st.InnerCode
-           WHERE {STOCK_CATEGORY} AND sm.SecuMarket IN (83, 90)
+           {CODE_PERIODS}
+           WHERE (c.BeginDate IS NULL OR c.BeginDate <= :end)
+             AND (c.StopDate IS NULL OR st.SpecialTradeTime < c.StopDate)
+             AND {STOCK_CATEGORY} AND sm.SecuMarket IN (83, 90)
              AND st.SpecialTradeTime < DATE_ADD(:end, INTERVAL 1 DAY)
              AND st.InfoPublDate < DATE_ADD(:end, INTERVAL 1 DAY)
            ORDER BY sm.SecuCode, sm.SecuMarket, DATE(st.SpecialTradeTime), st.InfoPublDate, st.ID"#

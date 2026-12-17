@@ -4,14 +4,20 @@ use mysql::{params, prelude::Queryable};
 
 use crate::domain::{AdjustmentEvent, InstrumentType, SecurityId};
 
-use super::{market::from_juyuan, universe::STOCK_CATEGORY};
+use super::{
+    market::from_juyuan,
+    universe::{CODE_PERIODS, STOCK_CATEGORY},
+};
 
 const SQL: &str = r#"
-SELECT sm.SecuCode AS symbol_id, sm.SecuMarket AS market,
+SELECT COALESCE(c.SecuCode, sm.SecuCode) AS symbol_id, sm.SecuMarket AS market,
        DATE(a.ExDiviDate) AS event_date, a.AdjustingFactor AS factor
 FROM qt_stockadjustfactor a
 JOIN secumain sm ON sm.InnerCode = a.InnerCode
-WHERE sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90)
+{code_periods}
+WHERE (c.BeginDate IS NULL OR c.BeginDate <= :end)
+  AND (c.StopDate IS NULL OR a.ExDiviDate < c.StopDate)
+  AND sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90)
   AND (sm.ListedSector IS NULL OR sm.ListedSector <> 7)
   AND a.ExDiviDate < DATE_ADD(:end, INTERVAL 1 DAY)
 UNION ALL
@@ -26,6 +32,7 @@ ORDER BY event_date, symbol_id, market
 /// 读取截至 end（含当天）的沪深 A 股历史复权因子，按日期、代码、市场排序。
 /// symbol_id 不含后缀；不筛当前上市状态，保留退市股票的历史记录。
 /// 返回除权除息事件，不展开为日频；与日线匹配时取不晚于行情日期的最近记录。
+/// 换码后沿用早期累计因子，旧代码只接收停用前的事件。
 /// 保留全部早期事件，避免遗漏回测起始日已生效的因子；没有记录的股票不返回。
 /// 普通股票使用 QT_StockAdjustFactor.AdjustingFactor；科创板使用
 /// LC_STIBAdjustingFactor.RatioAdjustingFactor（比例复权因子），不使用其精确复权因子。
@@ -34,7 +41,9 @@ pub fn query_adjusting_factors(
     conn: &mut impl Queryable,
     end: NaiveDate,
 ) -> Result<Vec<AdjustmentEvent>> {
-    let sql = SQL.replace("{stock_category}", STOCK_CATEGORY);
+    let sql = SQL
+        .replace("{stock_category}", STOCK_CATEGORY)
+        .replace("{code_periods}", CODE_PERIODS);
     conn.exec_iter(sql, params! { "end" => end })
         .context("failed to query adjusting factors")?
         .map(|row| {
@@ -104,6 +113,8 @@ mod tests {
             assert!(rows.iter().any(|r| r.security.code == "688001"
                 && r.security.market == crate::domain::Market::Shanghai));
             assert!(rows.iter().any(|r| r.security.code == "689009"));
+            assert!(rows.iter().any(|r| r.security.code == "300114"));
+            assert!(!rows.iter().any(|r| r.security.code == "302132"));
             let star_event = rows.iter().find(|r| {
                 r.security.code == "688001"
                     && r.security.market == crate::domain::Market::Shanghai

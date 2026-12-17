@@ -21,3 +21,12 @@ pub(super) const STOCK_UNIVERSE_FILTER: &str = r#"
       ORDER BY ls.ChangeDate DESC, ls.ID DESC LIMIT 1
   ) END) IN (1, 3, 6)
 "#;
+
+// CodeDefine=1 为正式交易代码。先缩小到股票代码表，避免按未建索引的 InnerCode 反复扫表。
+pub(super) const CODE_PERIODS: &str = r#"
+LEFT JOIN (
+    SELECT DISTINCT InnerCode, SecuCode, BeginDate, StopDate
+    FROM lc_codechange
+    WHERE CodeDefine = 1 AND SecuMarket IN (83, 90, 18)
+) c ON c.InnerCode = sm.InnerCode
+"#;

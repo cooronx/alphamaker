@@ -4,13 +4,18 @@ use mysql::{params, prelude::Queryable};
 
 use crate::domain::{InstrumentType, MarketCap, SecurityId};
 
-use super::{market::from_juyuan, universe::STOCK_CATEGORY};
+use super::{
+    market::from_juyuan,
+    universe::{CODE_PERIODS, STOCK_CATEGORY},
+};
 
 const SQL: &str = r#"
-SELECT sm.SecuCode AS symbol_id, sm.SecuMarket AS market,
+SELECT COALESCE(c.SecuCode, sm.SecuCode) AS symbol_id, sm.SecuMarket AS market,
        DATE(m.TradingDay) AS date, m.TotalMV AS total_market_cap
 FROM lc_dindicesforvaluation m
 STRAIGHT_JOIN secumain sm ON m.InnerCode = sm.InnerCode
+{code_periods}
+  AND c.BeginDate <= m.TradingDay AND (c.StopDate IS NULL OR c.StopDate > m.TradingDay)
 WHERE m.InnerCode IN ({inner_codes})
   AND sm.SecuCategory = 1 AND sm.SecuMarket IN (83, 90, 18)
   AND sm.ListedSector IN (1, 6, 8)
@@ -59,7 +64,8 @@ pub fn query_stock_market_caps(
         .join(",");
     let sql = SQL
         .replace("{inner_codes}", &inner_codes)
-        .replace("{stock_category}", STOCK_CATEGORY);
+        .replace("{stock_category}", STOCK_CATEGORY)
+        .replace("{code_periods}", CODE_PERIODS);
     let mut market_caps = Vec::new();
     for (chunk_start, chunk_end) in yearly_chunks(start, end) {
         let rows = conn
@@ -160,6 +166,7 @@ mod tests {
             assert!((row.total - expected).abs() < 0.01);
         }
         assert!(rows.iter().any(|r| r.security.code == "689009"));
+        assert!(rows.iter().any(|r| r.security.code == "300114"));
         assert!(rows.iter().any(|r| r.security.market == Market::Beijing));
         assert!(rows.iter().any(|r| r.date == end));
         assert!(rows.iter().all(|r| r.date >= start && r.date <= end));
