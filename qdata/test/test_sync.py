@@ -325,6 +325,17 @@ def check_delisting():
         source.client.trading_calendar.assert_called_once()
 
 
+def check_month_boundary():
+    source = FTShare.__new__(FTShare)
+    item = security("000001.SZ") | dict(listed_date=date(2020, 1, 1))
+    source._names = {item["security_id"]: []}
+    friday, sunday, monday = date(2026, 1, 30), date(2026, 2, 1), date(2026, 2, 2)
+    source._open_days = {friday: True, friday + timedelta(days=1): False, sunday: False}
+    source.rows = lambda *args, date: [dict(stock_code="000001" if date == "20260130" else "000002", risk_type="ST")]
+    rows = source.status([item], sunday, monday, [monday])
+    assert [(r["effective_date"], r["risk_status"]) for r in rows] == [(sunday, "st"), (monday, "normal")]
+
+
 def check_code_switch():
     before, after = date(2025, 2, 14), date(2025, 2, 17)
     source = FTShare.__new__(FTShare)
@@ -500,6 +511,7 @@ if __name__ == "__main__":
     check_hithink()
     check_ipo_limits()
     check_delisting()
+    check_month_boundary()
     check_code_switch()
     check_ftshare_batches()
     check_ftshare_env()

@@ -332,6 +332,15 @@ class FTShare:
         if trading is None:
             trading = sorted(r["calendar_date"] for r in self.calendar(start, end)
                              if r["market"] == "XSHG" and r["is_open"])
+        # 月初或增量起点休市时，沿用上一个交易日的风险名单。
+        if (not trading or trading[0] > start) and start > date.min:
+            first_day = date.fromordinal(max(1, start.toordinal() - 31))
+            for previous in reversed(list(days(first_day, start - timedelta(days=1)))):
+                if previous not in self._open_days:
+                    self.calendar(first_day, previous)
+                if self._open_days[previous]:
+                    trading = [previous, *trading]
+                    break
         for d in trading:
             risks = self.rows("risk_warning_stocks", True, date=d.strftime("%Y%m%d"))
             if not risks:
@@ -348,7 +357,7 @@ class FTShare:
         for item in metadata:
             name_ranges = self.name_ranges(item)
             first, until = lifetime(item)
-            boundaries = sorted({start, end + timedelta(days=1)} | set(trading)
+            boundaries = sorted({start, end + timedelta(days=1)} | {d for d in trading if d >= start}
                                 | {d for a, b, _, _ in name_ranges for d in (a, b) if start <= d <= end}
                                 | {d for d in (first, until) if d and start <= d <= end})
             raw = []
@@ -359,7 +368,7 @@ class FTShare:
                                       (None, False))
                 prior = bisect_right(trading, left) - 1
                 state = None
-                if prior >= 0 and item.get("listed_date"):
+                if prior >= 0 and trading[prior] >= first and item.get("listed_date"):
                     risk = risk_by_day[trading[prior]].get(item["code"])
                     if risk:
                         state = {"ST": "st", "*ST": "star_st"}.get(risk["risk_type"])
