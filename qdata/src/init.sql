@@ -1,7 +1,7 @@
 -- qdata / DuckDB。价格为不复权价；金额为人民币元；成交量为股。
 -- 公告日不落库。历史区间统一为 [effective_date, valid_to)。
 -- DuckDB 含 MAP 的父表被外键引用时不能更新；证券引用由事务写入层校验。
--- 仅初始化新库；IF NOT EXISTS 不负责升级已有表结构。
+-- 建表及增量升级均可重复执行。
 BEGIN TRANSACTION;
 
 CREATE TABLE IF NOT EXISTS security (
@@ -71,6 +71,9 @@ CREATE TABLE IF NOT EXISTS daily_bar (
     CHECK (starts_with(security_id, 'stock:')
         OR (is_suspended IS NULL AND has_price_limit IS NULL))
 );
+
+-- FTShare stk_limit 的除权参考价，和上一交易日的实际收盘价含义不同。
+ALTER TABLE daily_bar ADD COLUMN IF NOT EXISTS pre_close DECIMAL(20,6);
 
 -- 默认保存 FTShare 原始累计尺度；首条是有效观测基准，不推定上市日或基准为1。
 CREATE TABLE IF NOT EXISTS adjustment_factor (

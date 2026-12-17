@@ -142,17 +142,21 @@ class FTShare:
 
     def limit_row(self, item, raw):
         d = day(raw["trade_date"])
-        if "up_limit" not in raw or "down_limit" not in raw:
-            return None
-        up, down = number(raw["up_limit"]), number(raw["down_limit"])
+        row = dict(security_id=item["security_id"], trade_date=d, price_limit_source="ftshare")
+        pre_close = number(raw.get("pre_close"))
+        if pre_close is not None and pre_close > 0:
+            row["pre_close"] = pre_close
+        up, down = number(raw.get("up_limit")), number(raw.get("down_limit"))
+        if up is not None and down is not None:
+            return dict(row, has_price_limit=True, limit_up=up, limit_down=down)
         # 只接受接口明确返回的双 null，不能把单边缺价或异常占位符当作无限价。
-        if raw["up_limit"] is None and raw["down_limit"] is None:
-            if not self.ipo_no_limit(item, d):
-                return None
-        elif up is None or down is None:
-            return None
-        return dict(security_id=item["security_id"], trade_date=d, has_price_limit=up is not None,
-                    limit_up=up, limit_down=down, price_limit_source="ftshare")
+        if (raw.get("up_limit", False) is None and raw.get("down_limit", False) is None
+                and self.ipo_no_limit(item, d)):
+            return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
+        # 参考价可独立有效，不推断涨跌停状态。
+        if "pre_close" in row:
+            return dict(row, has_price_limit=None, limit_up=None, limit_down=None)
+        return None
 
     def fetch(self, dataset, symbols, kind, start, end, **options):
         if dataset not in self.datasets:

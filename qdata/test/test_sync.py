@@ -57,7 +57,15 @@ def check_sync():
         assert db.execute("SELECT name FROM security").fetchone() == ("新名称",)
         limits = dict(security_id=sid, trade_date=d, has_price_limit=True, limit_up=Decimal(12),
                       limit_down=Decimal(9), price_limit_source="ftshare")
+        source = FTShare.__new__(FTShare)
+        ref = source.limit_row(ft, dict(trade_date=d, pre_close="10.230000"))
+        write_batch(db, "limits", [ref])
+        assert db.execute("SELECT pre_close,has_price_limit,price_limit_source FROM daily_bar").fetchone() == (
+            Decimal("10.23"), None, None)
         write_batch(db, "limits", [limits])
+        write_batch(db, "limits", [ref])
+        assert db.execute("SELECT pre_close,limit_up,price_limit_source FROM daily_bar").fetchone() == (
+            Decimal("10.23"), Decimal(12), "ftshare")
         rejects(lambda: write_batch(db, "bars", [bar | {"source": "akshare", "close": Decimal(10)}]))
         write_batch(db, "suspensions", [dict(security_id=sid, trade_date=d, is_suspended=False,
                                              suspension_source="ftshare")])
@@ -250,6 +258,7 @@ def check_ipo_limits():
     assert source.limit_row(stock, raw | dict(trade_date=20260919)) is None
     assert source.limit_row(stock, raw | dict(up_limit="33")) is None
     assert source.limit_row(stock, {"trade_date": fifth}) is None
+    assert source.limit_row(stock, raw | dict(pre_close="5.89"))["pre_close"] == Decimal("5.89")
     assert source.limit_row(stock, raw | dict(up_limit="33", down_limit="27"))["has_price_limit"]
     assert source.limit_row(stock | dict(board=None), raw) is None
     assert source.limit_row(stock | dict(listed_date=None), raw) is None

@@ -142,9 +142,9 @@ def _bulk(db, dataset, rows):
     allowed = {c[0] for c in db.execute(f"DESCRIBE {table}").fetchall()} - {"updated_at"}
     # 行情、限价、停牌各写自己的字段，不能跨组覆盖。
     if dataset == "bars":
-        allowed -= {"is_suspended", "suspension_source", "has_price_limit", "limit_up", "limit_down", "price_limit_source"}
+        allowed -= {"is_suspended", "suspension_source", "has_price_limit", "limit_up", "limit_down", "price_limit_source", "pre_close"}
     elif dataset in ("limits", "suspensions"):
-        allowed = set(keys) | ({"has_price_limit", "limit_up", "limit_down", "price_limit_source"}
+        allowed = set(keys) | ({"has_price_limit", "limit_up", "limit_down", "price_limit_source", "pre_close"}
                               if dataset == "limits" else {"is_suspended", "suspension_source"})
     if not set(columns) <= allowed:
         raise ValueError("批量记录包含未知字段")
@@ -173,6 +173,8 @@ def _bulk(db, dataset, rows):
         # 明确无限价时清除旧限价；其他空值保留已知数据，false / 0 照常更新。
         if dataset == "limits" and c in ("limit_up", "limit_down"):
             value = f"CASE WHEN excluded.has_price_limit IS FALSE THEN NULL ELSE {value} END"
+        if dataset == "limits" and c == "price_limit_source":
+            value = f"CASE WHEN excluded.has_price_limit IS NULL THEN {table}.{c} ELSE {value} END"
         updates.append(f"{c} = {value}")
     if dataset in ("limits", "suspensions"):
         patch = ",".join(updates + ["updated_at = now()"]).replace("excluded.", "b.")
