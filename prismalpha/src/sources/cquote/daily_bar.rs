@@ -191,7 +191,7 @@ mod tests {
                 .is_empty()
         );
         let injection = [SecurityId::new(
-            "000001",
+            "000001'",
             Market::Shanghai,
             InstrumentType::Index,
         )];
