@@ -48,6 +48,7 @@ fn fixture(
             volume: Some(1.0),
             amount: Some(100.0),
             vwap: None,
+            outside_universe: false,
             limits: TradingLimits::default(),
         })
         .collect();

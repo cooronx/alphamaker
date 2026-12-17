@@ -45,6 +45,34 @@ pub fn load(
         "qdata market calendars disagree"
     );
     let prefixes = config.universe.active_prefixes();
+    // 全部事实表按稳定 ID 关联，用主表当前代码作为同一次回测中的统一键。
+    // 入池则按当日有效代码判断，不能用当前前缀回溯筛掉历史持仓。
+    let has_history: bool = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE table_name='security_symbol_history')",
+        [],
+        |r| r.get(0),
+    )?;
+    let matches = |code: &str| prefixes.iter().any(|p| code.starts_with(p));
+    let mut periods =
+        std::collections::HashMap::<SecurityId, Vec<(NaiveDate, NaiveDate, bool)>>::new();
+    if has_history {
+        let mut stmt = db.prepare(
+            "SELECT s.symbol, h.symbol, h.valid_from, h.valid_to
+            FROM security_symbol_history h JOIN security s USING(security_id)
+            WHERE h.instrument_type='stock' AND h.source='ftshare_timeline'
+              AND h.valid_from<=? AND (h.valid_to IS NULL OR h.valid_to>?)",
+        )?;
+        let mut rows = stmt.query([end, start])?;
+        while let Some(row) = rows.next()? {
+            let code: String = row.get(1)?;
+            periods.entry(stock(row)?).or_default().push((
+                row.get(2)?,
+                row.get::<_, Option<NaiveDate>>(3)?
+                    .unwrap_or(NaiveDate::MAX),
+                matches(&code),
+            ));
+        }
+    }
     let mut quotes = Vec::new();
     let mut benchmark = Vec::new();
     let mut stmt = db.prepare(
@@ -68,9 +96,22 @@ pub fn load(
     ])?;
     while let Some(r) = rows.next()? {
         let is_stock = r.get::<_, String>(12)? == "stock";
+        let date = r.get(1)?;
+        let mut outside_universe = false;
         let security = if is_stock {
             let id = stock(r)?;
-            if !prefixes.iter().any(|p| id.code.starts_with(p)) {
+            if let Some(history) = periods.get(&id) {
+                if !history.iter().any(|p| p.2) {
+                    continue;
+                }
+                let period = history
+                    .iter()
+                    .find(|&&(left, right, _)| left <= date && date < right)
+                    .with_context(|| {
+                        format!("missing symbol history for {} on {date}", id.full_code())
+                    })?;
+                outside_universe = !period.2;
+            } else if !matches(&id.code) {
                 continue;
             }
             id
@@ -79,7 +120,8 @@ pub fn load(
         };
         let bar = DailyQuote {
             security,
-            date: r.get(1)?,
+            date,
+            outside_universe,
             open: r.get(2)?,
             high: r.get(3)?,
             low: r.get(4)?,
@@ -362,6 +404,29 @@ mod tests {
         drop(db);
         let rebuilt = load(source, &config, false, false)?;
         assert_eq!(rebuilt.adjustments[1].cumulative_factor, 2.0 * 11.0 / 8.0);
+        let db = Connection::open(dir.join("test.duckdb"))?;
+        db.execute_batch("UPDATE security SET symbol='302123.XSHE',code='302123' WHERE instrument_type='stock';
+            INSERT INTO security_symbol_history(security_id,instrument_type,symbol,valid_from,valid_to,source) VALUES
+            ('stock:000001.XSHE','stock','000001.XSHE','2000-01-01','2025-01-03','ftshare_timeline'),
+            ('stock:000001.XSHE','stock','302123.XSHE','2025-01-03',NULL,'ftshare_timeline');")?;
+        drop(db);
+        let switched = load(src, &config, true, true)?;
+        assert_eq!(switched.quotes[0].security, switched.quotes[1].security);
+        let (frame, stats) = panel::build(
+            switched.calendar.as_slice(),
+            switched.quotes,
+            switched.adjustments,
+            switched.market_caps,
+            switched.industries,
+        )?;
+        assert_eq!(stats.securities, 1);
+        assert_eq!(frame.column("open")?.f64()?.get(0), Some(10.));
+        assert_eq!(frame.column("open")?.f64()?.get(1), None);
+        assert_eq!(frame.column("can_sell")?.bool()?.get(1), Some(true));
+        assert_eq!(frame.column("adjusted_close")?.f64()?.get(1), Some(13.2));
+        policy.universe.prefixes.push("302".into());
+        let both = load(src, &policy, false, false)?;
+        assert!(both.quotes.iter().all(|q| !q.outside_universe));
         std::fs::remove_dir_all(dir)?;
         Ok(())
     }

@@ -79,6 +79,7 @@ pub fn build(
             .push(quote);
     }
     let securities = securities_by_id.len();
+    let mut outside = Vec::new();
     let mut days = Vec::new();
     let mut symbols = Vec::new();
     let mut markets = Vec::new();
@@ -118,6 +119,7 @@ pub fn build(
         let mut execution_open = vec![None; calendar.len()];
         let mut buy = vec![false; calendar.len()];
         let mut sell = vec![false; calendar.len()];
+        let mut excluded = vec![false; calendar.len()];
         let mut seen = vec![false; calendar.len()];
         for row in rows {
             let i = day_index[&row.date];
@@ -128,6 +130,7 @@ pub fn build(
                 row.date
             );
             seen[i] = true;
+            excluded[i] = row.outside_universe;
             let open = row.open.filter(|value| value.is_finite() && *value > 0.0);
             let close = row.close.filter(|value| value.is_finite() && *value > 0.0);
             let volume_value = row.volume.filter(|value| value.is_finite() && *value > 0.0);
@@ -165,6 +168,7 @@ pub fn build(
         let market_caps = market_caps_by_security.get(&security);
         let industry_history = industries_by_security.get(&security);
         for (i, &day) in calendar.iter().enumerate() {
+            outside.push(excluded[i]);
             days.push(day);
             symbols.push(security.code.clone());
             markets.push(security.market.code());
@@ -218,6 +222,11 @@ pub fn build(
         .alias("returns"),
     )
     .collect()?;
+    let panel = if outside.iter().any(|&v| v) {
+        mask_inputs(panel, lit(Series::new("outside_universe".into(), outside)))?
+    } else {
+        panel
+    };
     schema::validate(&panel)?;
     Ok((
         panel,
@@ -275,12 +284,16 @@ pub fn apply_risk_mask(
     };
     let mut data = data;
     data.with_column(Series::new(PanelColumn::ExcludedSt.name().into(), excluded).into())?;
+    mask_inputs(data, col(PanelColumn::ExcludedSt.name()))
+}
+
+fn mask_inputs(data: DataFrame, excluded: Expr) -> PolarsResult<DataFrame> {
     let expressions: Vec<Expr> = MASKABLE_FACTOR_INPUTS
         .iter()
         .filter_map(|column| {
             let name = column.name();
             data.column(name).ok().map(|_| {
-                when(col(PanelColumn::ExcludedSt.name()))
+                when(excluded.clone())
                     .then(lit(NULL))
                     .otherwise(col(name))
                     .alias(name)
@@ -372,6 +385,7 @@ mod tests {
             volume,
             amount: Some(1000.0),
             vwap: None,
+            outside_universe: false,
             limits: TradingLimits::default(),
         }
     }
@@ -553,6 +567,7 @@ mod tests {
                 volume: Some(100.0),
                 amount: Some(1050.0),
                 vwap: None,
+                outside_universe: false,
                 limits: TradingLimits::default(),
             },
             DailyQuote {
@@ -565,6 +580,7 @@ mod tests {
                 volume: Some(200.0),
                 amount: Some(2040.0),
                 vwap: Some(10.1),
+                outside_universe: false,
                 limits: TradingLimits::default(),
             },
             DailyQuote {
@@ -577,6 +593,7 @@ mod tests {
                 volume: Some(300.0),
                 amount: Some(3750.0),
                 vwap: None,
+                outside_universe: false,
                 limits: TradingLimits::default(),
             },
         ];

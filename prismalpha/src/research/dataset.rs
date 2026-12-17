@@ -216,6 +216,7 @@ pub fn backtest_scores(
             volume: None,
             amount: None,
             vwap: None,
+            outside_universe: false,
             limits: TradingLimits::default(),
         });
     }

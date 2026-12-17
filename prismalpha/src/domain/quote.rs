@@ -17,6 +17,8 @@ pub struct DailyQuote {
     pub amount: Option<f64>,
     /// 成交量加权平均价；源不提供时为 None。
     pub vwap: Option<f64>,
+    /// 当日代码不在信号股票池，仍保留换码前持仓的执行和估值行情。
+    pub outside_universe: bool,
     pub limits: TradingLimits,
 }
 

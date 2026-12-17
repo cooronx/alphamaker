@@ -869,6 +869,7 @@ mod tests {
                     volume: Some(100.0 + ((i * 5 + j * 3) % 7) as f64),
                     amount: Some(1000.0 + i as f64),
                     vwap: None,
+                    outside_universe: false,
                     limits: TradingLimits::default(),
                 });
             }
@@ -919,6 +920,7 @@ mod tests {
                 volume: Some(1.0),
                 amount: Some(100.0),
                 vwap: None,
+                outside_universe: false,
                 limits: TradingLimits::default(),
             })
             .collect();
@@ -1180,6 +1182,7 @@ mod tests {
                 volume: Some(1.0),
                 amount: Some(100.0),
                 vwap: None,
+                outside_universe: false,
                 limits: TradingLimits::default(),
             })
             .collect();
