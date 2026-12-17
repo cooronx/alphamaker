@@ -75,6 +75,9 @@ def check_sync():
         assert db.execute("SELECT amount,limit_down FROM daily_bar").fetchone() == (Decimal(1100), Decimal(9))
         write_batch(db, "limits", [limits | {"has_price_limit": False, "limit_up": None, "limit_down": None}])
         assert db.execute("SELECT has_price_limit,limit_up FROM daily_bar").fetchone() == (False, None)
+        write_batch(db, "bars", [bar | dict(source="ftshare", volume=None, amount=None)])
+        write_batch(db, "bars", [bar])
+        assert db.execute("SELECT source,volume,amount FROM daily_bar").fetchone() == ("ftshare", None, None)
         # 第二行失败，第一行和伴随的证券元信息也必须回滚。
         bad = bar | {"trade_date": date(2026, 6, 25), "high": Decimal(1)}
         rejects(lambda: write_batch(db, "bars", [bar | {"trade_date": date(2026, 6, 24)}, bad], [ft | {"name": "不应留下"}]))

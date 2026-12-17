@@ -142,6 +142,9 @@ def _bulk(db, dataset, rows):
     allowed = {c[0] for c in db.execute(f"DESCRIBE {table}").fetchall()} - {"updated_at"}
     # 行情、限价、停牌各写自己的字段，不能跨组覆盖。
     if dataset == "bars":
+        for field in ("volume", "amount"):
+            if field not in columns:
+                columns.append(field)
         allowed -= {"is_suspended", "suspension_source", "has_price_limit", "limit_up", "limit_down", "price_limit_source", "pre_close"}
     elif dataset in ("limits", "suspensions"):
         allowed = set(keys) | ({"has_price_limit", "limit_up", "limit_down", "price_limit_source", "pre_close"}
@@ -170,6 +173,8 @@ def _bulk(db, dataset, rows):
         if c in keys:
             continue
         value = f"coalesce(excluded.{c}, {table}.{c})"
+        if dataset == "bars" and c in ("volume", "amount"):
+            value = f"CASE WHEN daily_bar.source = excluded.source THEN {value} ELSE excluded.{c} END"
         # 明确无限价时清除旧限价；其他空值保留已知数据，false / 0 照常更新。
         if dataset == "limits" and c in ("limit_up", "limit_down"):
             value = f"CASE WHEN excluded.has_price_limit IS FALSE THEN NULL ELSE {value} END"
