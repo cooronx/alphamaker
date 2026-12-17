@@ -270,6 +270,33 @@ def check_ipo_limits():
         assert not source.ipo_no_limit(item | dict(listed_date=first - timedelta(days=3)), first)
 
 
+def check_code_switch():
+    before, after = date(2025, 2, 14), date(2025, 2, 17)
+    source = FTShare.__new__(FTShare)
+    source.client = Mock()
+    source.client.company_list.return_value = []
+    source.client.stock_description.side_effect = lambda **kw: (
+        [] if kw["symbol_id"] == "300114.XSHE" else [dict(symbol="302132.SZ")])
+    stocks = source.securities([], "stock")
+    symbols = [item["symbol"] for item in stocks]
+    assert sorted(symbols) == ["300114.XSHE", "302132.XSHE"]
+    source.calendar = Mock(return_value=[dict(calendar_date=d, is_open=True) for d in (before, after)])
+    raw = [dict(ts_millis=millis(d), open="10", high="12", low="9", close="11",
+                volume=100, turnover="1100") for d in (before, after)]
+    source.client.stock_candlesticks.return_value = raw
+    source.client.stock_candlesticks_daily.side_effect = [
+        [row | dict(trade_code=s) for s in symbols] for row in raw]
+    with duckdb.connect(":memory:") as db, patch("qdata.sync.FTShare", return_value=source), patch(
+            "qdata.sync.HiThink") as ths:
+        initialize(db)
+        write_batch(db, "security", stocks)
+        for all_symbols in (True, False):
+            assert sync(db, "bars", symbols, "stock", before, after, all_symbols=all_symbols)["fetched"] == 2
+            assert db.execute("SELECT security_id,trade_date FROM daily_bar ORDER BY trade_date").fetchall() == [
+                ("stock:300114.XSHE", before), ("stock:302132.XSHE", after)]
+        ths.assert_not_called()
+
+
 def check_ftshare_batches():
     """批量日线及因子使用真实字段，保留累计尺度并拒绝错误日期／空值。"""
     source = FTShare.__new__(FTShare)
@@ -395,6 +422,7 @@ def check_ftshare_rate_limit():
 if __name__ == "__main__":
     check_hithink()
     check_ipo_limits()
+    check_code_switch()
     check_ftshare_batches()
     check_ftshare_env()
     check_ftshare_rate_limit()

@@ -9,6 +9,11 @@ from zoneinfo import ZoneInfo
 from .common import ROOT, day, days, integer, intervals, millis, number, security
 
 
+# 证券目录只列现代码，行情接口在换码前后都会返回两个代码。
+OLD_SYMBOL, NEW_SYMBOL = "300114.XSHE", "302132.XSHE"
+CODE_SWITCH = date(2025, 2, 17)
+
+
 # 各板块首批注册制新股的上市日。
 IPO_START = {"star": date(2019, 7, 22), "chinext": date(2020, 8, 24), "main": date(2023, 4, 10)}
 
@@ -103,7 +108,14 @@ class FTShare:
                 if codes:
                     item["source_codes"]["ftshare"]["company_code"] = codes.pop()
             rows.append(item)
-        if symbols and set(symbols) != {r["symbol"] for r in rows}:
+        returned = {r["symbol"] for r in rows}
+        if kind == "stock" and OLD_SYMBOL not in returned and (
+                OLD_SYMBOL in symbols or (not symbols and NEW_SYMBOL in returned)):
+            old = security("300114.SZ", source="ftshare")
+            old.update(listed_date=date(2010, 8, 27), board="chinext")
+            rows.append(old)
+            returned.add(OLD_SYMBOL)
+        if symbols and set(symbols) != returned:
             raise ValueError("部分证券未返回基础信息，已停止整批同步")
         return rows
 

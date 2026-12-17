@@ -7,7 +7,7 @@ from itertools import groupby
 
 from .akshare_source import AKShare
 from .common import security
-from .ftshare_source import FTShare, FTShareRateLimit
+from .ftshare_source import CODE_SWITCH, NEW_SYMBOL, OLD_SYMBOL, FTShare, FTShareRateLimit
 from .hithink_source import HiThink
 from .store import TABLES, write_batch
 
@@ -24,14 +24,16 @@ def active(item, start, end):
 
 def stock_day(stocks, d, rows, end, cache, failures, report=print):
     """FTShare 优先，同花顺仅在首次缺日时按证券补采至年末。"""
+    invalid = NEW_SYMBOL if d < CODE_SWITCH else OLD_SYMBOL
+    rows = [r for r in rows if r["security_id"] != f"stock:{invalid}"]
     seen = {r["security_id"] for r in rows}
     for item in stocks:
         sid = item["security_id"]
-        if sid in seen or not active(item, d, d):
+        if sid in seen or item["symbol"] == invalid or not active(item, d, d):
             continue
         # 同花顺历史批量接口不接受已退市证券（业务码 3001）。
-        if item.get("delisted_date") and item["delisted_date"] <= date.today():
-            report(f"{sid} {d} FTShare 无日线，同花顺不支持已退市证券")
+        if item["symbol"] == OLD_SYMBOL or (item.get("delisted_date") and item["delisted_date"] <= date.today()):
+            report(f"{sid} {d} FTShare 无日线，同花顺不支持已退市或失效代码")
             continue
         if sid not in cache or cache[sid][0] != d.year:
             last = min(end, date(d.year, 12, 31))
