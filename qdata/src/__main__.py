@@ -6,10 +6,50 @@ from pathlib import Path
 
 import duckdb
 
-from .common import DATA_DIR, day
+from .common import DATA_DIR, day, security
 from .download import download_all
 from .store import TABLES, initialize, sources_for
-from .sync import check_indices, sync
+from .hithink_source import HiThink
+from .sync import sync, validate_range
+
+
+def batches(symbols):
+    for i in range(0, len(symbols), 10):
+        yield symbols[i:i + 10]
+
+
+def check_indices(db, symbols, start, end):
+    """对照库内 FTShare 与同花顺日线，只读，按原始精度统计差异。"""
+    validate_range(start, end)
+    symbols = list(dict.fromkeys(security(s, "index")["symbol"] for s in symbols))
+    fields = ("open", "high", "low", "close", "volume", "amount")
+    labels = ("开盘", "最高", "最低", "收盘", "成交量", "成交额")
+    hithink = HiThink()
+    for batch in batches(symbols):
+        remote = {}
+        for row in hithink.batch(batch, "index", start, end):
+            key = row["security_id"], row["trade_date"]
+            if key in remote:
+                raise ValueError(f"同花顺指数日线重复：{key}")
+            remote[key] = tuple(row[f] for f in fields)
+        for symbol in batch:
+            sid = "index:" + symbol
+            local = {d: values for d, *values in db.execute("""
+                SELECT trade_date, open, high, low, close, volume, amount FROM daily_bar
+                WHERE security_id=? AND source='ftshare' AND trade_date BETWEEN ? AND ?
+            """, [sid, start, end]).fetchall()}
+            other = {d: values for (key, d), values in remote.items() if key == sid}
+            common = local.keys() & other.keys()
+            print(f"{symbol}：共同 {len(common)} 日，仅本地 FTShare {len(local)-len(common)} 日，"
+                  f"仅同花顺 {len(other)-len(common)} 日")
+            if not common:
+                print("  无重叠数据，无法比较")
+                continue
+            for i, field in enumerate(labels):
+                diff = [d for d in common if local[d][i] != other[d][i]]
+                if diff:
+                    d = min(diff)
+                    print(f"  {field} 差异 {len(diff)} 日，首例 {d}：FTShare {local[d][i]}，同花顺 {other[d][i]}")
 
 
 def main() -> None:

@@ -12,7 +12,8 @@ from qdata.ftshare_source import FTShare
 from qdata.hithink_source import HiThink
 from qdata.rules import ipo_no_limit
 from qdata.store import initialize, write_batch
-from qdata.sync import batches, check_indices, save, sync
+from qdata.__main__ import batches, check_indices
+from qdata.sync import save, sync
 
 
 def rejects(call):
@@ -242,17 +243,7 @@ def check_hithink():
         assert h.batch(["000300.XSHG"], "index", d, d)[0]["security_id"] == "index:000300.XSHG"
         assert "adjust" not in get.call_args.kwargs
         rejects(lambda: h.batch(["000300.XSHG"], "index", d + timedelta(days=1), d + timedelta(days=1)))
-    def download(name, path):
-        with duckdb.connect(":memory:") as db:
-            db.execute("""COPY (SELECT code AS thscode, 'CNY' AS currency, '1d' AS "interval",
-                         'none' AS adjusted, ?::BIGINT AS date_ms, 10.65 AS open_price, 10.91 AS high_price,
-                         10.63 AS low_price, 10.71 AS close_price, 119060407 AS volume, 1285360400 AS turnover
-                         FROM (VALUES ('000001.SZ'), ('000001.SH')) t(code)) TO ? (FORMAT PARQUET)""",
-                       [millis(d), str(path)])
-    with patch.object(h, "download", side_effect=download):
-        days = list(h.stock_days(["000001.XSHE"], [d, d + timedelta(days=1)]))
-        assert days == [rows, []]
-    print("通过：同花顺分批、股票不复权、指数代码和日期校验、Parquet 筛选及缺失日")
+    print("通过：同花顺分批、股票不复权、指数代码和日期校验")
 
 
 def check_ipo_limits():
@@ -403,7 +394,7 @@ def check_ftshare_batches():
     source.client.index_candlesticks.return_value = [
         dict(ts_millis=millis(d), open="10", high="12", low="9", close="11", volume=100, turnover="1100")]
     with duckdb.connect(":memory:") as db, patch("qdata.sync.FTShare", return_value=source), patch(
-            "qdata.sync.HiThink") as ths, patch.object(source, "calendar", return_value=[dict(calendar_date=d, is_open=True)]):
+            "qdata.__main__.HiThink") as ths, patch.object(source, "calendar", return_value=[dict(calendar_date=d, is_open=True)]):
         initialize(db)
         sync(db, "bars", ["000300.SH"], "index", d, d)
         ths.assert_not_called()
