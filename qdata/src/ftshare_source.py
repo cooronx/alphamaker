@@ -1,5 +1,6 @@
 """FTShare 格式只在此处出现，外部只接收内部记录。"""
 
+import logging
 import re
 from datetime import date, datetime, timedelta
 from typing import Any
@@ -7,6 +8,9 @@ from zoneinfo import ZoneInfo
 
 from .common import ROOT, day, days, integer, millis, number, security
 from .rules import active, include_historical, lifetime, status_rows, unlimited_source
+
+
+logger = logging.getLogger(__name__)
 
 
 class FTShareRateLimit(RuntimeError):
@@ -151,12 +155,16 @@ class FTShare:
         up, down = number(raw.get("up_limit")), number(raw.get("down_limit"))
         both_null = raw.get("up_limit", False) is None and raw.get("down_limit", False) is None
         if up is not None and down is not None:
+            if not up >= down > 0:
+                raise ValueError(f"FTShare {item['security_id']} {d} 限价无效，涨停 {up}，跌停 {down}")
             return dict(row, has_price_limit=True, limit_up=up, limit_down=down)
         # 只接受接口明确返回的双 null，不能把单边缺价或异常占位符当作无限价。
         if both_null:
             source = unlimited_source(item, d, self.name_ranges(item), self.is_open)
             if source:
                 return dict(row, has_price_limit=False, limit_up=None, limit_down=None, price_limit_source=source)
+        logger.warning("FTShare %s %s 无法确认限价，up_limit=%r down_limit=%r",
+                       item["security_id"], d, raw.get("up_limit", "缺字段"), raw.get("down_limit", "缺字段"))
         # 参考价可独立有效，不推断涨跌停状态。
         if "pre_close" in row:
             return dict(row, has_price_limit=None, limit_up=None, limit_down=None)
@@ -291,9 +299,7 @@ class FTShare:
         if (not trading or trading[0] > start) and start > date.min:
             first_day = date.fromordinal(max(1, start.toordinal() - 31))
             for previous in reversed(list(days(first_day, start - timedelta(days=1)))):
-                if previous not in self._open_days:
-                    self.calendar(first_day, previous)
-                if self._open_days[previous]:
+                if self.is_open(previous, first_day):
                     trading = [previous, *trading]
                     break
         for d in trading:

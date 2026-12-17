@@ -267,7 +267,10 @@ def check_ipo_limits():
     source._open_days[date(2026, 9, 24)] = True
     assert source.limit_row(stock, raw | dict(trade_date=20260924)) is None
     assert source.limit_row(stock, raw | dict(trade_date=20260919)) is None
-    assert source.limit_row(stock, raw | dict(up_limit="33")) is None
+    with patch("qdata.ftshare_source.logger.warning") as warning:
+        assert source.limit_row(stock, raw | dict(up_limit="33")) is None
+        assert warning.call_args.args[1:] == (stock["security_id"], fifth, "33", None)
+    rejects(lambda: source.limit_row(stock, raw | dict(up_limit="25", down_limit="27")))
     assert source.limit_row(stock, {"trade_date": fifth}) is None
     assert source.limit_row(stock, raw | dict(pre_close="5.89"))["pre_close"] == Decimal("5.89")
     assert source.limit_row(stock, raw | dict(up_limit="33", down_limit="27"))["has_price_limit"]
