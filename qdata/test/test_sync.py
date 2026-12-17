@@ -281,7 +281,7 @@ def check_delisting():
     source._names = {}
     source._open_days = {}
     source.client.trading_calendar.return_value = {"data": dict(
-        market="cn", start_date=20230610, end_date=20230613, trade_dates=[20230612, 20230613])}
+        market="cn", start_date=20230610, end_date=20230612, trade_dates=[20230612])}
     source.client.risk_warning_stocks.return_value = [dict(stock_code="000001", risk_type="ST")]
     with duckdb.connect(":memory:") as db:
         initialize(db)
@@ -299,9 +299,11 @@ def check_delisting():
             assert source.daily("limits", [item], first)[0]["has_price_limit"] is True
             source.client.stock_candlesticks.return_value = [candle | dict(open=8, low=8)]
             rows = source.daily("limits", [item], first)
-            assert rows[0]["has_price_limit"] is False and rows[0]["pre_close"] == 10
+            assert rows[0]["has_price_limit"] is True and rows[0]["limit_down"] == 9
+            source.client.stock_candlesticks.assert_not_called()
             source.client.stk_limit.return_value = [raw | dict(trade_date=first, up_limit=None, down_limit=None)]
-            assert source.fetch("limits", [item["symbol"]], "stock", first, first, metadata=[item])[0] == rows
+            unlimited = source.fetch("limits", [item["symbol"]], "stock", first, first, metadata=[item])[0]
+            assert unlimited[0]["has_price_limit"] is False and unlimited[0]["pre_close"] == 10
             states = source.status([item], first, second, trading=[first, second])
             assert states[0]["risk_status"] == "normal" and states[0]["is_delisting"] is True
             unknown = source.status([item | dict(listed_date=None)], first, first, trading=[first])

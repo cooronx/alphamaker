@@ -200,14 +200,8 @@ class FTShare:
             row["pre_close"] = pre_close
         up, down = number(raw.get("up_limit")), number(raw.get("down_limit"))
         both_null = raw.get("up_limit", False) is None and raw.get("down_limit", False) is None
-        if self.delisting_first_day(item, d):
-            if both_null:
-                return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
-            # 旧规过渡股首日仍有限价。只在开盘价已越界时纠正残留的 ST 限价。
-            if up is not None and down is not None and up >= down > 0:
-                bars, _ = self.fetch("bars", [item["symbol"]], "stock", d, d, metadata=[item], allow_empty=True)
-                if len(bars) == 1 and bars[0]["volume"] and not down <= bars[0]["open"] <= up:
-                    return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
+        if both_null and self.delisting_first_day(item, d):
+            return dict(row, has_price_limit=False, limit_up=None, limit_down=None)
         if up is not None and down is not None:
             return dict(row, has_price_limit=True, limit_up=up, limit_down=down)
         # 只接受接口明确返回的双 null，不能把单边缺价或异常占位符当作无限价。
