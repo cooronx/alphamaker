@@ -9,6 +9,7 @@ pub struct StockRisk {
     pub date: NaiveDate,
     pub is_st: bool,
     pub is_star_st: bool,
+    pub is_delisting: bool,
     /// 是否新股（上市不满 60 天）。
     pub is_new: bool,
     pub is_suspended: bool,

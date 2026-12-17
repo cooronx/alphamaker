@@ -65,10 +65,6 @@ pub async fn load(
         validate_warmup(&data.calendar)?;
         return Ok(data);
     }
-    ensure!(
-        !config.universe.exclude_delisting,
-        "exclude_delisting requires duckdb_qdata"
-    );
     let start = config.warmup_start();
     let end = config.label_data_end();
     eprintln!("[data] Loading trading calendars...");

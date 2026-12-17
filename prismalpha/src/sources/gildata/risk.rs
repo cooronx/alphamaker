@@ -17,7 +17,8 @@ const ST_FLAGS: &str = r#"
             st.SecurityAbbr REGEXP '^(S|G)?ST'), 0) AS is_st,
        COALESCE(st.SpecialTradeType IN (5, 8, 14) OR
            (st.SpecialTradeType IN (4, 12, 13, 15) AND
-            st.SecurityAbbr REGEXP '^(S|G)?[*]ST'), 0) AS is_star_st
+            st.SecurityAbbr REGEXP '^(S|G)?[*]ST'), 0) AS is_star_st,
+       COALESCE(st.SpecialTradeType = 9, 0) AS is_delisting
 "#;
 
 const STOCK_RISKS_SQL: &str = r#"
@@ -53,7 +54,7 @@ pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<V
         .map(|e| {
             (
                 (e.security.code.as_str(), e.security.market),
-                (e.is_st, e.is_star_st),
+                (e.is_st, e.is_star_st, e.is_delisting),
             )
         })
         .collect();
@@ -66,25 +67,29 @@ pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<V
         .exec_iter(sql, params! { "date" => date })
         .context("failed to query stock risks")?
         .map(|row| {
-            let (symbol_id, market, mut is_st, mut is_star_st, is_new, is_suspended): (
-                String,
-                i32,
-                bool,
-                bool,
-                bool,
-                bool,
-            ) = mysql::from_row_opt(row?)?;
+            let (
+                symbol_id,
+                market,
+                mut is_st,
+                mut is_star_st,
+                mut is_delisting,
+                is_new,
+                is_suspended,
+            ): (String, i32, bool, bool, bool, bool, bool) = mysql::from_row_opt(row?)?;
             let market = from_juyuan(market)
                 .with_context(|| format!("unknown Juyuan market code: {market}"))?;
-            if let Some(&(st, star_st)) = star_states.get(&(symbol_id.as_str(), market)) {
+            if let Some(&(st, star_st, delisting)) = star_states.get(&(symbol_id.as_str(), market))
+            {
                 is_st = st;
                 is_star_st = star_st;
+                is_delisting = delisting;
             }
             Ok(StockRisk {
                 security: SecurityId::new(symbol_id, market, InstrumentType::Stock),
                 date,
                 is_st,
                 is_star_st,
+                is_delisting,
                 is_new,
                 is_suspended,
             })
@@ -93,13 +98,13 @@ pub fn query_stock_risks(conn: &mut impl Queryable, date: NaiveDate) -> Result<V
         .context("failed to decode stock risks")?;
     Ok(rows
         .into_iter()
-        .filter(|r| r.is_st || r.is_star_st || r.is_new || r.is_suspended)
+        .filter(|r| r.is_st || r.is_star_st || r.is_delisting || r.is_new || r.is_suspended)
         .collect())
 }
 
 /// 只解析明确的简称变更/实施/撤销事件，不将风险提示公告当成状态变更。
 // ponytail: 专表只给文本，按已核实的简称变更格式解析；新格式报错，有结构化状态源后再替换。
-fn star_notice_state(notice_type: i32, content: &str) -> Result<Option<(bool, bool)>> {
+fn star_notice_state(notice_type: i32, content: &str) -> Result<Option<(bool, bool, bool)>> {
     if !matches!(notice_type, 101011 | 101319 | 101320 | 101327 | 101328) {
         return Ok(None);
     }
@@ -123,13 +128,10 @@ fn star_notice_state(notice_type: i32, content: &str) -> Result<Option<(bool, bo
         !new_name.trim().is_empty(),
         "empty destination name in STAR notice"
     );
-    // 进入退市整理不是摘帽，不用“退市XX”的正常前缀清除已有风险状态。
-    if new_name.starts_with("退市") {
-        return Ok(None);
-    }
     Ok(Some((
         new_name.starts_with("ST"),
         new_name.starts_with("*ST"),
+        new_name.starts_with("退市"),
     )))
 }
 
@@ -167,7 +169,7 @@ fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Ve
                 && published_date > NaiveDate::from_ymd_opt(1900, 1, 1).unwrap(),
             "invalid STAR event dates: {symbol_id}, notice {id}"
         );
-        if let Some((is_st, is_star_st)) = star_notice_state(kind, &content)
+        if let Some((is_st, is_star_st, is_delisting)) = star_notice_state(kind, &content)
             .with_context(|| format!("failed to parse STAR risk event: {symbol_id}, notice {id}"))?
         {
             events.push(StEvent {
@@ -176,7 +178,7 @@ fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Ve
                 published_date,
                 is_st,
                 is_star_st,
-                is_delisting: false,
+                is_delisting,
             });
         }
     }
@@ -207,11 +209,12 @@ pub fn query_stock_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Resu
         .exec_iter(sql, params! { "end" => end })
         .context("failed to query stock ST history")?
         .map(|row| {
-            let (symbol_id, market, date, published_date, is_st, is_star_st): (
+            let (symbol_id, market, date, published_date, is_st, is_star_st, is_delisting): (
                 String,
                 i32,
                 NaiveDate,
                 NaiveDate,
+                bool,
                 bool,
                 bool,
             ) = mysql::from_row_opt(row?)?;
@@ -223,7 +226,7 @@ pub fn query_stock_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Resu
                 published_date,
                 is_st,
                 is_star_st,
-                is_delisting: false,
+                is_delisting,
             })
         })
         .collect::<Result<_>>()
@@ -259,37 +262,37 @@ mod tests {
             (
                 101319,
                 "证券简称变更为\"*ST紫晶\";扩位简称为*ST紫晶信息存储",
-                Some((false, true)),
+                Some((false, true, false)),
             ),
             (
                 101327,
                 "证券简称由\"思科瑞\"变更为\"ST思科瑞\"",
-                Some((true, false)),
+                Some((true, false, false)),
             ),
             (
                 101319,
                 "证券简称由\"ST观典\"变更为\"*ST观典\"",
-                Some((false, true)),
+                Some((false, true, false)),
             ),
             (
                 101320,
                 "证券简称由\"*ST测试\"变更为\"ST测试\"",
-                Some((true, false)),
+                Some((true, false, false)),
             ),
             (
                 101320,
                 "证券简称由\"*ST富吉\"变更为\"富吉瑞\",扩位简称由\"*ST富吉瑞光电\"变更为\"富吉瑞光电\"",
-                Some((false, false)),
+                Some((false, false, false)),
             ),
             (
                 101328,
                 "证券简称由“ST逸飞”变更为“逸飞激光”",
-                Some((false, false)),
+                Some((false, false, false)),
             ),
             (
                 101011,
                 "证券简称由\"康众医疗\"变更为\"康众科技\"",
-                Some((false, false)),
+                Some((false, false, false)),
             ),
             (101321, "刊登公司股票可能被实施退市风险警示的公告", None),
             (
@@ -297,7 +300,11 @@ mod tests {
                 "刊登公司股票实施其他风险警示暨停牌的公告,停牌一天",
                 None,
             ),
-            (101011, "证券简称由\"*ST紫晶\"变更为\"退市紫晶\"", None),
+            (
+                101011,
+                "证券简称由\"*ST紫晶\"变更为\"退市紫晶\"",
+                Some((false, false, true)),
+            ),
         ] {
             assert_eq!(star_notice_state(kind, content)?, expected, "{content}");
         }
@@ -434,6 +441,26 @@ mod tests {
                 .unwrap();
             assert_eq!(event.is_st || event.is_star_st, expected);
         }
+        for (code, start) in [
+            ("600145", "2022-03-30"),
+            ("002260", "2022-05-05"),
+            ("688086", "2023-06-08"),
+        ] {
+            let start: NaiveDate = start.parse()?;
+            let event = history
+                .iter()
+                .find(|e| e.security.code == code && e.effective_date == start && e.is_delisting)
+                .unwrap();
+            let point = query_stock_risks(&mut conn, start)?;
+            assert!(
+                point
+                    .iter()
+                    .any(|r| r.security.code == code && r.is_delisting),
+                "{code} on {start}"
+            );
+            assert!(event.published_date <= start);
+            assert!(!event.is_st && !event.is_star_st);
+        }
         let before_delisting = NaiveDate::from_ymd_opt(2022, 6, 1).unwrap();
         let rows = query_stock_risks(&mut conn, before_delisting)?;
         for row in &rows {
@@ -469,7 +496,7 @@ mod tests {
                 .len()
         );
         assert!(rows.iter().all(|r| r.date == before_delisting
-            && (r.is_st || r.is_star_st || r.is_new || r.is_suspended)));
+            && (r.is_st || r.is_star_st || r.is_delisting || r.is_new || r.is_suspended)));
 
         // 上市历史在科创板专表中，且已失效的历史事件也必须参与查询。
         let star_market = rows

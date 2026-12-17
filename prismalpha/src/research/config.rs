@@ -224,7 +224,7 @@ pub struct UniversePolicy {
     pub prefixes: Vec<String>,
     /// 信号日 ST / *ST 屏蔽因子输入，但保留日历行与全部标签价格。
     pub exclude_st: bool,
-    /// qdata 退市整理期独立过滤，默认保留已有股票池。
+    /// 退市整理期默认排除，与 ST 过滤独立。
     pub exclude_delisting: bool,
     /// 是否包含科创板（688/689 前缀）。
     pub include_star: bool,
@@ -235,7 +235,7 @@ impl Default for UniversePolicy {
         Self {
             prefixes: DEFAULT_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
             exclude_st: true,
-            exclude_delisting: false,
+            exclude_delisting: true,
             include_star: true,
         }
     }
@@ -391,7 +391,11 @@ end = "2025-12-31"
             config.universe.active_prefixes().len(),
             DEFAULT_PREFIXES.len()
         );
-        assert!(config.universe.exclude_st && config.universe.include_star);
+        assert!(
+            config.universe.exclude_st
+                && config.universe.exclude_delisting
+                && config.universe.include_star
+        );
         let selection = config.resolve_selection()?;
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),

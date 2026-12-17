@@ -263,7 +263,7 @@ mod tests {
         let path = dir.join("test.toml");
         std::fs::write(
             &path,
-            "start='2025-01-02'\nend='2025-01-03'\nindustry_neutralization='industry_l2'\nmarket_cap_neutralization=true\n[duckdb_qdata]\npath='test.duckdb'",
+            "start='2025-01-02'\nend='2025-01-03'\nindustry_neutralization='industry_l2'\nmarket_cap_neutralization=true\n[universe]\nexclude_delisting=false\n[duckdb_qdata]\npath='test.duckdb'",
         )?;
         let db = Connection::open(dir.join("test.duckdb"))?;
         db.execute_batch(include_str!("../../../qdata/src/init.sql"))?;

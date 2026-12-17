@@ -54,7 +54,7 @@ qdata check-index --symbols 000300.SH --start 20260622 --end 20260626
 
 ## PrismAlpha 退市整理期过滤
 
-在回测 TOML 中单独设置股票池选项，或在命令行传入 `--exclude-delisting true`。仅支持 qdata。默认关闭退市整理过滤，原有 ST 开关保持独立。启用后会屏蔽全部板块退市整理期的信号输入，保留持仓估值和收益标签。
+在回测 TOML 中单独设置股票池选项，或在命令行传入 `--exclude-delisting true`。qdata 和聚源均默认排除全部退市整理期股票，ST 开关保持独立。旧 qdata 库需要升级并重采历史状态，临时关闭可用 `--exclude-delisting false`。启用后会屏蔽全部板块退市整理期的信号输入，保留持仓估值和收益标签。
 
 ```toml
 [universe]

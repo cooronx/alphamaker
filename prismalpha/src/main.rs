@@ -78,7 +78,7 @@ struct BacktestArgs {
     /// 是否屏蔽信号日 ST / *ST 的因子输入
     #[arg(long, value_parser = clap::value_parser!(bool))]
     exclude_st: Option<bool>,
-    /// 使用 qdata 时是否独立屏蔽退市整理期股票
+    /// 是否排除所有退市整理期股票（默认开启）
     #[arg(long, value_parser = clap::value_parser!(bool))]
     exclude_delisting: Option<bool>,
     /// 是否包含科创板
@@ -203,13 +203,14 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
     let output_dir = config.output_dir(&selection);
     let batch_layout = selection.uses_batch_layout();
     println!(
-        "Running {} factor(s) [{}] over {}..{} (lag={}, exclude_st={})",
+        "Running {} factor(s) [{}] over {}..{} (lag={}, exclude_st={}, exclude_delisting={})",
         selection.factors.len(),
         selection.label,
         config.start,
         config.end,
         config.label_lag,
-        config.universe.exclude_st
+        config.universe.exclude_st,
+        config.universe.exclude_delisting
     );
     let batch = research::prepare_batch(&config, &db).await?;
     let portfolio_context = batch.portfolio_context()?;
