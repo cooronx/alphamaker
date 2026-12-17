@@ -315,8 +315,8 @@ fn prepare_panel(
             Default::default(),
         )
         .collect()?;
-    let masked = if config.universe.exclude_st {
-        panel::apply_st_mask(sorted, st_events)?
+    let masked = if config.universe.exclude_st || config.universe.exclude_delisting {
+        panel::apply_risk_mask(sorted, st_events, &config.universe)?
     } else {
         panel::mark_unexcluded(sorted)?
     };
@@ -658,7 +658,7 @@ fn audit_text(
     stats: &RunStats,
 ) -> PolarsResult<String> {
     let calendar_days = panel.column(schema::PanelColumn::Date.name())?.n_unique()?;
-    let st_policy = if config.universe.exclude_st {
+    let st_policy = if config.universe.exclude_st || config.universe.exclude_delisting {
         "mask all factor input columns before cross-sectional ranks; retain calendar rows and all label prices"
     } else {
         "no ST masking"
@@ -686,7 +686,9 @@ fn audit_text(
         format!("calendar_days={calendar_days}"),
         format!("off_calendar_rows={}", source.off_calendar),
         format!("universe_rows={}", input.universe.height()),
-        format!("st_excluded_stock_days={}", stats.excluded_count),
+        format!("exclude_st={}", config.universe.exclude_st),
+        format!("exclude_delisting={}", config.universe.exclude_delisting),
+        format!("{}={}", if config.universe.exclude_delisting { "risk_excluded_stock_days" } else { "st_excluded_stock_days" }, stats.excluded_count),
         if source.qdata.is_some() { "st_source=security_status effective intervals; no publication dates" } else { "st_source=LC_SpecialTrade + LC_STIBSpecialNotice; effective date and publication date <= signal date; STAR state from explicit historical name changes, not warning announcements" }.to_owned(),
         format!("st_policy={st_policy}"),
         format!(

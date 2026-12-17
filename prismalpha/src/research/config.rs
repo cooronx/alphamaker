@@ -224,6 +224,8 @@ pub struct UniversePolicy {
     pub prefixes: Vec<String>,
     /// 信号日 ST / *ST 屏蔽因子输入，但保留日历行与全部标签价格。
     pub exclude_st: bool,
+    /// qdata 退市整理期独立过滤，默认保留已有股票池。
+    pub exclude_delisting: bool,
     /// 是否包含科创板（688/689 前缀）。
     pub include_star: bool,
 }
@@ -233,6 +235,7 @@ impl Default for UniversePolicy {
         Self {
             prefixes: DEFAULT_PREFIXES.iter().map(|s| (*s).to_owned()).collect(),
             exclude_st: true,
+            exclude_delisting: false,
             include_star: true,
         }
     }

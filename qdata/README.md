@@ -52,6 +52,16 @@ qdata check-index --symbols 000300.SH --start 20260622 --end 20260626
 
 旧库升级只加列，历史值保留 NULL。重新同步 `status` 和 `limits` 或运行对应日期的 `sync all` 后应用规则。两个入口共享本轮的历史简称缓存。
 
+## PrismAlpha 退市整理期过滤
+
+在回测 TOML 中单独设置股票池选项，或在命令行传入 `--exclude-delisting true`。仅支持 qdata。默认关闭退市整理过滤，原有 ST 开关保持独立。启用后会屏蔽全部板块退市整理期的信号输入，保留持仓估值和收益标签。
+
+```toml
+[universe]
+exclude_st = true
+exclude_delisting = true
+```
+
 ## 在 PrismAlpha 中选择复权口径
 
 在回测 TOML 中设置输入库和复权口径，路径相对于 TOML 文件所在目录。

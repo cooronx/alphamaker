@@ -176,6 +176,7 @@ fn query_star_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Result<Ve
                 published_date,
                 is_st,
                 is_star_st,
+                is_delisting: false,
             });
         }
     }
@@ -222,6 +223,7 @@ pub fn query_stock_st_history(conn: &mut impl Queryable, end: NaiveDate) -> Resu
                 published_date,
                 is_st,
                 is_star_st,
+                is_delisting: false,
             })
         })
         .collect::<Result<_>>()

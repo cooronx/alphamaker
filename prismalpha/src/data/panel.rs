@@ -231,6 +231,15 @@ pub fn build(
 
 /// 屏蔽信号日 ST / *ST 的因子输入列；adjusted_* 标签价格保持不变。
 pub fn apply_st_mask(data: DataFrame, events: &[StEvent]) -> PolarsResult<DataFrame> {
+    apply_risk_mask(data, events, &crate::research::UniversePolicy::default())
+}
+
+/// 只屏蔽信号输入，标签价格和持仓估值保持不变。
+pub fn apply_risk_mask(
+    data: DataFrame,
+    events: &[StEvent],
+    policy: &crate::research::UniversePolicy,
+) -> PolarsResult<DataFrame> {
     let mut history: HashMap<(&str, &str), Vec<&StEvent>> = HashMap::new();
     for event in events {
         history
@@ -257,7 +266,10 @@ pub fn apply_st_mask(data: DataFrame, events: &[StEvent]) -> PolarsResult<DataFr
                                 .rev()
                                 .find(|e| e.effective_date <= day && e.published_date <= day)
                         })
-                        .is_some_and(|e| e.is_st || e.is_star_st)
+                        .is_some_and(|e| {
+                            (policy.exclude_st && (e.is_st || e.is_star_st))
+                                || (policy.exclude_delisting && e.is_delisting)
+                        })
             })
             .collect()
     };
@@ -396,6 +408,7 @@ mod tests {
             published_date: days[published],
             is_st,
             is_star_st,
+            is_delisting: false,
         })
         .collect();
         let filtered = apply_st_mask(original.clone(), &events)?;

@@ -154,16 +154,31 @@ pub fn load(
         );
     }
     let mut st_events = Vec::new();
-    if config.universe.exclude_st {
-        let mut stmt = db.prepare("SELECT symbol,effective_date,valid_to,risk_status FROM security_status
-            JOIN security USING(security_id) WHERE effective_date<=? AND (valid_to IS NULL OR valid_to>?)
-            AND risk_status IS NOT NULL ORDER BY symbol,effective_date")?;
+    if config.universe.exclude_st || config.universe.exclude_delisting {
+        // 关闭退市过滤时兼容没有 is_delisting 列的旧库。
+        let flag = if config.universe.exclude_delisting {
+            "is_delisting"
+        } else {
+            "false"
+        };
+        let mut stmt = db
+            .prepare(&format!(
+                "SELECT symbol,effective_date,valid_to,risk_status,{flag}
+            FROM security_status JOIN security USING(security_id)
+            WHERE effective_date<=? AND (valid_to IS NULL OR valid_to>?)
+            AND (risk_status IS NOT NULL OR {flag}) ORDER BY symbol,effective_date"
+            ))
+            .context("cannot read qdata risk history; upgrade qdata and sync status")?;
         let mut rows = stmt.query([end, start])?;
         let mut seen = false;
         while let Some(r) = rows.next()? {
-            seen = true;
-            let status: String = r.get(3)?;
-            if status != "st" && status != "star_st" {
+            let status = r.get::<_, Option<String>>(3)?;
+            seen |= status.is_some() || !config.universe.exclude_st;
+            let status = status.as_deref().unwrap_or_default();
+            let is_delisting = r.get::<_, Option<bool>>(4)?.context(
+                "missing qdata is_delisting; resync status before enabling exclude_delisting",
+            )?;
+            if status != "st" && status != "star_st" && !is_delisting {
                 continue;
             }
             let date = r.get(1)?;
@@ -174,6 +189,7 @@ pub fn load(
                 published_date: date,
                 is_st: status == "st",
                 is_star_st: status == "star_st",
+                is_delisting,
             };
             st_events.push(event.clone());
             if let Some(until) = r.get::<_, Option<NaiveDate>>(2)? {
@@ -182,6 +198,7 @@ pub fn load(
                     published_date: until,
                     is_st: false,
                     is_star_st: false,
+                    is_delisting: false,
                     ..event
                 });
             }
@@ -289,12 +306,33 @@ mod tests {
             assert_eq!(panel.column(col)?.bool()?.get(1), Some(true));
         }
         assert_eq!(panel.column("can_sell")?.bool()?.get(2), Some(false));
-        let masked = panel::apply_st_mask(panel, &data.st_events)?;
+        let masked = panel::apply_st_mask(panel.clone(), &data.st_events)?;
         assert_eq!(masked.column("open")?.f64()?.get(0), None);
         assert_eq!(masked.column("open")?.f64()?.get(1), Some(10.));
 
         let raw = DatabaseConfig::load(&path)?;
         let config = ResearchConfig::load(&path)?;
+        let mut policy = ResearchConfig::load(&path)?;
+        policy.universe.exclude_delisting = true;
+        let src = raw.duckdb_qdata.as_ref().unwrap();
+        assert!(load(src, &policy, false, false).is_err());
+        let db = Connection::open(dir.join("test.duckdb"))?;
+        db.execute_batch("UPDATE security_status SET is_delisting=false;
+            INSERT INTO security_status(security_id,effective_date,valid_to,name,is_delisting,source)
+            VALUES ('stock:000001.XSHE','2025-01-03','2025-01-06','示例退',true,'test');")?;
+        drop(db);
+        for (exclude_st, exclude_delisting) in
+            [(true, true), (false, true), (true, false), (false, false)]
+        {
+            policy.universe.exclude_st = exclude_st;
+            policy.universe.exclude_delisting = exclude_delisting;
+            let history = load(src, &policy, false, false)?.st_events;
+            let filtered = panel::apply_risk_mask(panel.clone(), &history, &policy.universe)?;
+            let open = filtered.column("open")?.f64()?;
+            assert_eq!(open.get(0).is_none(), exclude_st);
+            assert_eq!(open.get(1).is_none(), exclude_delisting);
+            assert_eq!(open.get(2), Some(10.));
+        }
         let text = std::fs::read_to_string(&path)?;
         std::fs::write(&path, format!("{text}\nadjustment='unknown'"))?;
         assert!(DatabaseConfig::load(&path).is_err());

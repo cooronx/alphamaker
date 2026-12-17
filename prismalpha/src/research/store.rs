@@ -38,6 +38,7 @@ impl FactorVersion {
             warmup_months: u32,
             prefixes: Vec<String>,
             exclude_st: bool,
+            exclude_delisting: bool,
             sources: String,
         }
         let mut prefixes: Vec<_> = config
@@ -56,6 +57,7 @@ impl FactorVersion {
                 warmup_months: config.warmup_months,
                 prefixes,
                 exclude_st: config.universe.exclude_st,
+                exclude_delisting: config.universe.exclude_delisting,
                 sources: db.factor_source_identity()?,
             })?,
         })

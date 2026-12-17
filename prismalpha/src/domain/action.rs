@@ -10,7 +10,7 @@ pub struct AdjustmentEvent {
     pub cumulative_factor: f64,
 }
 
-/// ST / *ST 历史状态事件，包含撤销事件。
+/// ST / *ST 和退市整理期历史状态事件，包含撤销事件。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StEvent {
     pub security: SecurityId,
@@ -18,4 +18,5 @@ pub struct StEvent {
     pub published_date: NaiveDate,
     pub is_st: bool,
     pub is_star_st: bool,
+    pub is_delisting: bool,
 }

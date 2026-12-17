@@ -78,6 +78,9 @@ struct BacktestArgs {
     /// 是否屏蔽信号日 ST / *ST 的因子输入
     #[arg(long, value_parser = clap::value_parser!(bool))]
     exclude_st: Option<bool>,
+    /// 使用 qdata 时是否独立屏蔽退市整理期股票
+    #[arg(long, value_parser = clap::value_parser!(bool))]
+    exclude_delisting: Option<bool>,
     /// 是否包含科创板
     #[arg(long, value_parser = clap::value_parser!(bool))]
     include_star: Option<bool>,
@@ -164,6 +167,9 @@ fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig, R
     }
     if let Some(exclude_st) = args.exclude_st {
         config.universe.exclude_st = exclude_st;
+    }
+    if let Some(value) = args.exclude_delisting {
+        config.universe.exclude_delisting = value;
     }
     if let Some(include_star) = args.include_star {
         config.universe.include_star = include_star;
