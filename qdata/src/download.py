@@ -1,24 +1,23 @@
 """一条命令同步全部表；按交易日／证券提交，控制内存并报告未完成项。"""
 
-from contextlib import ExitStack
-from datetime import date
+from contextlib import closing
 
 from .akshare_source import AKShare
 from .common import DATA_DIR, windows
 from .rules import active
 from .ftshare_source import FTShare, FTShareRateLimit
-from .sync import index_bars, save, stock_day
+from .store import TABLES
+from .sync import index_bars, market_bars, save, snapshot, validate_range
 
 
 def download_all(db, start, end, cache=None, report=print):
-    if not isinstance(start, date) or not isinstance(end, date) or start > end or end > date.today() or end == date.max:
-        raise ValueError("需要有效的历史日期范围，且结束日不能在未来")
-    totals = {dataset: 0 for dataset in ("security", "calendar", "bars", "limits", "suspensions", "market_cap", "factors", "status", "industry")}
+    validate_range(start, end)
+    totals = dict.fromkeys(TABLES, 0)
     failures = []
 
-    def run(label, dataset, action):
+    def run(label, dataset, action, *args):
         try:
-            counts = action()
+            counts = action(*args)
             totals[dataset] += counts["fetched"]
             report(f"{label}：读取 {counts['fetched']}，写入 {counts['written']}")
             return True
@@ -31,12 +30,7 @@ def download_all(db, start, end, cache=None, report=print):
             report(f"失败 {message}")
             return False
 
-    with ExitStack() as stack:
-        ft = FTShare()
-        stack.callback(ft.close)
-        ak = AKShare()
-        stack.callback(ak.close)
-
+    with closing(FTShare()) as ft, closing(AKShare()) as ak:
         report("[1/7] 自动读取沪深股票和指数列表（包括来源可返回的退市证券）")
         stocks = [r for r in ft.securities([], "stock") if active(r, start, end)]
         indices = [r for r in ft.securities([], "index") if active(r, start, end)]
@@ -48,7 +42,6 @@ def download_all(db, start, end, cache=None, report=print):
             counts = save(db, "security", rows, [], [], kind, start, end)
             totals["security"] += counts["fetched"]
         symbols = [r["symbol"] for r in stocks]
-        by_id = {r["security_id"]: r for r in stocks}
 
         report("[2/7] 自动同步交易日历")
         calendar, _ = ft.fetch("calendar", [], "stock", start, end)
@@ -60,12 +53,10 @@ def download_all(db, start, end, cache=None, report=print):
         bar_cache = {}
         for i, d in enumerate(trading, 1):
             daily_stocks = []
+
             def bars():
-                rows = stock_day(stocks, d, ft.daily("bars", stocks, d), end, bar_cache, failures, report)
-                if not rows:
-                    raise ValueError("交易日全市场行情为空，不能确认历史覆盖")
-                counts = save(db, "bars", rows, [], symbols, "stock", d, d)
-                daily_stocks.extend(by_id[r["security_id"]] for r in rows)
+                counts, matched = market_bars(db, ft, stocks, d, end, bar_cache, failures, report)
+                daily_stocks.extend(matched)
                 return counts
 
             bars_ok = run(f"交易日 {i}/{len(trading)} {d} / 日线", "bars", bars)
@@ -73,20 +64,15 @@ def download_all(db, start, end, cache=None, report=print):
                 if dataset == "limits" and not bars_ok:
                     report(f"跳过 交易日 {i}/{len(trading)} {d} / {dataset}：当日日线同步失败，补采日线后重试")
                     continue
-                def daily(dataset=dataset):
-                    rows = ft.daily(dataset, daily_stocks if dataset == "limits" else stocks, d)
-                    return save(db, dataset, rows, [], symbols, "stock", d, d)
-                run(f"交易日 {i}/{len(trading)} {d} / {dataset}", dataset, daily)
+                subset = daily_stocks if dataset == "limits" else stocks
+                run(f"交易日 {i}/{len(trading)} {d} / {dataset}", dataset, snapshot, db, ft, dataset, subset, d)
 
         report(f"[4/7] 同步 {len(indices)} 个沪深指数的日线")
         totals["bars"] += index_bars(db, ft, indices, trading, failures=failures, report=report)
 
         report("[5/7] 按交易日批量同步 FTShare 累计因子")
         for i, d in enumerate(trading, 1):
-            def factors():
-                rows = ft.daily("factors", stocks, d)
-                return save(db, "factors", rows, [], symbols, "stock", d, d)
-            run(f"累计因子 {i}/{len(trading)} {d}", "factors", factors)
+            run(f"累计因子 {i}/{len(trading)} {d}", "factors", snapshot, db, ft, "factors", stocks, d)
 
         report("[6/7] 按月同步历史 ST／*ST 与简称，自动合并有效区间")
         for left, right in windows(start, end):

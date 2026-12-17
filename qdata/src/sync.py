@@ -13,6 +13,11 @@ from .hithink_source import HiThink
 from .store import TABLES, write_batch
 
 
+def validate_range(start, end):
+    if not isinstance(start, date) or not isinstance(end, date) or not start <= end <= date.today():
+        raise ValueError("需要有效的历史日期范围，且结束日不能在未来")
+
+
 def batches(symbols):
     for i in range(0, len(symbols), 10):
         yield symbols[i:i + 10]
@@ -91,66 +96,86 @@ def index_bars(db, ft, indices, trading, *, failures, report=None):
     return total
 
 
+SNAPSHOTS = ("limits", "suspensions", "market_cap", "factors")
+
+
+def market_bars(db, ft, stocks, d, end, cache, failures, report=print):
+    rows = stock_day(stocks, d, ft.daily("bars", stocks, d), end, cache, failures, report)
+    if not rows:
+        raise ValueError(f"{d} 股票日线为空，不能确认历史覆盖")
+    counts = save(db, "bars", rows, [], [r["symbol"] for r in stocks], "stock", d, d)
+    seen = {r["security_id"] for r in rows}
+    return counts, [r for r in stocks if r["security_id"] in seen]
+
+
+def snapshot(db, ft, dataset, stocks, d):
+    rows = ft.daily(dataset, stocks, d)
+    return save(db, dataset, rows, [], [r["symbol"] for r in stocks], "stock", d, d)
+
+
+def market_sync(db, ft, dataset, symbols, trading, end):
+    """单项 --all 与全表同步复用逐日采集和提交。"""
+    cursor = db.execute("""
+        SELECT symbol, security_id, code, board, listed_date, delisted_date FROM security
+        WHERE instrument_type='stock' AND symbol IN (SELECT unnest(?))
+    """, [symbols])
+    columns = [c[0] for c in cursor.description]
+    stocks = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    totals = dict(fetched=0, written=0)
+    failures, cache = [], {}
+    for d in trading:
+        eligible = [r for r in stocks if active(r, d, d)]
+        if not eligible:
+            continue
+        if dataset == "bars":
+            counts, _ = market_bars(db, ft, eligible, d, end, cache, failures)
+        else:
+            counts = snapshot(db, ft, dataset, eligible, d)
+        for key in totals:
+            totals[key] += counts[key]
+    if failures:
+        raise RuntimeError(f"补采未完成，共 {len(failures)} 项，已保留有效行情：{failures[0]}")
+    return totals
+
+
 def sync(db, dataset, symbols, kind, start, end, *, all_symbols=False):
+    validate_range(start, end)
     if dataset not in TABLES:
         raise ValueError(f"未知数据集：{dataset}")
     symbols = list(dict.fromkeys(security(s, kind)["symbol"] for s in symbols))
-    if start > end or end >= date.max:
-        raise ValueError("日期区间无效")
-    if end > date.today():
-        raise ValueError("同步结束日不能晚于今天")
     if dataset not in ("security", "calendar") and not symbols:
         raise ValueError("请指定 --symbols 或先同步 security 再使用 --all")
-    if dataset == "bars":
-        with closing(FTShare()) as ft:
-            trading = sorted({r["calendar_date"] for r in ft.calendar(start, end) if r["is_open"]})
-            if not trading:
-                return dict(fetched=0, written=0)
-            if kind == "index":
-                failures = []
-                total = index_bars(db, ft, ft.securities(symbols, kind), trading, failures=failures)
-                if failures:
-                    raise RuntimeError(f"指数已写入 {total} 条，未完成：" + "；".join(failures))
-                return dict(fetched=total, written=total)
-            failures = []
-            cache = {}
-            if all_symbols:
-                stocks = [dict(symbol=s, security_id=sid, code=code, listed_date=left, delisted_date=right)
-                          for s, sid, code, left, right in db.execute("""
-                              SELECT symbol, security_id, code, listed_date, delisted_date FROM security
-                              WHERE instrument_type='stock' AND symbol IN (SELECT unnest(?))
-                              AND (listed_date IS NULL OR listed_date <= ?)
-                              AND (delisted_date IS NULL OR delisted_date > ?)""", [symbols, end, start]).fetchall()]
-                if not stocks:
-                    return dict(fetched=0, written=0)
-                symbols = [item["symbol"] for item in stocks]
-                total = fetched = 0
-                for d in trading:
-                    if not any(active(r, d, d) for r in stocks):
-                        continue
-                    rows = stock_day(stocks, d, ft.daily("bars", stocks, d), end, cache, failures)
-                    counts = save(db, "bars", rows, [], symbols, kind, d, d)
-                    fetched += counts["fetched"]
-                    total += counts["written"]
-                if failures:
-                    raise RuntimeError(f"补采未完成，共 {len(failures)} 项，已保留有效行情：{failures[0]}")
-                return dict(fetched=fetched, written=total)
-            metadata = ft.securities(symbols, kind)
-            by_day = defaultdict(list)
-            primary, _ = ft.fetch("bars", symbols, kind, start, end, metadata=metadata, allow_empty=True)
-            if set(r["trade_date"] for r in primary).difference(trading):
-                raise ValueError("股票日线含未请求的交易日")
-            for row in primary:
-                by_day[row["trade_date"]].append(row)
-            rows = [row for d in trading for row in stock_day(metadata, d, by_day[d], end, cache, failures)]
-            counts = save(db, dataset, rows, metadata, symbols, kind, start, end)
-            if failures:
-                raise RuntimeError(f"补采未完成，共 {len(failures)} 项，已保留有效行情：{failures[0]}")
-            return counts
     with closing(AKShare() if dataset == "industry" else FTShare()) as client:
-        # ponytail: 串行、单批事务；全市场长区间内存不足时改为按证券提交并报告各批结果。
-        rows, metadata = client.fetch(dataset, symbols, kind, start, end)
-    return save(db, dataset, rows, metadata, symbols, kind, start, end)
+        if dataset != "bars" and not (kind == "stock" and all_symbols and dataset in SNAPSHOTS):
+            rows, metadata = client.fetch(dataset, symbols, kind, start, end)
+            return save(db, dataset, rows, metadata, symbols, kind, start, end)
+
+        trading = sorted({r["calendar_date"] for r in client.calendar(start, end) if r["is_open"]})
+        if not trading:
+            return dict(fetched=0, written=0)
+        if kind == "stock" and all_symbols:
+            return market_sync(db, client, dataset, symbols, trading, end)
+
+        metadata = client.securities(symbols, kind)
+        failures = []
+        if kind == "index":
+            total = index_bars(db, client, metadata, trading, failures=failures)
+            if failures:
+                raise RuntimeError(f"指数已写入 {total} 条，未完成：" + "；".join(failures))
+            return dict(fetched=total, written=total)
+
+        by_day = defaultdict(list)
+        primary, _ = client.fetch("bars", symbols, kind, start, end, metadata=metadata, allow_empty=True)
+        for row in primary:
+            by_day[row["trade_date"]].append(row)
+        if by_day.keys() - set(trading):
+            raise ValueError("股票日线含未请求的交易日")
+        cache = {}
+        rows = [row for d in trading for row in stock_day(metadata, d, by_day[d], end, cache, failures)]
+        counts = save(db, dataset, rows, metadata, symbols, kind, start, end)
+        if failures:
+            raise RuntimeError(f"补采未完成，共 {len(failures)} 项，已保留有效行情：{failures[0]}")
+        return counts
 
 
 def save(db, dataset, rows, metadata, symbols, kind, start, end):

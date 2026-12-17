@@ -157,6 +157,10 @@ def check_sync():
         ft_client.fetch.return_value = ([factor | {"ex_date": date(2020, 1, 1)}], [ft])
         rejects(lambda: sync(db, "factors", ["000001.XSHE"], "stock", d, d))
         assert db.execute("SELECT count(*) FROM adjustment_factor").fetchone() == (0,)
+        ft_client.calendar.return_value = [dict(calendar_date=d, is_open=True)]
+        ft_client.daily.side_effect = [[factor]]
+        assert sync(db, "factors", ["000001.SZ"], "stock", d, d, all_symbols=True)["written"] == 1
+        assert ft_client.daily.call_args.args[0] == "factors"
 
     # FTShare 转换使用真实接口契约；fake 只替代网络，不替代适配器或数据库。
     source = FTShare.__new__(FTShare)
