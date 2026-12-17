@@ -110,9 +110,7 @@ def factor_client(path: str | Path):
     database = Path(config["path"]).expanduser()
     if not database.is_absolute() and str(database) != ":memory:":
         database = config_path.parent / database
-    if str(database) != ":memory:":
-        database.parent.mkdir(parents=True, exist_ok=True)
-    return duckdb.connect(str(database))
+    return duckdb.connect(str(database), read_only=str(database) != ":memory:")
 
 
 def _placeholders(values: Sequence[Any]) -> str:

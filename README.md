@@ -5,50 +5,44 @@ LightGBM 将多个已入库因子合成为选股分数。默认预测未来 5 �
 
 ## 安装与运行
 
-下面命令均在仓库根目录执行，需要 Python 3.11+。数据库连接继续读取被 Git 忽略的
-`config.local.toml`；训练参数在 `portfolio_maker/config.example.toml`，其中相对路径以
-该配置文件所在目录为基准。
+使用 Python 3.11+，在本仓库根目录执行以下命令。
 
 ```sh
 python3 -m venv .venv
-.venv/bin/python -m pip install -e ./portfolio_maker
-cargo build --release
+source .venv/bin/activate
+python -m pip install -e .
+portfolio-maker --help
 ```
 
-先导出一份标签、股票池和回测行情快照。该步骤只读取 CQuote、Gildata，
-不重新计算因子，也不写数据库。起止日期覆盖后面的训练、验证和测试区间。
+[训练配置](config.example.toml)默认与 PrismAlpha 平级部署。配置内的相对路径以配置文件所在目录为准。可复制为 `config.local.toml` 并在下列命令中替换配置文件名。
+
+- `prepare` 读取快照和因子库。`database_config` 默认指向 `../prismalpha/config.local.toml`，也可指定只含 `[duckdb_factor]` 和 `path` 的 TOML。因子库路径相对于该 TOML 解析，程序只读打开数据库。
+- `train` 和 `predict` 使用本地快照和缓存，无需安装 Rust。
+- 导出快照和执行回测需要 PrismAlpha。默认使用 `../prismalpha/target/release/prismalpha`，回测时可用 `--rust-bin` 指定其他路径。
+
+### 准备快照
+
+已有匹配的快照时可跳过。首次运行先编译 PrismAlpha，再导出标签、股票池和回测行情。起止日期需覆盖训练、验证和测试区间。股票池和费用沿用 PrismAlpha 的配置，要求 `label_lag=1`。
 
 ```sh
-target/release/prismalpha export-training-data \
-  --config config.local.toml --start 2022-01-01 --end 2026-09-26 \
-  --output-dir .data/portfolio_maker/snapshot
+cargo build --release --manifest-path ../prismalpha/Cargo.toml
+mkdir -p .data
+../prismalpha/target/release/prismalpha export-training-data \
+  --config ../prismalpha/config.local.toml --start 2022-01-01 --end 2026-09-26 \
+  --output-dir .data/snapshot
 ```
 
-股票池和费用沿用 `config.local.toml`，要求 `label_lag=1`（默认值）。
-从 `[duckdb_factor]` 指定的 DuckDB 文件读取所选因子，按历史股票池拼成月度 Parquet。
-因子缺失保留为 NaN，零值仍是有效值。相对数据库路径以 `database_config` 所在目录为基准。
+### 训练与回测
+
+准备阶段按历史股票池生成月度 Parquet。因子缺失保留为 NaN，零值仍是有效值。
 
 ```sh
-.venv/bin/python -m portfolio_maker prepare --config portfolio_maker/config.example.toml
-.venv/bin/python -m portfolio_maker train --config portfolio_maker/config.example.toml
-```
-
-对模型和简单等权基线分别回测。两者使用同一快照、相同调仓起点与费用规则。
-
-```sh
-.venv/bin/python -m portfolio_maker backtest --config portfolio_maker/config.example.toml
-.venv/bin/python -m portfolio_maker backtest --config portfolio_maker/config.example.toml \
-  --scores .data/portfolio_maker/run_5d/baseline_scores.csv \
-  --output-dir .data/portfolio_maker/run_5d/baseline_backtest
-```
-
-也可直接调用 Rust，完全不需要数据库：
-
-```sh
-target/release/prismalpha backtest-scores \
-  --data-dir .data/portfolio_maker/snapshot \
-  --scores .data/portfolio_maker/run_5d/scores.csv \
-  --output-dir .data/portfolio_maker/run_5d/direct_backtest
+portfolio-maker prepare --config config.example.toml
+portfolio-maker train --config config.example.toml
+portfolio-maker backtest --config config.example.toml
+portfolio-maker backtest --config config.example.toml \
+  --scores .data/run_5d/baseline_scores.csv \
+  --output-dir .data/run_5d/baseline_backtest
 ```
 
 对缓存中的最新交易日打分，不要求该日已经有未来收益标签；也可指定 `--date YYYY-MM-DD`。
@@ -56,8 +50,8 @@ target/release/prismalpha backtest-scores \
 使用新的 `cache_dir` 执行 prepare，然后保持原 `output_dir` 执行 predict。
 
 ```sh
-.venv/bin/python -m portfolio_maker predict --config portfolio_maker/config.example.toml \
-  --output .data/portfolio_maker/latest_scores.csv
+portfolio-maker predict --config config.example.toml \
+  --output .data/latest_scores.csv
 ```
 
 所有输出目录/预测文件均拒绝覆盖；新实验修改配置中的目录。准备或训练中断后可能留下
@@ -115,17 +109,17 @@ manifest 保留相同记录，预测会比较全部三个字段，因此同名�
 收益标签使用。现有画图脚本可继续使用：
 
 ```sh
-python3 scripts/plot_backtest.py .data/portfolio_maker/run_5d/backtest --horizon 5
+python3 ../prismalpha/scripts/plot_backtest.py .data/run_5d/backtest --horizon 5
 ```
 
 ## 验证
 
 ```sh
-cargo test --offline
-cargo build --offline
-.venv/bin/python -m portfolio_maker.test_pipeline --rust-bin target/debug/prismalpha
-# 可选：连接真实因子库，同时核对 UUID 过滤结果与独立计数。
-.venv/bin/python -m portfolio_maker.test_pipeline --database-config config.local.toml
+# 独立运行合成数据测试
+python -m test.test_pipeline
+# 可选，验证真实因子库读取和 Rust 回测
+python -m test.test_pipeline --database-config ../prismalpha/config.local.toml \
+  --rust-bin ../prismalpha/target/release/prismalpha
 ```
 
 检查包括旧库缺失版本的拒绝、同版本新缓存预测、公式/配置/代码版本不匹配的拒绝、旧缓存训练的拒绝、NaN/零值保留、按日期剔除跨界标签、完整训练/预测/模型重载、未来收益缺失时
@@ -153,7 +147,4 @@ Rust 检查快照导出、前导零、重复分数、非有限值和整日缺失
 本轮模型提高了全截面排序指标，Q10 收益尚未超过等权基线。没有据样本外结果
 修改训练参数；该结果用于建立首轮对照，不作为后续修改后的独立测试。
 
-数据快照与缓存、9 个模型、分数、报告和图表均保存在被 Git 忽略的
-`.data/portfolio_maker/`。本轮详细结果见
-`.data/portfolio_maker/run_5d/training_report.md`，最新日期评分见同目录
-`latest_scores.csv`。数据库口令、训练数据和模型文件不进入版本库。
+上述历史实验文件保存在 PrismAlpha 的 `.data/portfolio_maker/`，本机可通过 `.data/history/` 访问。新实验写入本仓库的 `.data/`。数据、模型和本地配置不进入 Git。

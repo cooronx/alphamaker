@@ -31,7 +31,7 @@ def main():
         if name == "backtest":
             command.add_argument("--scores", type=Path)
             command.add_argument("--output-dir", type=Path)
-            command.add_argument("--rust-bin", type=Path, default=Path("target/release/prismalpha"))
+            command.add_argument("--rust-bin", type=Path, default=Path("../prismalpha/target/release/prismalpha"))
     args = parser.parse_args()
     config: MakerConfig | None = None
     try:

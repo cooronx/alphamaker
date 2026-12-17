@@ -1,4 +1,4 @@
-"""Run: python -m portfolio_maker.test_pipeline [--rust-bin target/debug/prismalpha]."""
+"""Run: python -m test.test_pipeline [--rust-bin ../prismalpha/target/debug/prismalpha]."""
 
 import argparse
 from dataclasses import replace
@@ -13,10 +13,10 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from .config import DatasetConfig, MakerConfig, TrainingConfig
-from .data import digest, factor_client, load_dataset, prepare, read_factor_values, read_manifest
-from .evaluate import daily_ic
-from .train import predict, purged_samples, train
+from portfolio_maker.config import DatasetConfig, MakerConfig, TrainingConfig
+from portfolio_maker.data import digest, factor_client, load_dataset, prepare, read_factor_values, read_manifest
+from portfolio_maker.evaluate import daily_ic
+from portfolio_maker.train import predict, purged_samples, train
 
 
 def synthetic_snapshot(root):
@@ -60,7 +60,7 @@ def synthetic_snapshot(root):
     values = pd.DataFrame(factors)
 
     source = duckdb.connect(":memory:")
-    source.execute((Path(__file__).resolve().parent.parent / "init.sql").read_text())
+    source.execute((Path(__file__).with_name("factor_schema.sql")).read_text())
     source.executemany(
         "INSERT INTO factor_meta (factor_name, factor_id, start_date, end_date) VALUES (?, ?, ?, ?)",
         [("alpha001", ids[0], days[0].date(), days[-1].date()),
