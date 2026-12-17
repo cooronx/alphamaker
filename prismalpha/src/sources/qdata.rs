@@ -47,7 +47,10 @@ pub fn load(
     let mut benchmark = Vec::new();
     let mut stmt = db.prepare(
         "SELECT symbol, trade_date, open::DOUBLE, high::DOUBLE, low::DOUBLE,
-        close::DOUBLE, volume::DOUBLE, amount::DOUBLE, limit_up::DOUBLE, limit_down::DOUBLE,
+        close::DOUBLE, volume::DOUBLE, amount::DOUBLE,
+        -- FTShare 个别限价偏离整分 0.000001 元，在转浮点前消除尾差。
+        if(abs(limit_up-round(limit_up,2))=0.000001,round(limit_up,2),limit_up)::DOUBLE,
+        if(abs(limit_down-round(limit_down,2))=0.000001,round(limit_down,2),limit_down)::DOUBLE,
         is_suspended, has_price_limit IS NULL, instrument_type
         FROM daily_bar JOIN security USING(security_id)
         WHERE (instrument_type='stock' AND trade_date BETWEEN ? AND ?)
@@ -231,10 +234,12 @@ mod tests {
         ('stock:000001.XSHE','000001.XSHE','000001','XSHE','stock','test'),
         ('index:000300.XSHG','000300.XSHG','000300','XSHG','index','test');
         INSERT INTO trade_calendar SELECT market,d,true,'test',now() FROM security CROSS JOIN
-        (VALUES (DATE '2025-01-02'),(DATE '2025-01-03')) days(d);
+        (VALUES (DATE '2025-01-02'),(DATE '2025-01-03'),(DATE '2025-01-06')) days(d);
         INSERT INTO daily_bar(security_id,trade_date,open,high,low,close,volume,amount,source)
         SELECT security_id,calendar_date,10,12,9,11,100,1050,'test' FROM security JOIN trade_calendar USING(market);
         UPDATE daily_bar SET has_price_limit=false,price_limit_source='test' WHERE trade_date='2025-01-03' AND security_id LIKE 'stock:%';
+        UPDATE daily_bar SET has_price_limit=true,price_limit_source='ftshare',limit_down=9.999999,limit_up=12.345
+        WHERE trade_date='2025-01-06' AND security_id LIKE 'stock:%';
         INSERT INTO adjustment_factor VALUES ('stock:000001.XSHE','2025-01-02',2,'test',now());
         INSERT INTO security_status VALUES ('stock:000001.XSHE','2025-01-02','2025-01-03','star_st',NULL,'test',now());
         INSERT INTO industry_membership VALUES ('stock:000001.XSHE','shenwan','2021','2025-01-02','2025-01-03','a',NULL,'b',NULL,'test',now());
@@ -249,6 +254,7 @@ mod tests {
         .await?;
         std::fs::remove_dir_all(dir)?;
         assert_eq!(data.benchmark.len(), 2);
+        assert_eq!(data.quotes[2].limits.up, Some(12.345));
         let (panel, _) = panel::build(
             data.calendar.as_slice(),
             data.quotes,
@@ -263,6 +269,7 @@ mod tests {
             assert_eq!(panel.column(col)?.bool()?.get(0), Some(false));
             assert_eq!(panel.column(col)?.bool()?.get(1), Some(true));
         }
+        assert_eq!(panel.column("can_sell")?.bool()?.get(2), Some(false));
         let masked = panel::apply_st_mask(panel, &data.st_events)?;
         assert_eq!(masked.column("open")?.f64()?.get(0), None);
         assert_eq!(masked.column("open")?.f64()?.get(1), Some(10.));
