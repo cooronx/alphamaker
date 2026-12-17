@@ -7,12 +7,7 @@ from .akshare_source import AKShare
 from .common import DATA_DIR, windows
 from .ftshare_source import FTShare, FTShareRateLimit
 from .hithink_source import HiThink
-from .sync import index_bars, save
-
-
-def active(item, start, end):
-    return ((not item.get("listed_date") or item["listed_date"] <= end)
-            and (not item.get("delisted_date") or item["delisted_date"] > start))
+from .sync import active, index_bars, save, stock_days
 
 
 def download_all(db, start, end, cache=None, report=print):
@@ -60,13 +55,14 @@ def download_all(db, start, end, cache=None, report=print):
         totals["calendar"] += counts["fetched"]
         trading = sorted({r["calendar_date"] for r in calendar if r["is_open"]})
 
-        report("[3/7] 下载同花顺全市场日线，按日同步 FTShare 涨跌停价、停牌和历史总市值")
-        stock_days = ths.stock_days(symbols, trading)
-        stack.callback(stock_days.close)
+        report("[3/7] 下载同花顺全市场日线并用 FTShare 补缺，按日同步 FTShare 涨跌停价、停牌和历史总市值")
+        primary = ths.stock_days(symbols, trading)
+        stack.callback(primary.close)
+        daily_bars = stock_days(ft, stocks, trading, primary, failures, report)
         for i, d in enumerate(trading, 1):
             daily_stocks = []
             def bars():
-                rows = next(stock_days, [])
+                rows = next(daily_bars, [])
                 if not rows:
                     raise ValueError("交易日全市场行情为空，不能确认历史覆盖")
                 counts = save(db, "bars", rows, [], symbols, "stock", d, d)
@@ -84,7 +80,7 @@ def download_all(db, start, end, cache=None, report=print):
                     return save(db, dataset, rows, [], symbols, "stock", d, d)
                 run(f"交易日 {i}/{len(trading)} {d} / {dataset}", dataset, daily)
 
-        stock_days.close()
+        primary.close()
         report(f"[4/7] 同步 {len(indices)} 个沪深指数的日线")
         totals["bars"] += index_bars(db, ft, indices, trading, failures=failures, report=report)
 

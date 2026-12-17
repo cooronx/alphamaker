@@ -159,7 +159,7 @@ class FTShare:
                                     since_ts_millis=millis(left), until_ts_millis=millis(right + timedelta(days=1)) - 1)
                     # 逐段检查，避免早年为空、近年有数据时把多年区间误报为成功。
                     # 纯休市区间可以合法为空；上市前和退市后的已知区间已在上面裁掉。
-                    if not raw and (options.get("trading_days") or any(r["is_open"] for r in self.calendar(left, right))):
+                    if not raw and not options.get("allow_empty") and (options.get("trading_days") or any(r["is_open"] for r in self.calendar(left, right))):
                         raise ValueError(f"{symbol} {left} 至 {right} 日线为空，不能确认历史覆盖")
                     for r in raw:
                         row = self.bar_row(r, item)

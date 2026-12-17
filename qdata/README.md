@@ -42,6 +42,8 @@ qdata check-index --symbols 000300.SH --start 20260622 --end 20260626
 
 `sync all` 分批提交。失败时保留已完成批次，可重跑同一命令补采。更多参数见 `qdata sync --help`。
 
+股票日线以同花顺为主。同步全表或股票日线时，按交易日及上市区间检查缺口，使用 FTShare 未复权日线补采，来源见 `daily_bar.source`。指定已退市股票时直接请求 FTShare。已有同花顺记录优先保留，两边都缺少的交易日会报告，程序不填造价格。单独运行 `sync bars --all` 前请确保证券主表已包含退市股票。需要配套限价与停牌时使用 `sync all`。
+
 ## 本地测试
 
 ```sh

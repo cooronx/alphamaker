@@ -1,5 +1,6 @@
-"""按数据集同步；不在失败时静默切源或估算缺失数据。"""
+"""按数据集同步，股票日线只补真实缺口，不估算价格。"""
 
+from collections import defaultdict
 from contextlib import closing
 from datetime import date
 from itertools import groupby
@@ -16,9 +17,53 @@ def batches(symbols):
         yield symbols[i:i + 10]
 
 
-def missing_bars(rows, symbols, kind):
-    seen = {r["security_id"] for r in rows}
-    return [s for s in symbols if f"{kind}:{s}" not in seen]
+def active(item, start, end):
+    return ((not item.get("listed_date") or item["listed_date"] <= end)
+            and (not item.get("delisted_date") or item["delisted_date"] > start))
+
+
+def stock_days(ft, stocks, trading, primary, failures, report=print):
+    """只补同花顺缺失的证券日。首次缺口取到年末，跨年释放缓存。"""
+    for year, group in groupby(trading, key=lambda d: d.year):
+        dates = list(group)
+        cache = {}
+        missing = {}
+        filled = 0
+        for d in dates:
+            rows = next(primary, None)
+            if rows is None:
+                raise ValueError(f"{d} 同花顺行情流提前结束")
+            seen = {r["security_id"] for r in rows}
+            for item in stocks:
+                sid = item["security_id"]
+                if sid in seen or not active(item, d, d):
+                    continue
+                if sid not in cache:
+                    cache[sid] = {}
+                    try:
+                        bars, _ = ft.fetch("bars", [item["symbol"]], "stock", d, dates[-1],
+                                           metadata=[item], allow_empty=True)
+                        for bar in bars:
+                            day = bar["trade_date"]
+                            if bar["security_id"] != sid or day in cache[sid]:
+                                raise ValueError("FTShare 补采证券错误或日期重复")
+                            cache[sid][day] = bar
+                    except FTShareRateLimit:
+                        raise
+                    except Exception as exc:
+                        cache[sid].clear()
+                        failures.append(f"{item['symbol']} {d} 至 {dates[-1]} 补采失败：{exc}")
+                        report(failures[-1])
+                if d in cache[sid]:
+                    rows.append(cache[sid][d])
+                    filled += 1
+                else:
+                    missing.setdefault(sid, d)
+            if d == dates[-1] and cache:
+                report(f"{year} 年 FTShare 补回 {filled} 条日线，仍有 {len(missing)} 只股票存在缺口")
+                for sid, first in missing.items():
+                    report(f"{sid} 首个缺失交易日 {first}")
+            yield rows
 
 
 def index_bars(db, ft, indices, trading, *, failures, report=None):
@@ -75,22 +120,46 @@ def sync(db, dataset, symbols, kind, start, end, *, all_symbols=False):
                 if failures:
                     raise RuntimeError(f"指数已写入 {total} 条，未完成：" + "；".join(failures))
                 return dict(fetched=total, written=total)
-            hithink = HiThink()
+            failures = []
             if all_symbols:
-                total = 0
-                for d, rows in zip(trading, hithink.stock_days(symbols, trading), strict=True):
-                    if not rows:
-                        raise ValueError(f"{d} 同花顺股票日线为空")
-                    total += save(db, "bars", rows, [], symbols, kind, d, d)["written"]
-                return dict(fetched=total, written=total)
+                stocks = [dict(symbol=s, security_id=sid, listed_date=left, delisted_date=right)
+                          for s, sid, left, right in db.execute("""
+                              SELECT symbol, security_id, listed_date, delisted_date FROM security
+                              WHERE instrument_type='stock' AND symbol IN (SELECT unnest(?))
+                              AND (listed_date IS NULL OR listed_date <= ?)
+                              AND (delisted_date IS NULL OR delisted_date > ?)""", [symbols, end, start]).fetchall()]
+                if not stocks:
+                    return dict(fetched=0, written=0)
+                symbols = [item["symbol"] for item in stocks]
+                total = fetched = 0
+                with closing(HiThink().stock_days(symbols, trading)) as primary:
+                    days = stock_days(ft, stocks, trading, primary, failures)
+                    for d, rows in zip(trading, days, strict=True):
+                        if not rows:
+                            raise ValueError(f"{d} 股票日线为空")
+                        counts = save(db, "bars", rows, [], symbols, kind, d, d)
+                        fetched += counts["fetched"]
+                        total += counts["written"]
+                if failures:
+                    raise RuntimeError(f"补采未完成，已保留有效行情：{failures[0]}")
+                return dict(fetched=fetched, written=total)
             metadata = ft.securities(symbols, kind)
-        rows = []
-        for batch in batches(symbols):
-            rows.extend(hithink.batch(batch, kind, start, end))
-        missing = missing_bars(rows, symbols, kind)
-        if missing:
-            raise ValueError(f"股票日线为空：{','.join(missing)}")
-        return save(db, dataset, rows, metadata, symbols, kind, start, end)
+            by_day = defaultdict(list)
+            # 已退市代码会使同花顺整批请求失败，直接用 FTShare 补采。
+            current = [r["symbol"] for r in metadata if not r.get("delisted_date")]
+            hithink = HiThink() if current else None
+            for batch in batches(current):
+                for row in hithink.batch(batch, kind, start, end):
+                    by_day[row["trade_date"]].append(row)
+            primary = (by_day[d] for d in trading)
+            rows = [row for day in stock_days(ft, metadata, trading, primary, failures) for row in day]
+            if failures:
+                raise RuntimeError(failures[0])
+            seen = {r["security_id"] for r in rows}
+            missing = [s for s in symbols if f"stock:{s}" not in seen]
+            if missing:
+                raise ValueError(f"股票日线为空：{','.join(missing)}")
+            return save(db, dataset, rows, metadata, symbols, kind, start, end)
     with closing(AKShare() if dataset == "industry" else FTShare()) as client:
         # ponytail: 串行、单批事务；全市场长区间内存不足时改为按证券提交并报告各批结果。
         rows, metadata = client.fetch(dataset, symbols, kind, start, end)

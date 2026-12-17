@@ -19,10 +19,10 @@ TABLES = {
 }
 
 
-def source_for(dataset, kind="stock"):
-    if dataset == "bars" and kind == "index":
-        return "ftshare"
-    return {"industry": "akshare", "bars": "hithink"}.get(dataset, "ftshare")
+def sources_for(dataset, kind="stock"):
+    if dataset == "bars" and kind == "stock":
+        return ("hithink", "ftshare")
+    return ("akshare",) if dataset == "industry" else ("ftshare",)
 
 
 def initialize(db):
@@ -91,13 +91,14 @@ def write_batch(db, dataset, rows, securities=()):
     table, keys = TABLES[dataset]
     db.execute("BEGIN")
     try:
+        written = len(rows)
         _upsert_securities(db, securities)
         source_field = {"limits": "price_limit_source", "suspensions": "suspension_source"}.get(dataset, "source")
         if dataset != "security":
             for row in rows:
-                expected = source_for(dataset, row.get("security_id", "").partition(":")[0])
-                if row.get(source_field) != expected:
-                    raise ValueError(f"{dataset} 来源必须为 {expected}")
+                expected = sources_for(dataset, row.get("security_id", "").partition(":")[0])
+                if row.get(source_field) not in expected:
+                    raise ValueError(f"{dataset} 来源必须为 {' / '.join(expected)}")
         if dataset == "security":
             _upsert_securities(db, rows)
         elif dataset in ("status", "industry"):
@@ -122,20 +123,20 @@ def write_batch(db, dataset, rows, securities=()):
                 for row in merged:
                     _write(db, table, keys, row)
         else:
-            _bulk(db, dataset, rows)
+            written = _bulk(db, dataset, rows)
         db.execute("COMMIT")
     except BaseException:
         db.execute("ROLLBACK")
         raise
     finally:
         db.unregister("_qdata_batch")
-    return dict(written=len(rows))
+    return dict(written=written)
 
 
 def _bulk(db, dataset, rows):
     import pandas as pd
     if not rows:
-        return
+        return 0
     table, keys = TABLES[dataset]
     columns = list(dict.fromkeys(k for r in rows for k in r))
     allowed = {c[0] for c in db.execute(f"DESCRIBE {table}").fetchall()} - {"updated_at"}
@@ -178,9 +179,11 @@ def _bulk(db, dataset, rows):
         matched = " AND ".join(f"{table}.{k} = b.{k}" for k in keys)
         db.execute(f"UPDATE {table} SET {patch} FROM _qdata_batch b WHERE {matched}")
     else:
+        protect = " WHERE daily_bar.source <> 'hithink' OR excluded.source = 'hithink'" if dataset == "bars" else ""
         db.execute(f"INSERT INTO {table} ({','.join(columns)}) SELECT {','.join(columns)} FROM _qdata_batch "
                    f"ON CONFLICT ({','.join(keys)}) DO UPDATE SET "
-                   + ",".join(updates + ["updated_at = now()"]))
+                   + ",".join(updates + ["updated_at = now()"]) + protect)
+    return db.fetchone()[0]
 
 
 def _upsert_securities(db, rows):

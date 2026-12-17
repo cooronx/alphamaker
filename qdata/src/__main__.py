@@ -8,7 +8,7 @@ import duckdb
 
 from .common import DATA_DIR, day
 from .download import download_all
-from .store import TABLES, initialize, source_for
+from .store import TABLES, initialize, sources_for
 from .sync import check_indices, sync
 
 
@@ -58,7 +58,7 @@ def main() -> None:
                         "SELECT symbol FROM security WHERE instrument_type = ? ORDER BY symbol", [args.kind]).fetchall()]
                     if not symbols:
                         raise ValueError("本地证券主表为空，请先同步 security")
-                source = source_for(args.dataset, args.kind)
+                source = " + ".join(sources_for(args.dataset, args.kind))
                 counts = sync(connection, args.dataset, symbols, args.kind,
                               args.start or date.today(), args.end or date.today(),
                               all_symbols=args.all)

@@ -110,6 +110,25 @@ def check_sync():
         assert sync(db, "bars", ["sz.000001", "000001.SZ"], "stock", d, d)["written"] == 1
         ths.return_value.batch.assert_called_once_with(["000001.XSHE"], "stock", d, d)
         ft_client.close.assert_called_once_with()
+        # 缺日补采不能覆盖同花顺，跨日使用同一批 FTShare 年度结果。
+        last = d + timedelta(days=2)
+        ft_client.calendar.return_value = [dict(calendar_date=d + timedelta(days=i), is_open=True) for i in range(3)]
+        def iter_days(*_):
+            yield []
+            yield [bar | dict(trade_date=d + timedelta(days=1))]
+            yield []
+        ths.return_value.stock_days.side_effect = iter_days
+        ft_client.fetch.return_value = ([bar | dict(trade_date=d + timedelta(days=i), source="ftshare",
+                                                   close=Decimal(10)) for i in range(3)], [])
+        sync(db, "bars", ["000001.SZ"], "stock", d, last, all_symbols=True)
+        assert ft_client.fetch.call_count == 1
+        assert db.execute("SELECT source, close FROM daily_bar ORDER BY trade_date").fetchall() == [
+            ("hithink", 11), ("hithink", 11), ("ftshare", 10)]
+        ft_client.securities.return_value = [ft | dict(delisted_date=last + timedelta(days=1))]
+        sync(db, "bars", ["000001.SZ"], "stock", d, last)
+        assert ths.return_value.batch.call_count == 1
+        assert db.execute("SELECT count(*) FROM daily_bar").fetchone() == (3,)
+
         assert sync(db, "industry", ["000001.XSHE"], "stock", start, end)["written"] == 2
         ak_client.close.assert_called_once_with()
         assert db.execute("SELECT name,source FROM security").fetchone() == ("平安银行", "ftshare")

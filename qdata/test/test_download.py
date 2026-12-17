@@ -168,6 +168,10 @@ def check_download():
         if dataset == "calendar":
             return [dict(market=m, calendar_date=day, is_open=True, source="ftshare")
                     for day in trading for m in ("XSHG", "XSHE")], []
+        if dataset == "bars" and args[1] == "stock":
+            assert args[0] == [future["symbol"]] and args[2:] == (trading[1], trading[2])
+            return [bar | dict(security_id=future["security_id"], trade_date=day, source="ftshare")
+                    for day in trading[1:]], []
         return fetch_ft(dataset, *args, **options)
     ft.fetch.side_effect = fetch_three
     def daily_three(dataset, metadata, day):
@@ -180,6 +184,11 @@ def check_download():
         initialize(db)
         summary = download_all(db, d, trading[-1], report=lambda message: None)
         assert summary["factors"] == 2
+        assert summary["bars"] == 8
+        assert db.execute("SELECT count(*) FROM daily_bar WHERE security_id=? AND source='ftshare'",
+                          [future["security_id"]]).fetchone() == (2,)
+        assert len(next(call.args[1] for call in reversed(ft.daily.call_args_list)
+                        if call.args[0] == "limits")) == 2
         assert db.execute("SELECT ex_date,cumulative_factor FROM adjustment_factor ORDER BY ex_date").fetchall() == [
             (d, factor["cumulative_factor"]), (trading[-1], factor["cumulative_factor"] + 1)]
 
