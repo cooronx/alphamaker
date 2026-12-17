@@ -1,43 +1,19 @@
 """证券代码有效期、交易制度与风险区间。所有判断只依赖传入的历史资料。"""
 
-import csv
 from bisect import bisect_right
-from copy import deepcopy
 from datetime import date, timedelta
-from importlib.resources import files
 
-from .common import day, intervals, security
-
-
-# 换码不等于退市。代码有效期与公司上市期分别记录，统一取交集。
-HISTORICAL = {}
-VALID_FROM = {}
-VALID_TO = {}
-with files("qdata").joinpath("code_changes.csv").open(encoding="utf-8") as changes:
-    for change in csv.DictReader(changes):
-        old = security(change["old_symbol"], source="manual")
-        new = security(change["new_symbol"])
-        old.update(listed_date=day(change["listed_date"]), board=change["board"])
-        HISTORICAL[old["symbol"]] = (new["symbol"], old)
-        VALID_FROM[new["security_id"]] = VALID_TO[old["security_id"]] = date.fromisoformat(change["effective_date"])
+from .common import intervals
 
 
 def lifetime(item):
-    sid = item["security_id"]
-    return (max(item.get("listed_date") or date.min, VALID_FROM.get(sid, date.min)),
-            min(item.get("delisted_date") or date.max, VALID_TO.get(sid, date.max)))
+    return (max(item.get("listed_date") or date.min, item.get("valid_from") or date.min),
+            min(item.get("delisted_date") or date.max, item.get("valid_to") or date.max))
 
 
 def active(item, start, end):
     left, right = lifetime(item)
     return left <= end and start < right and left < right
-
-
-def include_historical(rows, symbols):
-    returned = {r["symbol"] for r in rows}
-    for symbol, (successor, item) in HISTORICAL.items():
-        if symbol not in returned and (symbol in symbols or (not symbols and successor in returned)):
-            rows.append(deepcopy(item))
 
 
 # 各板块首批注册制新股的上市日。

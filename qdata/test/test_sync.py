@@ -114,6 +114,8 @@ def check_sync():
 
     # 单项命令与全量采集必须走同一写入路径，来源按数据集固定。
     ft_client = Mock()
+    ft_client.code_changes.return_value = [dict(old="000009.XSHE", new="000010.XSHE", start=date(1991,4,3),
+                                               switch=date(2000,1,1), last_trade=None, first_trade=None)]
     ft_client.calendar.return_value = [dict(calendar_date=d, is_open=True)]
     ft_client.securities.return_value = [ft]
     ak_client = Mock(fetch=Mock(return_value=(rows, metadata)))
@@ -153,7 +155,7 @@ def check_sync():
 
         assert sync(db, "industry", ["000001.XSHE"], "stock", start, end)["written"] == 2
         ak_client.close.assert_called_once_with()
-        assert db.execute("SELECT name,source FROM security").fetchone() == ("平安银行", "ftshare")
+        assert db.execute("SELECT name,source FROM security WHERE symbol='000001.XSHE'").fetchone() == ("平安银行", "ftshare")
         # 删除旧因子适配逻辑后，范围外基准仍须拒绝，不能绕过统一日期检查。
         ft_client.fetch.return_value = ([factor | {"ex_date": date(2020, 1, 1)}], [ft])
         rejects(lambda: sync(db, "factors", ["000001.XSHE"], "stock", d, d))
@@ -185,7 +187,7 @@ def check_sync():
     assert converted[0]["risk_status"] == "star_st" and converted[0]["name"] == "历史名"
     with patch.object(source, "fetch_suspensions", return_value=([], [ft])) as fetch_suspensions:
         assert source.fetch("suspensions", ["000001.XSHE"], "stock", d, d) == ([], [ft])
-        fetch_suspensions.assert_called_once_with(["000001.XSHE"], "stock", d, d)
+        fetch_suspensions.assert_called_once_with(["000001.XSHE"], "stock", d, d, None)
     print("通过：规范化、幂等同步、来源保护、MAP 更新、限价三态、事务回滚、历史区间与FTShare／AKShare 格式转换")
 
 
@@ -349,11 +351,18 @@ def check_code_switch():
     source.client.company_list.return_value = []
     source.client.stock_description.side_effect = lambda **kw: (
         [] if kw["symbol_id"] == "300114.XSHE" else [dict(symbol="302132.SZ", listing_date="20100827")])
-    stocks = source.securities([], "stock")
+    from qdata.identity import expand, apply_changes
+    source.client.stk_code_change_timeline.return_value = [
+        dict(old_code="300114",new_code="302132",market="SZ",old_code_start="20100827",
+             old_code_end="20250216",new_code_start="20250217",old_last_trade_dt="20250214",new_first_trade_dt="20250217")]
+    with duckdb.connect(":memory:") as db:
+        initialize(db)
+        apply_changes(db, source.code_changes())
+        stocks = expand(db,source.securities([], "stock"))
     symbols = [item["symbol"] for item in stocks]
     assert sorted(symbols) == ["300114.XSHE", "302132.XSHE"]
     source.client.risk_warning_stocks.return_value = [dict(stock_code="000001", risk_type="ST")]
-    old = source.securities(["300114.XSHE"], "stock")
+    old = stocks[:1]
     states = source.status(old, before, after, trading=[before, after])
     assert [(r["effective_date"], r["valid_to"], r["risk_status"]) for r in states] == [(before, after, "normal")]
     source.calendar = Mock(return_value=[dict(calendar_date=d, is_open=True) for d in (before, after)])
@@ -361,7 +370,7 @@ def check_code_switch():
                 volume=100, turnover="1100") for d in (before, after)]
     source.client.stock_candlesticks.side_effect = lambda **kw: [
         r for r in raw if kw["since_ts_millis"] <= r["ts_millis"] <= kw["until_ts_millis"]]
-    assert old[0]["source"] == "manual"
+    assert old[0]["source"] == "ftshare"
     for dt, code in [(before, "300114"), (after, "302132")]:
         source.client.stock_adjust_factor.return_value = [
             dict(symbol=r["symbol"], trade_date=dt, ex_adj_factor="2") for r in stocks]
@@ -372,12 +381,26 @@ def check_code_switch():
     with duckdb.connect(":memory:") as db, patch("qdata.sync.FTShare", return_value=source), patch(
             "qdata.sync.HiThink") as ths:
         initialize(db)
-        write_batch(db, "security", stocks)
+        sync(db, "code_changes", [], "stock", before, after)
+        write_batch(db, "security", source.securities([], "stock"))
         for all_symbols in (True, False):
-            assert sync(db, "bars", symbols, "stock", before, after, all_symbols=all_symbols)["fetched"] == 2
-            assert db.execute("SELECT instrument_type || ':' || symbol,trade_date FROM daily_bar JOIN security USING(security_id) ORDER BY trade_date").fetchall() == [
+            assert sync(db, "bars", [symbols[0]], "stock", before, after, all_symbols=all_symbols)["fetched"] == 2
+            assert db.execute("SELECT instrument_type || ':' || symbol,trade_date FROM daily_bar JOIN security_symbol_history USING(security_id) WHERE trade_date>=valid_from AND (valid_to IS NULL OR trade_date<valid_to) ORDER BY trade_date").fetchall() == [
                 ("stock:300114.XSHE", before), ("stock:302132.XSHE", after)]
+            assert db.execute("SELECT count(DISTINCT security_id) FROM daily_bar").fetchone() == (1,)
         ths.assert_not_called()
+        sid = db.execute("SELECT security_id FROM security").fetchone()[0]
+        assert db.execute("SELECT count(*) FROM security").fetchone() == (1,)
+        event = source.code_changes()[0]
+        later = dict(old=event["new"], new="302133.XSHE", start=after, switch=date(2026,1,1),
+                     last_trade=None, first_trade=None)
+        apply_changes(db, [later, event])
+        apply_changes(db, [event, later])
+        assert db.execute("SELECT security_id,symbol FROM security").fetchall() == [(sid, later["new"])]
+        rejects(lambda: apply_changes(db, [event, later, event]))
+        rejects(lambda: apply_changes(db, [event]))
+        assert db.execute("SELECT count(*) FROM security_symbol_history").fetchone() == (3,)
+        assert db.execute("SELECT DISTINCT security_id FROM daily_bar").fetchall() == [(sid,)]
 
 
 def check_ftshare_batches():

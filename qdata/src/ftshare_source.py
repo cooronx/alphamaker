@@ -7,7 +7,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from .common import ROOT, day, days, integer, millis, number, security
-from .rules import active, include_historical, lifetime, status_rows, unlimited_source
+from .rules import active, lifetime, status_rows, unlimited_source
 
 
 logger = logging.getLogger(__name__)
@@ -57,6 +57,22 @@ class FTShare:
             raise ValueError(f"{name} 返回结构变化，已停止写入")
         return result
 
+    def code_changes(self):
+        result = []
+        for r in self.rows("stk_code_change_timeline"):
+            market = r["market"]
+            if market == "BJ":
+                continue
+            old = security(f"{r['old_code']}.{market}")["symbol"]
+            new = security(f"{r['new_code']}.{market}")["symbol"]
+            start, end, switch = (day(r[k]) for k in ("old_code_start", "old_code_end", "new_code_start"))
+            last, first = day(r.get("old_last_trade_dt")), day(r.get("new_first_trade_dt"))
+            if (not start or not end or not switch or not start <= end or end + timedelta(days=1) != switch
+                    or (last and not start <= last < switch) or (first and first < switch)):
+                raise ValueError(f"换码日期无效：{old} → {new}")
+            result.append(dict(old=old, new=new, start=start, switch=switch, last_trade=last, first_trade=first))
+        return result
+
     def securities(self, symbols, kind):
         rows = []
         if kind == "index":
@@ -103,8 +119,6 @@ class FTShare:
                 if codes:
                     item["source_codes"]["ftshare"]["company_code"] = codes.pop()
             rows.append(item)
-        if kind == "stock":
-            include_historical(rows, symbols)
         if symbols and set(symbols) != {r["symbol"] for r in rows}:
             raise ValueError("部分证券未返回基础信息，已停止整批同步")
         return rows
@@ -174,7 +188,7 @@ class FTShare:
         if dataset not in self.datasets:
             raise ValueError(f"FTShare 不支持 {dataset}")
         if dataset == "suspensions":
-            return self.fetch_suspensions(symbols, kind, start, end)
+            return self.fetch_suspensions(symbols, kind, start, end, options.get("metadata"))
         if dataset == "calendar":
             return self.calendar(start, end), []
         metadata = options.get("metadata") or self.securities(symbols, kind)
@@ -266,8 +280,8 @@ class FTShare:
         return [dict(security_id=sid, ex_date=dt, cumulative_factor=value, source="ftshare")
                 for (sid, dt), value in sorted(unique.items())]
 
-    def fetch_suspensions(self, symbols, kind, start, end):
-        metadata = self.securities(symbols, kind)
+    def fetch_suspensions(self, symbols, kind, start, end, metadata=None):
+        metadata = metadata or self.securities(symbols, kind)
         if kind != "stock":
             raise ValueError("停牌仅支持股票")
         result = []

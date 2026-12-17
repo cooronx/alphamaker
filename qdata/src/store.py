@@ -75,7 +75,8 @@ def _resolve_ids(db, rows):
             raise ValueError(f"证券主表不存在：{key}")
         sid, left, right = mapping[key]
         dt = row.get("trade_date") or row.get("ex_date") or row.get("effective_date")
-        if (left and dt < left) or (right and (dt >= right or (row.get("valid_to") or dt) > right)):
+        # 行业变更以证券为单位，可跨越代码切换。
+        if "scheme" not in row and ((left and dt < left) or (right and (dt >= right or (row.get("valid_to") or dt) > right))):
             raise ValueError(f"{key} {dt} 超出代码有效期")
         result.append(row | {"security_id": sid})
     return result
@@ -262,8 +263,8 @@ def _bulk(db, dataset, rows):
 def _upsert_securities(db, rows):
     """合并代码映射；AKShare 行业附带的简表不能覆盖 FTShare 证券资料。"""
     for original in rows:
-        if original.get("source") not in ("ftshare", "akshare", "manual"):
-            raise ValueError("证券来源必须为 ftshare / akshare / manual")
+        if original.get("source") not in ("ftshare", "akshare"):
+            raise ValueError("证券来源必须为 ftshare / akshare")
         row = dict(original)
         existing = db.execute("""SELECT security_id FROM security_symbol_history
                                 WHERE instrument_type=? AND symbol=?""", [row["instrument_type"], row["symbol"]]).fetchone()
@@ -274,7 +275,7 @@ def _upsert_securities(db, rows):
         if old:
             # 空值不清空已知资料；行业源只补自己的代码映射。
             row = {k: v for k, v in row.items() if v is not None}
-            if original["source"] in ("akshare", "manual") and old["source"] == "ftshare":
+            if original["source"] == "akshare" and old["source"] == "ftshare":
                 row = {"security_id": old["security_id"]}
             merged = dict(old["source_codes"])
             for name, mapping in original.get("source_codes", {}).items():

@@ -58,7 +58,7 @@ def main() -> None:
     init = commands.add_parser("init", help="创建 DuckDB 文件及数据表")
     init.add_argument("--db", type=Path, default=DATA_DIR / "qdata.duckdb")
     pull = commands.add_parser("sync", help="采集指定数据集并幂等写入 DuckDB")
-    pull.add_argument("dataset", choices=["all", *TABLES], help="all 自动同步全部数据表，只需日期范围")
+    pull.add_argument("dataset", choices=["all", "code_changes", *TABLES], help="all 自动同步全部数据表，只需日期范围")
     pull.add_argument("--db", type=Path, default=DATA_DIR / "qdata.duckdb")
     selection = pull.add_mutually_exclusive_group()
     selection.add_argument("--symbols", nargs="+", default=[])
@@ -73,8 +73,10 @@ def main() -> None:
     check.add_argument("--end", type=day, required=True)
     args = parser.parse_args()
     if args.command == "sync":
-        if args.dataset != "security" and (args.start is None or args.end is None):
-            parser.error("sync 除 security 外必须提供 --start 和 --end")
+        if args.dataset not in ("security", "code_changes") and (args.start is None or args.end is None):
+            parser.error("sync 除 security、code_changes 外必须提供 --start 和 --end")
+        if args.dataset == "code_changes" and (args.symbols or args.all or args.kind != "stock" or args.start or args.end):
+            parser.error("code_changes 同步完整股票时间线，只接受 --db")
         if args.start and args.end and args.start > args.end:
             parser.error("--start 不能晚于 --end")
     try:

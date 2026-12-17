@@ -5,6 +5,7 @@ from contextlib import closing
 from .akshare_source import AKShare
 from .common import DATA_DIR, windows
 from .rules import active
+from .identity import aliases, apply_changes, expand
 from .ftshare_source import FTShare, FTShareRateLimit
 from .store import TABLES
 from .sync import index_bars, market_bars, save, snapshot, validate_range
@@ -32,6 +33,7 @@ def download_all(db, start, end, cache=None, report=print):
 
     with closing(FTShare()) as ft, closing(AKShare()) as ak:
         report("[1/7] 自动读取沪深股票和指数列表（包括来源可返回的退市证券）")
+        totals["code_changes"] = apply_changes(db, ft.code_changes())["fetched"]
         stocks = [r for r in ft.securities([], "stock") if active(r, start, end)]
         indices = [r for r in ft.securities([], "index") if active(r, start, end)]
         if not stocks:
@@ -41,6 +43,8 @@ def download_all(db, start, end, cache=None, report=print):
                 continue
             counts = save(db, "security", rows, [], [], kind, start, end)
             totals["security"] += counts["fetched"]
+        current = [r["symbol"] for r in stocks]
+        stocks = expand(db, stocks)
         symbols = [r["symbol"] for r in stocks]
 
         report("[2/7] 自动同步交易日历")
@@ -84,9 +88,9 @@ def download_all(db, start, end, cache=None, report=print):
 
         report("[7/7] 自动下载申万行业历史、分类字典并转换入库")
         def industry():
-            rows, _ = ak.fetch("industry", symbols, "stock", start, end,
+            rows, _ = ak.fetch("industry", current, "stock", start, end, aliases=aliases(db),
                                cache=cache or DATA_DIR / "qdata-cache")
-            return save(db, "industry", rows, [], symbols, "stock", start, end)
+            return save(db, "industry", rows, [], current, "stock", start, end)
         run("申万行业历史 / AKShare", "industry", industry)
 
     report("汇总：" + "，".join(f"{k}={v}" for k, v in totals.items()))

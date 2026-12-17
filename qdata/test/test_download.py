@@ -74,6 +74,8 @@ def check_download():
                     valid_to=d + timedelta(days=1), level1_code="480000", level2_code="480300", source="akshare")
 
     ft, ak = Mock(), Mock()
+    ft.code_changes.return_value = [dict(old="000009.XSHE", new=stock["symbol"], start=date(1991,4,3),
+                                         switch=date(2000,1,1), last_trade=None, first_trade=None)]
     ft.securities.side_effect = lambda symbols, kind: [stock, future, retired] if kind == "stock" else [index]
     def fetch_ft(dataset, symbols, kind, start, end, **options):
         if dataset == "calendar":
@@ -173,8 +175,8 @@ def check_download():
     def daily_three(dataset, metadata, day):
         rows = daily_rows[dataset]
         if dataset == "bars":
-            return [bar | dict(trade_date=day, security_id=r["security_id"]) for r in metadata
-                    if r["listed_date"] <= day]
+            from qdata.rules import active
+            return [bar | dict(trade_date=day, security_id=r["security_id"]) for r in metadata if active(r,day,day)]
         if dataset == "factors":
             return [factor | dict(ex_date=day, cumulative_factor=factor["cumulative_factor"] + int(day == trading[-1]))]
         return [r | dict(trade_date=day) for r in rows]

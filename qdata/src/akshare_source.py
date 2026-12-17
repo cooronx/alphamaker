@@ -67,7 +67,7 @@ def default_mapping(cache):
     return result
 
 
-def industry_rows(history, mapping, symbols, start, end):
+def industry_rows(history, mapping, symbols, start, end, aliases=None):
     wanted = set(symbols)
     by_stock = {}
     for r in history:
@@ -78,6 +78,8 @@ def industry_rows(history, mapping, symbols, start, end):
             symbol = code + ".XSHE"
         else:
             continue  # 首期仅沪深A股，不混入北交所。
+        if aliases:
+            symbol = aliases.get(symbol, symbol)
         if wanted and symbol not in wanted:
             continue
         effective = day(r["start_date"])
@@ -123,7 +125,7 @@ class AKShare:
     def close(self):
         pass
 
-    def fetch(self, dataset, symbols, kind, start, end, *, cache=None):
+    def fetch(self, dataset, symbols, kind, start, end, *, cache=None, aliases=None):
         if dataset not in self.datasets:
             raise ValueError(f"AKShare 适配器目前仅支持 industry")
         if kind != "stock":
@@ -135,4 +137,4 @@ class AKShare:
             mapping = default_mapping(cache)
             frame = self.client.stock_industry_clf_hist_sw()
         history = frame.astype(object).where(frame.notna(), None).to_dict("records")
-        return industry_rows(history, mapping, symbols, start, end)
+        return industry_rows(history, mapping, symbols, start, end, aliases)

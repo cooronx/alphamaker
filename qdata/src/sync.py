@@ -7,7 +7,8 @@ from itertools import groupby
 
 from .akshare_source import AKShare
 from .common import security
-from .rules import HISTORICAL, active
+from .rules import active
+from .identity import aliases, apply_changes, expand
 from .ftshare_source import FTShare, FTShareRateLimit
 from .hithink_source import HiThink
 from .store import TABLES, write_batch
@@ -29,7 +30,7 @@ def stock_day(stocks, d, rows, end, cache, failures, report=print):
         if sid in seen or sid not in eligible:
             continue
         # 同花顺历史批量接口不接受已退市证券（业务码 3001）。
-        if item["symbol"] in HISTORICAL or item.get("delisted_date"):
+        if item.get("valid_to") or item.get("delisted_date"):
             failures.append(f"{sid} {d} FTShare 无日线，同花顺不支持已退市或失效代码")
             report(failures[-1])
             continue
@@ -115,7 +116,7 @@ def market_sync(db, ft, dataset, symbols, trading, end):
         WHERE instrument_type='stock' AND symbol IN (SELECT unnest(?))
     """, [symbols])
     columns = [c[0] for c in cursor.description]
-    stocks = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    stocks = expand(db, [dict(zip(columns, row)) for row in cursor.fetchall()])
     totals = dict(fetched=0, written=0)
     failures, cache = [], {}
     for d in trading:
@@ -135,38 +136,59 @@ def market_sync(db, ft, dataset, symbols, trading, end):
 
 def sync(db, dataset, symbols, kind, start, end, *, all_symbols=False):
     validate_range(start, end)
+    if dataset == "code_changes":
+        with closing(FTShare()) as ft:
+            return apply_changes(db, ft.code_changes())
     if dataset not in TABLES:
         raise ValueError(f"未知数据集：{dataset}")
     symbols = list(dict.fromkeys(security(s, kind)["symbol"] for s in symbols))
     if dataset not in ("security", "calendar") and not symbols:
         raise ValueError("请指定 --symbols 或先同步 security 再使用 --all")
     with closing(AKShare() if dataset == "industry" else FTShare()) as client:
-        if dataset != "bars" and not (kind == "stock" and all_symbols and dataset in SNAPSHOTS):
-            rows, metadata = client.fetch(dataset, symbols, kind, start, end)
+        if kind == "stock" and dataset != "calendar":
+            lookup = aliases(db)
+            if dataset == "security" or not lookup:
+                if dataset == "industry":
+                    with closing(FTShare()) as ft:
+                        apply_changes(db, ft.code_changes())
+                else:
+                    apply_changes(db, client.code_changes())
+                lookup = aliases(db)
+            symbols = list(dict.fromkeys(lookup.get(s, s) for s in symbols))
+        if dataset in ("security", "calendar", "industry") or (kind == "index" and dataset != "bars"):
+            options = {"aliases": lookup} if dataset == "industry" and kind == "stock" else {}
+            rows, metadata = client.fetch(dataset, symbols, kind, start, end, **options)
             return save(db, dataset, rows, metadata, symbols, kind, start, end)
 
-        trading = sorted({r["calendar_date"] for r in client.calendar(start, end) if r["is_open"]})
-        if not trading:
-            return dict(fetched=0, written=0)
-        if kind == "stock" and all_symbols:
-            return market_sync(db, client, dataset, symbols, trading, end)
+        market = kind == "stock" and all_symbols and dataset in (*SNAPSHOTS, "bars")
+        if market or dataset == "bars":
+            trading = sorted({r["calendar_date"] for r in client.calendar(start, end) if r["is_open"]})
+            if not trading:
+                return dict(fetched=0, written=0)
+            if market:
+                return market_sync(db, client, dataset, symbols, trading, end)
 
-        metadata = client.securities(symbols, kind)
         failures = []
+        metadata = client.securities(symbols, kind)
         if kind == "index":
             total = index_bars(db, client, metadata, trading, failures=failures)
             if failures:
                 raise RuntimeError(f"指数已写入 {total} 条，未完成：" + "；".join(failures))
             return dict(fetched=total, written=total)
 
+        stocks = expand(db, metadata)
+        symbols = [r["symbol"] for r in stocks]
+        if dataset != "bars":
+            rows, _ = client.fetch(dataset, symbols, kind, start, end, metadata=stocks)
+            return save(db, dataset, rows, metadata, symbols, kind, start, end)
         by_day = defaultdict(list)
-        primary, _ = client.fetch("bars", symbols, kind, start, end, metadata=metadata, allow_empty=True)
+        primary, _ = client.fetch("bars", symbols, kind, start, end, metadata=stocks, allow_empty=True)
         for row in primary:
             by_day[row["trade_date"]].append(row)
         if by_day.keys() - set(trading):
             raise ValueError("股票日线含未请求的交易日")
         cache = {}
-        rows = [row for d in trading for row in stock_day(metadata, d, by_day[d], end, cache, failures)]
+        rows = [row for d in trading for row in stock_day(stocks, d, by_day[d], end, cache, failures)]
         counts = save(db, dataset, rows, metadata, symbols, kind, start, end)
         if failures:
             raise RuntimeError(f"补采未完成，共 {len(failures)} 项，已保留有效行情：{failures[0]}")

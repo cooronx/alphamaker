@@ -10,9 +10,9 @@ requires-python = ">=3.11"
 dependencies = ["duckdb>=1.4", "pandas>=2", "requests>=2", "python-dotenv>=1.0"]
 
 [project.optional-dependencies]
-ftshare = ["ftshare>=1.0.11"]
+ftshare = ["ftshare>=1.0.18"]
 akshare = ["akshare>=1.20.36", "xlrd>=2"]
-all = ["ftshare>=1.0.11", "akshare>=1.20.36", "xlrd>=2"]
+all = ["ftshare>=1.0.18", "akshare>=1.20.36", "xlrd>=2"]
 
 [project.scripts]
 qdata = "qdata.__main__:main"
@@ -22,7 +22,7 @@ packages = ["qdata"]
 package-dir = {qdata = "src"}
 
 [tool.setuptools.package-data]
-qdata = ["init.sql", "code_changes.csv", "geotrust-intermediate.pem"]
+qdata = ["init.sql", "geotrust-intermediate.pem"]
 
 [tool.setuptools.exclude-package-data]
 qdata = [".env"]
