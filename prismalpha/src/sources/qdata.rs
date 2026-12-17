@@ -1,7 +1,7 @@
 //! qdata 原始行情只读适配。区间按 [effective_date, valid_to) 解释。
-use std::path::Path;
+use super::config::{QdataAdjustment, QdataConfig};
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use duckdb::{AccessMode, Config, Connection, Row};
 
@@ -19,13 +19,15 @@ fn stock(row: &Row<'_>) -> Result<SecurityId> {
 }
 
 pub fn load(
-    path: &Path,
+    source: &QdataConfig,
     config: &ResearchConfig,
     needs_cap: bool,
     needs_industry: bool,
 ) -> Result<LoadedData> {
-    let db =
-        Connection::open_with_flags(path, Config::default().access_mode(AccessMode::ReadOnly)?)?;
+    let db = Connection::open_with_flags(
+        &source.path,
+        Config::default().access_mode(AccessMode::ReadOnly)?,
+    )?;
     let start = config.warmup_start();
     let end = config.label_data_end();
     let days = |market: &str| -> Result<Vec<NaiveDate>> {
@@ -104,16 +106,34 @@ pub fn load(
         config.benchmark
     );
     let mut adjustments = Vec::new();
-    let mut stmt = db.prepare(
-        "SELECT symbol, ex_date, cumulative_factor::DOUBLE FROM adjustment_factor
-        JOIN security USING(security_id) WHERE ex_date<=? ORDER BY symbol,ex_date",
-    )?;
+    let (table, column) = match source.adjustment {
+        QdataAdjustment::Raw => ("adjustment_factor", "cumulative_factor"),
+        QdataAdjustment::Reference => ("reference_adjustment", "reference_factor"),
+    };
+    let mut stmt = db
+        .prepare(&format!(
+            "SELECT symbol, ex_date, {column}::DOUBLE FROM {table}
+        JOIN security USING(security_id) WHERE ex_date<=? ORDER BY symbol,ex_date"
+        ))
+        .with_context(|| format!("cannot read qdata {table}.{column}; check qdata schema"))?;
     let mut rows = stmt.query([end])?;
+    let securities: std::collections::HashSet<_> = quotes
+        .chunk_by(|a, b| a.security == b.security)
+        .map(|bars| &bars[0].security)
+        .collect();
     while let Some(r) = rows.next()? {
+        let security = stock(r)?;
+        if !securities.contains(&security) {
+            continue;
+        }
+        let ex_date = r.get(1)?;
+        let cumulative_factor = r.get::<_, Option<f64>>(2)?.with_context(|| {
+            format!("missing qdata {column} for {} on {ex_date}; check previous close and sync limits for pre_close", security.full_code())
+        })?;
         adjustments.push(AdjustmentEvent {
-            security: stock(r)?,
-            ex_date: r.get(1)?,
-            cumulative_factor: r.get(2)?,
+            security,
+            ex_date,
+            cumulative_factor,
         });
     }
     // qdata 首条是观测基准，不能沿用事件库在首条之前默认复权因子为 1 的规则。
@@ -252,7 +272,6 @@ mod tests {
             None,
         )
         .await?;
-        std::fs::remove_dir_all(dir)?;
         assert_eq!(data.benchmark.len(), 2);
         assert_eq!(data.quotes[2].limits.up, Some(12.345));
         let (panel, _) = panel::build(
@@ -273,6 +292,39 @@ mod tests {
         let masked = panel::apply_st_mask(panel, &data.st_events)?;
         assert_eq!(masked.column("open")?.f64()?.get(0), None);
         assert_eq!(masked.column("open")?.f64()?.get(1), Some(10.));
+
+        let raw = DatabaseConfig::load(&path)?;
+        let config = ResearchConfig::load(&path)?;
+        let text = std::fs::read_to_string(&path)?;
+        std::fs::write(&path, format!("{text}\nadjustment='unknown'"))?;
+        assert!(DatabaseConfig::load(&path).is_err());
+        std::fs::write(&path, format!("{text}\nadjustment='reference'"))?;
+        let reference = DatabaseConfig::load(&path)?;
+        assert_ne!(
+            raw.factor_source_identity()?,
+            reference.factor_source_identity()?
+        );
+
+        let db = Connection::open(dir.join("test.duckdb"))?;
+        db.execute_batch(
+            "INSERT INTO adjustment_factor VALUES
+            ('stock:000001.XSHE','2025-01-03',2.4,'ftshare',now());",
+        )?;
+        drop(db);
+        let original = load(raw.duckdb_qdata.as_ref().unwrap(), &config, false, false)?;
+        assert_eq!(original.adjustments[1].cumulative_factor, 2.4);
+        let source = reference.duckdb_qdata.as_ref().unwrap();
+        let err = load(source, &config, false, false).err().unwrap();
+        assert!(
+            err.to_string()
+                .contains("missing qdata reference_factor for 000001.XSHE on 2025-01-03")
+        );
+        let db = Connection::open(dir.join("test.duckdb"))?;
+        db.execute_batch("UPDATE daily_bar SET pre_close=8 WHERE trade_date='2025-01-03'")?;
+        drop(db);
+        let rebuilt = load(source, &config, false, false)?;
+        assert_eq!(rebuilt.adjustments[1].cumulative_factor, 2.0 * 11.0 / 8.0);
+        std::fs::remove_dir_all(dir)?;
         Ok(())
     }
 }

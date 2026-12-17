@@ -16,7 +16,7 @@ pub struct DatabaseConfig {
     db_gildata: GildataConfig,
     #[serde(default)]
     ckdb_cquote: CkdbConfig,
-    duckdb_qdata: Option<DuckdbConfig>,
+    pub(crate) duckdb_qdata: Option<QdataConfig>,
     /// DuckDB 因子库；仅 `backtest --save` 需要，普通回测可以省略。
     #[serde(default)]
     duckdb_factor: Option<DuckdbConfig>,
@@ -45,6 +45,21 @@ struct DuckdbConfig {
     path: PathBuf,
 }
 
+#[derive(Deserialize)]
+pub(crate) struct QdataConfig {
+    pub path: PathBuf,
+    #[serde(default)]
+    pub adjustment: QdataAdjustment,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum QdataAdjustment {
+    #[default]
+    Raw,
+    Reference,
+}
+
 impl DatabaseConfig {
     pub fn load(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
@@ -53,10 +68,10 @@ impl DatabaseConfig {
         let mut config = Self::parse(&text)
             .with_context(|| format!("failed to parse database config {}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
-        for db in [&mut config.duckdb_factor, &mut config.duckdb_qdata]
-            .into_iter()
-            .flatten()
-        {
+        if let Some(db) = &mut config.duckdb_factor {
+            db.path = base.join(&db.path);
+        }
+        if let Some(db) = &mut config.duckdb_qdata {
             db.path = base.join(&db.path);
         }
         Ok(config)
@@ -154,8 +169,12 @@ impl DatabaseConfig {
 
     /// 数据源身份参与因子版本，只记录地址和库名，不保存用户名或口令。
     pub fn factor_source_identity(&self) -> Result<String> {
-        if let Some(path) = self.qdata_path() {
-            return Ok(format!("qdata={}", path.canonicalize()?.display()));
+        if let Some(db) = &self.duckdb_qdata {
+            let mut identity = format!("qdata={}", db.path.canonicalize()?.display());
+            if db.adjustment == QdataAdjustment::Reference {
+                identity.push_str(";adjustment=reference");
+            }
+            return Ok(identity);
         }
         Ok(toml::to_string(
             &[

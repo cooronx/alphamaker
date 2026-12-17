@@ -17,7 +17,7 @@ use crate::{
     data::{loader, panel, schema},
     domain::{DailyQuote, StEvent},
     factors,
-    sources::config::DatabaseConfig,
+    sources::config::{DatabaseConfig, QdataAdjustment},
 };
 
 use super::{
@@ -28,7 +28,7 @@ use super::{
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SourceStats {
-    pub qdata: bool,
+    pub qdata: Option<QdataAdjustment>,
     pub source_rows: usize,
     pub securities: usize,
     pub off_calendar: usize,
@@ -168,7 +168,7 @@ pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Run
         started.elapsed().as_secs_f64()
     );
     let source = SourceStats {
-        qdata: db.qdata_path().is_some(),
+        qdata: db.duckdb_qdata.as_ref().map(|q| q.adjustment),
         source_rows,
         securities: stats.securities,
         off_calendar: stats.off_calendar,
@@ -265,7 +265,7 @@ async fn prepare_batch_with_columns(
         }
     }
     let source = SourceStats {
-        qdata: db.qdata_path().is_some(),
+        qdata: db.duckdb_qdata.as_ref().map(|q| q.adjustment),
         source_rows,
         securities: stats.securities,
         off_calendar: stats.off_calendar,
@@ -664,7 +664,7 @@ fn audit_text(
         "no ST masking"
     };
     let lines = vec![
-        if source.qdata { "source=qdata DuckDB; unknown price limits block execution" } else { "source=sources adapters (CQuote + Gildata); no local market files" }.to_owned(),
+        if source.qdata.is_some() { "source=qdata DuckDB; unknown price limits block execution" } else { "source=sources adapters (CQuote + Gildata); no local market files" }.to_owned(),
         format!("factor={factor_name}"),
         format!("industry_neutralization={}", config.industry_neutralization.as_deref().unwrap_or("none")),
         format!("market_cap_neutralization={}", config.market_cap_neutralization),
@@ -687,7 +687,7 @@ fn audit_text(
         format!("off_calendar_rows={}", source.off_calendar),
         format!("universe_rows={}", input.universe.height()),
         format!("st_excluded_stock_days={}", stats.excluded_count),
-        if source.qdata { "st_source=security_status effective intervals; no publication dates" } else { "st_source=LC_SpecialTrade + LC_STIBSpecialNotice; effective date and publication date <= signal date; STAR state from explicit historical name changes, not warning announcements" }.to_owned(),
+        if source.qdata.is_some() { "st_source=security_status effective intervals; no publication dates" } else { "st_source=LC_SpecialTrade + LC_STIBSpecialNotice; effective date and publication date <= signal date; STAR state from explicit historical name changes, not warning announcements" }.to_owned(),
         format!("st_policy={st_policy}"),
         format!(
             "factor_inputs={}",
@@ -700,7 +700,11 @@ fn audit_text(
         "label_adjustment=asof cumulative factor / warmup-start factor".to_owned(),
         format!("label_lag={}", config.label_lag),
         "return=adjusted open(K+lag) -> adjusted open(K+lag+horizon)".to_owned(),
-        if source.qdata { "adjustment_sources=adjustment_factor.cumulative_factor" } else { "adjustment_sources=QT_StockAdjustFactor.AdjustingFactor + LC_STIBAdjustingFactor.RatioAdjustingFactor" }.to_owned(),
+        match source.qdata {
+            Some(QdataAdjustment::Raw) => "adjustment_sources=adjustment_factor.cumulative_factor",
+            Some(QdataAdjustment::Reference) => "adjustment_sources=reference_adjustment.reference_factor",
+            None => "adjustment_sources=QT_StockAdjustFactor.AdjustingFactor + LC_STIBAdjustingFactor.RatioAdjustingFactor",
+        }.to_owned(),
         format!("universe_prefixes={}", config.universe.active_prefixes().join(",")),
         format!("include_star={}", config.universe.include_star),
         format!(
@@ -896,7 +900,7 @@ mod tests {
             market_cap_neutralization: false,
         };
         let source = SourceStats {
-            qdata: false,
+            qdata: None,
             source_rows: 3 * days,
             securities: 3,
             off_calendar: 0,
@@ -1118,7 +1122,7 @@ mod tests {
         let prepared = prepare_panel(&config, &frame, &[])?;
         assert_eq!(prepared.warmup_days, 249);
         let source = SourceStats {
-            qdata: false,
+            qdata: None,
             source_rows: frame.height(),
             securities: 3,
             off_calendar: 0,
@@ -1157,7 +1161,7 @@ mod tests {
             market_cap_neutralization: false,
         };
         let source = SourceStats {
-            qdata: false,
+            qdata: None,
             source_rows: 3 * days,
             securities: 3,
             off_calendar: 0,
@@ -1246,7 +1250,7 @@ mod tests {
             market_cap_neutralization: false,
         };
         let source = SourceStats {
-            qdata: false,
+            qdata: None,
             source_rows: 15,
             securities: 1,
             off_calendar: 0,

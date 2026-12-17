@@ -55,13 +55,13 @@ pub async fn load(
         }
         Ok(())
     };
-    if let Some(path) = db.qdata_path() {
+    if let Some(qdata) = &db.duckdb_qdata {
         ensure!(
             config.industry_neutralization.as_deref() != Some("industry_l3")
                 && !required_columns.contains(&PanelColumn::IndustryL3),
             "qdata only supports industry_l1 and industry_l2"
         );
-        let data = crate::sources::qdata::load(path, config, needs_market_cap, needs_industry)?;
+        let data = crate::sources::qdata::load(qdata, config, needs_market_cap, needs_industry)?;
         validate_warmup(&data.calendar)?;
         return Ok(data);
     }
