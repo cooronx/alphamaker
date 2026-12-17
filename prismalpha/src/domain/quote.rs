@@ -22,6 +22,8 @@ pub struct DailyQuote {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct TradingLimits {
+    /// 数据源明确标记限价状态未知时禁止成交。
+    pub unknown_price_limit: bool,
     pub up: Option<f64>,
     pub down: Option<f64>,
     /// None 表示源未提供，不能与“未停牌”混用。

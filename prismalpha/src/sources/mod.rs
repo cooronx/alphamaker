@@ -8,3 +8,4 @@ pub mod cquote;
 pub mod gildata;
 
 pub use config::DatabaseConfig;
+pub(crate) mod qdata;

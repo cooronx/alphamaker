@@ -40,6 +40,7 @@ impl TryFrom<CquoteDailyBarRow> for DailyQuote {
             amount: finite(row.amount),
             vwap: None,
             limits: TradingLimits {
+                unknown_price_limit: false,
                 up: row.limit_up.and_then(finite),
                 down: row.limit_down.and_then(finite),
                 suspended: None,

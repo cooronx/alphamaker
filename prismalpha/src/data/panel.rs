@@ -138,7 +138,10 @@ pub fn build(
                 .filter(|value| value.is_finite() && *value >= 0.0);
             vwap_values[i] = derived_vwap(&row);
             // 成交价独立于当天收盘价；零成交量日视为停牌。
-            if let (Some(open), Some(_)) = (open, volume_value) {
+            if let (Some(open), Some(_)) = (open, volume_value)
+                && row.limits.suspended != Some(true)
+                && !row.limits.unknown_price_limit
+            {
                 execution_open[i] = Some(open * adjustment(events, row.date) / anchor);
                 buy[i] = row
                     .limits
@@ -501,6 +504,7 @@ mod tests {
                     (i != 3).then_some(100.0),
                 );
                 bar.limits = TradingLimits {
+                    unknown_price_limit: false,
                     up: (i == 1).then_some(10.0),
                     down: (i == 2).then_some(10.0),
                     suspended: None,

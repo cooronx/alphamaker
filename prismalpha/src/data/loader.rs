@@ -27,7 +27,7 @@ pub struct LoadedData {
     pub industries: Vec<IndustryMembership>,
 }
 
-/// 通过数据源适配器加载日历、复权事件、ST 历史和日线；不读取本地行情文件。
+/// 通过数据源适配器加载日历、复权事件、ST 历史和日线。
 /// `required_columns` 决定是否加载可选的市值/行业数据。
 pub async fn load(
     config: &ResearchConfig,
@@ -36,6 +36,35 @@ pub async fn load(
     warmup_factor: Option<&crate::factors::FactorSpec>,
 ) -> Result<LoadedData> {
     config.validate()?;
+    let needs_market_cap =
+        config.market_cap_neutralization || required_columns.contains(&PanelColumn::MarketCap);
+    let needs_industry = config.industry_neutralization.is_some()
+        || required_columns.iter().any(|column| {
+            matches!(
+                column,
+                PanelColumn::IndustryL1 | PanelColumn::IndustryL2 | PanelColumn::IndustryL3
+            )
+        });
+    let validate_warmup = |calendar: &TradingCalendar| -> Result<()> {
+        if let Some(spec) = warmup_factor {
+            spec.validate_warmup(
+                calendar
+                    .as_slice()
+                    .partition_point(|day| *day < config.start),
+            )?;
+        }
+        Ok(())
+    };
+    if let Some(path) = db.qdata_path() {
+        ensure!(
+            config.industry_neutralization.as_deref() != Some("industry_l3")
+                && !required_columns.contains(&PanelColumn::IndustryL3),
+            "qdata only supports industry_l1 and industry_l2"
+        );
+        let data = crate::sources::qdata::load(path, config, needs_market_cap, needs_industry)?;
+        validate_warmup(&data.calendar)?;
+        return Ok(data);
+    }
     let start = config.warmup_start();
     let end = config.label_data_end();
     eprintln!("[data] Loading trading calendars...");
@@ -47,26 +76,11 @@ pub async fn load(
         "Shanghai/Shenzhen calendars disagree or are empty"
     );
     let calendar = TradingCalendar::new(shanghai)?;
-    if let Some(spec) = warmup_factor {
-        spec.validate_warmup(
-            calendar
-                .as_slice()
-                .partition_point(|day| *day < config.start),
-        )?;
-    }
+    validate_warmup(&calendar)?;
     eprintln!("[data] Loading adjustment events...");
     let adjustments = query_adjusting_factors(&mut conn, end)?;
     eprintln!("[data] Loading ST history...");
     let st_events = query_stock_st_history(&mut conn, end)?;
-    let needs_market_cap =
-        config.market_cap_neutralization || required_columns.contains(&PanelColumn::MarketCap);
-    let needs_industry = config.industry_neutralization.is_some()
-        || required_columns.iter().any(|column| {
-            matches!(
-                column,
-                PanelColumn::IndustryL1 | PanelColumn::IndustryL2 | PanelColumn::IndustryL3
-            )
-        });
     let market_caps = if needs_market_cap {
         eprintln!("[data] Loading market caps...");
         query_stock_market_caps(&mut conn, start, end)?

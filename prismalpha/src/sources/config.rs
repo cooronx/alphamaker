@@ -12,14 +12,17 @@ use serde::Deserialize;
 
 #[derive(Deserialize)]
 pub struct DatabaseConfig {
+    #[serde(default)]
     db_gildata: GildataConfig,
+    #[serde(default)]
     ckdb_cquote: CkdbConfig,
+    duckdb_qdata: Option<DuckdbConfig>,
     /// DuckDB 因子库；仅 `backtest --save` 需要，普通回测可以省略。
     #[serde(default)]
     duckdb_factor: Option<DuckdbConfig>,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct GildataConfig {
     host: String,
     port: u16,
@@ -28,7 +31,7 @@ struct GildataConfig {
     pass: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct CkdbConfig {
     host: String,
     http_port: u16,
@@ -49,14 +52,12 @@ impl DatabaseConfig {
             .with_context(|| format!("failed to read database config {}", path.display()))?;
         let mut config = Self::parse(&text)
             .with_context(|| format!("failed to parse database config {}", path.display()))?;
-        if let Some(factor) = &mut config.duckdb_factor
-            && factor.path.is_relative()
+        let base = path.parent().unwrap_or(Path::new("."));
+        for db in [&mut config.duckdb_factor, &mut config.duckdb_qdata]
+            .into_iter()
+            .flatten()
         {
-            let base = path
-                .parent()
-                .filter(|parent| !parent.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            factor.path = base.join(&factor.path);
+            db.path = base.join(&db.path);
         }
         Ok(config)
     }
@@ -66,20 +67,27 @@ impl DatabaseConfig {
         let config: Self = toml::from_str(text)
             .map_err(|_| anyhow!("invalid database TOML config or missing fields"))?;
         ensure!(
-            config.db_gildata.port != 0
-                && config.ckdb_cquote.http_port != 0
-                && [
-                    &config.db_gildata.host,
-                    &config.db_gildata.database,
-                    &config.db_gildata.name,
-                    &config.ckdb_cquote.host,
-                    &config.ckdb_cquote.dbname,
-                    &config.ckdb_cquote.username,
-                ]
-                .iter()
-                .all(|value| !value.trim().is_empty()),
+            config.duckdb_qdata.is_some()
+                || config.db_gildata.port != 0
+                    && config.ckdb_cquote.http_port != 0
+                    && [
+                        &config.db_gildata.host,
+                        &config.db_gildata.database,
+                        &config.db_gildata.name,
+                        &config.ckdb_cquote.host,
+                        &config.ckdb_cquote.dbname,
+                        &config.ckdb_cquote.username,
+                    ]
+                    .iter()
+                    .all(|value| !value.trim().is_empty()),
             "invalid database host, name or port"
         );
+        if let Some(qdata) = &config.duckdb_qdata {
+            ensure!(
+                !qdata.path.to_string_lossy().trim().is_empty(),
+                "invalid [duckdb_qdata] path"
+            );
+        }
         if let Some(factor) = &config.duckdb_factor {
             ensure!(
                 !factor.path.to_string_lossy().trim().is_empty(),
@@ -87,6 +95,10 @@ impl DatabaseConfig {
             );
         }
         Ok(config)
+    }
+
+    pub fn qdata_path(&self) -> Option<&Path> {
+        self.duckdb_qdata.as_ref().map(|db| db.path.as_path())
     }
 
     pub fn gildata_opts(&self) -> mysql::OptsBuilder {
@@ -112,6 +124,14 @@ impl DatabaseConfig {
             .duckdb_factor
             .as_ref()
             .context("missing [duckdb_factor] config required by --save")?;
+        if let Some(input) = self.qdata_path()
+            && config.path.exists()
+        {
+            ensure!(
+                input.canonicalize()? != config.path.canonicalize()?,
+                "qdata input and factor output must use different files"
+            );
+        }
         if let Some(parent) = config
             .path
             .parent()
@@ -134,6 +154,9 @@ impl DatabaseConfig {
 
     /// 数据源身份参与因子版本，只记录地址和库名，不保存用户名或口令。
     pub fn factor_source_identity(&self) -> Result<String> {
+        if let Some(path) = self.qdata_path() {
+            return Ok(format!("qdata={}", path.canonicalize()?.display()));
+        }
         Ok(toml::to_string(
             &[
                 (

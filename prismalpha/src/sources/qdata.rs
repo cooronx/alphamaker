@@ -1,0 +1,271 @@
+//! qdata 原始行情只读适配。区间按 [effective_date, valid_to) 解释。
+use std::path::Path;
+
+use anyhow::{Result, ensure};
+use chrono::NaiveDate;
+use duckdb::{AccessMode, Config, Connection, Row};
+
+use crate::{
+    data::LoadedData,
+    domain::{
+        AdjustmentEvent, DailyQuote, IndustryMembership, IndustryScheme, InstrumentType, MarketCap,
+        SecurityId, StEvent, TradingCalendar, TradingLimits,
+    },
+    research::ResearchConfig,
+};
+
+fn stock(row: &Row<'_>) -> Result<SecurityId> {
+    SecurityId::parse_with_type(&row.get::<_, String>(0)?, InstrumentType::Stock)
+}
+
+pub fn load(
+    path: &Path,
+    config: &ResearchConfig,
+    needs_cap: bool,
+    needs_industry: bool,
+) -> Result<LoadedData> {
+    let db =
+        Connection::open_with_flags(path, Config::default().access_mode(AccessMode::ReadOnly)?)?;
+    let start = config.warmup_start();
+    let end = config.label_data_end();
+    let days = |market: &str| -> Result<Vec<NaiveDate>> {
+        let mut stmt = db.prepare(
+            "SELECT calendar_date FROM trade_calendar
+            WHERE market=? AND is_open AND calendar_date BETWEEN ? AND ? ORDER BY 1",
+        )?;
+        Ok(stmt
+            .query_map(duckdb::params![market, start, end], |r| r.get(0))?
+            .collect::<duckdb::Result<_>>()?)
+    };
+    let calendar = TradingCalendar::new(days("XSHG")?)?;
+    ensure!(
+        calendar.as_slice() == days("XSHE")?,
+        "qdata market calendars disagree"
+    );
+    let prefixes = config.universe.active_prefixes();
+    let mut quotes = Vec::new();
+    let mut benchmark = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT symbol, trade_date, open::DOUBLE, high::DOUBLE, low::DOUBLE,
+        close::DOUBLE, volume::DOUBLE, amount::DOUBLE, limit_up::DOUBLE, limit_down::DOUBLE,
+        is_suspended, has_price_limit IS NULL, instrument_type
+        FROM daily_bar JOIN security USING(security_id)
+        WHERE (instrument_type='stock' AND trade_date BETWEEN ? AND ?)
+           OR (instrument_type='index' AND symbol=? AND trade_date BETWEEN ? AND ?)
+        ORDER BY symbol, trade_date",
+    )?;
+    let mut rows = stmt.query(duckdb::params![
+        start,
+        end,
+        config.benchmark,
+        config.start,
+        config.end
+    ])?;
+    while let Some(r) = rows.next()? {
+        let is_stock = r.get::<_, String>(12)? == "stock";
+        let security = if is_stock {
+            let id = stock(r)?;
+            if !prefixes.iter().any(|p| id.code.starts_with(p)) {
+                continue;
+            }
+            id
+        } else {
+            SecurityId::parse_with_type(&config.benchmark, InstrumentType::Index)?
+        };
+        let bar = DailyQuote {
+            security,
+            date: r.get(1)?,
+            open: r.get(2)?,
+            high: r.get(3)?,
+            low: r.get(4)?,
+            close: r.get(5)?,
+            volume: r.get(6)?,
+            amount: r.get(7)?,
+            vwap: None,
+            limits: TradingLimits {
+                up: r.get(8)?,
+                down: r.get(9)?,
+                suspended: r.get(10)?,
+                unknown_price_limit: is_stock && r.get(11)?,
+            },
+        };
+        if is_stock {
+            quotes.push(bar)
+        } else {
+            benchmark.push(bar)
+        }
+    }
+    ensure!(
+        !quotes.is_empty() && !benchmark.is_empty(),
+        "missing qdata stocks or benchmark {}",
+        config.benchmark
+    );
+    let mut adjustments = Vec::new();
+    let mut stmt = db.prepare(
+        "SELECT symbol, ex_date, cumulative_factor::DOUBLE FROM adjustment_factor
+        JOIN security USING(security_id) WHERE ex_date<=? ORDER BY symbol,ex_date",
+    )?;
+    let mut rows = stmt.query([end])?;
+    while let Some(r) = rows.next()? {
+        adjustments.push(AdjustmentEvent {
+            security: stock(r)?,
+            ex_date: r.get(1)?,
+            cumulative_factor: r.get(2)?,
+        });
+    }
+    // qdata 首条是观测基准，不能沿用事件库在首条之前默认复权因子为 1 的规则。
+    let first_factors: std::collections::HashMap<_, _> = adjustments
+        .iter()
+        .rev()
+        .map(|event| (&event.security, event.ex_date))
+        .collect();
+    for bars in quotes.chunk_by(|a, b| a.security == b.security) {
+        let first = &bars[0];
+        ensure!(
+            first_factors
+                .get(&first.security)
+                .is_some_and(|date| *date <= first.date),
+            "missing initial qdata adjustment factor for {} on {}",
+            first.security.full_code(),
+            first.date
+        );
+    }
+    let mut st_events = Vec::new();
+    if config.universe.exclude_st {
+        let mut stmt = db.prepare("SELECT symbol,effective_date,valid_to,risk_status FROM security_status
+            JOIN security USING(security_id) WHERE effective_date<=? AND (valid_to IS NULL OR valid_to>?)
+            AND risk_status IS NOT NULL ORDER BY symbol,effective_date")?;
+        let mut rows = stmt.query([end, start])?;
+        let mut seen = false;
+        while let Some(r) = rows.next()? {
+            seen = true;
+            let status: String = r.get(3)?;
+            if status != "st" && status != "star_st" {
+                continue;
+            }
+            let date = r.get(1)?;
+            // qdata 未存公告日，只能按生效日处理。
+            let event = StEvent {
+                security: stock(r)?,
+                effective_date: date,
+                published_date: date,
+                is_st: status == "st",
+                is_star_st: status == "star_st",
+            };
+            st_events.push(event.clone());
+            if let Some(until) = r.get::<_, Option<NaiveDate>>(2)? {
+                st_events.push(StEvent {
+                    effective_date: until,
+                    published_date: until,
+                    is_st: false,
+                    is_star_st: false,
+                    ..event
+                });
+            }
+        }
+        ensure!(seen, "missing qdata risk history");
+    }
+    let mut industries = Vec::new();
+    if needs_industry {
+        let mut stmt = db.prepare("SELECT symbol,effective_date,valid_to,level1_code,level2_code
+            FROM industry_membership JOIN security USING(security_id) WHERE scheme='shenwan' AND scheme_version='2021'
+            AND effective_date<=? AND (valid_to IS NULL OR valid_to>?)")?;
+        let mut rows = stmt.query([end, start])?;
+        while let Some(r) = rows.next()? {
+            industries.push(IndustryMembership {
+                security: stock(r)?,
+                as_of: r.get(1)?,
+                valid_to: r.get(2)?,
+                scheme: IndustryScheme::Shenwan,
+                level1: r.get(3)?,
+                level2: r.get(4)?,
+                level3: None,
+            });
+        }
+        ensure!(!industries.is_empty(), "missing qdata Shenwan 2021 history");
+    }
+    let mut market_caps = Vec::new();
+    if needs_cap {
+        let mut stmt = db.prepare(
+            "SELECT symbol,trade_date,total_market_cap::DOUBLE FROM daily_market_cap
+            JOIN security USING(security_id) WHERE trade_date BETWEEN ? AND ?",
+        )?;
+        let mut rows = stmt.query([start, end])?;
+        while let Some(r) = rows.next()? {
+            market_caps.push(MarketCap {
+                security: stock(r)?,
+                date: r.get(1)?,
+                total: r.get(2)?,
+            });
+        }
+        ensure!(!market_caps.is_empty(), "missing qdata market caps");
+    }
+    Ok(LoadedData {
+        calendar,
+        quotes,
+        adjustments,
+        st_events,
+        benchmark,
+        market_caps,
+        industries,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{data::panel, sources::DatabaseConfig};
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn standalone_qdata_respects_intervals_and_execution_limits() -> Result<()> {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("test.toml");
+        std::fs::write(
+            &path,
+            "start='2025-01-02'\nend='2025-01-03'\nindustry_neutralization='industry_l2'\nmarket_cap_neutralization=true\n[duckdb_qdata]\npath='test.duckdb'",
+        )?;
+        let db = Connection::open(dir.join("test.duckdb"))?;
+        db.execute_batch(include_str!("../../../qdata/src/init.sql"))?;
+        db.execute_batch("INSERT INTO security(security_id,symbol,code,market,instrument_type,source) VALUES
+        ('stock:000001.XSHE','000001.XSHE','000001','XSHE','stock','test'),
+        ('index:000300.XSHG','000300.XSHG','000300','XSHG','index','test');
+        INSERT INTO trade_calendar SELECT market,d,true,'test',now() FROM security CROSS JOIN
+        (VALUES (DATE '2025-01-02'),(DATE '2025-01-03')) days(d);
+        INSERT INTO daily_bar(security_id,trade_date,open,high,low,close,volume,amount,source)
+        SELECT security_id,calendar_date,10,12,9,11,100,1050,'test' FROM security JOIN trade_calendar USING(market);
+        UPDATE daily_bar SET has_price_limit=false,price_limit_source='test' WHERE trade_date='2025-01-03' AND security_id LIKE 'stock:%';
+        INSERT INTO adjustment_factor VALUES ('stock:000001.XSHE','2025-01-02',2,'test',now());
+        INSERT INTO security_status VALUES ('stock:000001.XSHE','2025-01-02','2025-01-03','star_st',NULL,'test',now());
+        INSERT INTO industry_membership VALUES ('stock:000001.XSHE','shenwan','2021','2025-01-02','2025-01-03','a',NULL,'b',NULL,'test',now());
+        INSERT INTO daily_market_cap VALUES ('stock:000001.XSHE','2025-01-02',100,'test',now());")?;
+        drop(db);
+        let data = crate::data::load(
+            &ResearchConfig::load(&path)?,
+            &DatabaseConfig::load(&path)?,
+            &[],
+            None,
+        )
+        .await?;
+        std::fs::remove_dir_all(dir)?;
+        assert_eq!(data.benchmark.len(), 2);
+        let (panel, _) = panel::build(
+            data.calendar.as_slice(),
+            data.quotes,
+            data.adjustments,
+            data.market_caps,
+            data.industries,
+        )?;
+        assert_eq!(panel.column("vwap")?.f64()?.get(0), Some(10.5));
+        assert_eq!(panel.column("market_cap")?.f64()?.get(0), Some(100.));
+        assert_eq!(panel.column("industry_l2")?.str()?.get(1), None);
+        for col in ["can_buy", "can_sell"] {
+            assert_eq!(panel.column(col)?.bool()?.get(0), Some(false));
+            assert_eq!(panel.column(col)?.bool()?.get(1), Some(true));
+        }
+        let masked = panel::apply_st_mask(panel, &data.st_events)?;
+        assert_eq!(masked.column("open")?.f64()?.get(0), None);
+        assert_eq!(masked.column("open")?.f64()?.get(1), Some(10.));
+        Ok(())
+    }
+}
