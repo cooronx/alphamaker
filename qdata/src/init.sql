@@ -128,4 +128,27 @@ CREATE TABLE IF NOT EXISTS industry_membership (
     CHECK (level2_code IS NOT NULL OR level2_name IS NULL)
 );
 
+-- 首条沿用原始观测尺度。增量同步可能重复保存相同累计值，不能重复除权。
+-- 缺少事件日参考价或上一条收盘价时，后续累计值也不可用。
+CREATE OR REPLACE VIEW reference_adjustment AS
+WITH events AS (
+    SELECT security_id, ex_date, cumulative_factor,
+           lag(cumulative_factor) OVER (PARTITION BY security_id ORDER BY ex_date) AS prior_factor
+    FROM adjustment_factor
+), prices AS (
+    SELECT security_id, trade_date, pre_close,
+           lag(close) OVER (PARTITION BY security_id ORDER BY trade_date) AS prior_close
+    FROM daily_bar WHERE starts_with(security_id, 'stock:')
+), steps AS (
+    SELECT e.security_id, ex_date, cumulative_factor, prior_close, pre_close,
+           CASE WHEN prior_factor IS NULL THEN cumulative_factor::DOUBLE
+                WHEN prior_factor = cumulative_factor THEN 1.0
+                WHEN pre_close > 0 THEN prior_close / pre_close END AS step
+    FROM events e LEFT JOIN prices p ON e.security_id=p.security_id AND e.ex_date=p.trade_date
+)
+SELECT security_id, ex_date, cumulative_factor, prior_close, pre_close,
+       CASE WHEN count(*) OVER w = count(step) OVER w THEN product(step) OVER w END AS reference_factor
+FROM steps
+WINDOW w AS (PARTITION BY security_id ORDER BY ex_date ROWS UNBOUNDED PRECEDING);
+
 COMMIT;

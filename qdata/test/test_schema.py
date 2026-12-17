@@ -11,7 +11,7 @@ def check_schema() -> None:
         initialize(db)
         assert {row[0] for row in db.execute("SHOW TABLES").fetchall()} == {
             "security", "trade_calendar", "daily_bar", "adjustment_factor",
-            "security_status", "daily_market_cap", "industry_membership",
+            "security_status", "daily_market_cap", "industry_membership", "reference_adjustment",
         }
         for kind in ("stock", "index"):
             db.execute(
@@ -81,7 +81,23 @@ def check_schema() -> None:
             else:
                 raise AssertionError(f"应拒绝非法数据：{statement}")
         assert db.execute("SELECT count(*) FROM daily_bar").fetchone() == (1,)
-    print(f"通过：7 张表、重复初始化、映射读写、3 种限价状态、{len(invalid)} 项非法数据检查")
+        # 只在累计值变化时使用事件日参考价。缺口向后传播，补采后自动恢复。
+        db.execute("""
+            INSERT INTO daily_bar (security_id,trade_date,open,high,low,close,volume,pre_close,source)
+            SELECT 'stock:000001.XSHE',d,10,10,10,10,100,p,'hithink'
+            FROM (VALUES (DATE '2026-06-24',10), (DATE '2026-06-25',8),
+                         (DATE '2026-06-26',NULL), (DATE '2026-06-29',5)) t(d,p);
+            INSERT INTO adjustment_factor (security_id,ex_date,cumulative_factor,source)
+            SELECT 'stock:000001.XSHE',d,f,'ftshare'
+            FROM (VALUES (DATE '2026-06-23',2), (DATE '2026-06-24',2.1), (DATE '2026-06-25',2.1),
+                         (DATE '2026-06-26',3), (DATE '2026-06-29',6)) t(d,f);
+        """)
+        query = "SELECT reference_factor FROM reference_adjustment ORDER BY ex_date"
+        assert db.execute(query).fetchall() == [(2,), (2.2,), (2.2,), (None,), (None,)]
+        db.execute("UPDATE daily_bar SET pre_close=5 WHERE trade_date='2026-06-26'")
+        assert db.execute(query).fetchall() == [(2,), (2.2,), (2.2,), (4.4,), (8.8,)]
+        assert db.execute("SELECT max(cumulative_factor) FROM adjustment_factor").fetchone() == (6,)
+    print(f"通过：7 张表、参考价复权视图、重复初始化、映射读写、3 种限价状态、{len(invalid)} 项非法数据检查")
 
 
 if __name__ == "__main__":

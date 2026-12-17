@@ -231,7 +231,7 @@ def check_download():
                 main()
             assert sync.call_args.args[1:4] == ("factors", ["000001.SZ"], "stock")
         with duckdb.connect(".data/qdata.duckdb") as db:
-            assert len(db.execute("SHOW TABLES").fetchall()) == 7
+            assert len(db.execute("SELECT * FROM duckdb_tables()").fetchall()) == 7
     print("通过：日期范围一键同步7表、证券范围、重复运行、失败汇总、批量回滚与自动行业字典")
 
 
