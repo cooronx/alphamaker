@@ -383,11 +383,19 @@ def check_code_switch():
         initialize(db)
         sync(db, "code_changes", [], "stock", before, after)
         write_batch(db, "security", source.securities([], "stock"))
+        def factors(**params):
+            dates = [day(params["trade_date"])] if "trade_date" in params else [before, after]
+            return [dict(symbol=params.get("symbol", symbols[1]), trade_date=d, ex_adj_factor="2") for d in dates]
+
+        source.client.stock_adjust_factor.side_effect = factors
         for all_symbols in (True, False):
+            assert sync(db, "factors", [symbols[0]], "stock", before, after, all_symbols=all_symbols)["fetched"] == 2
+            assert db.execute("SELECT count(*) FROM adjustment_factor").fetchone() == (2,)
             assert sync(db, "bars", [symbols[0]], "stock", before, after, all_symbols=all_symbols)["fetched"] == 2
             assert db.execute("SELECT instrument_type || ':' || symbol,trade_date FROM daily_bar JOIN security_symbol_history USING(security_id) WHERE trade_date>=valid_from AND (valid_to IS NULL OR trade_date<valid_to) ORDER BY trade_date").fetchall() == [
                 ("stock:300114.XSHE", before), ("stock:302132.XSHE", after)]
             assert db.execute("SELECT count(DISTINCT security_id) FROM daily_bar").fetchone() == (1,)
+        assert source.client.stock_adjust_factor.call_args.kwargs["symbol"] == symbols[1]
         ths.assert_not_called()
         sid = db.execute("SELECT security_id FROM security").fetchone()[0]
         assert db.execute("SELECT count(*) FROM security").fetchone() == (1,)

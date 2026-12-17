@@ -44,6 +44,7 @@ def download_all(db, start, end, cache=None, report=print):
             counts = save(db, "security", rows, [], [], kind, start, end)
             totals["security"] += counts["fetched"]
         current = [r["symbol"] for r in stocks]
+        factor_stocks = stocks
         stocks = expand(db, stocks)
         symbols = [r["symbol"] for r in stocks]
 
@@ -76,7 +77,7 @@ def download_all(db, start, end, cache=None, report=print):
 
         report("[5/7] 按交易日批量同步 FTShare 累计因子")
         for i, d in enumerate(trading, 1):
-            run(f"累计因子 {i}/{len(trading)} {d}", "factors", snapshot, db, ft, "factors", stocks, d)
+            run(f"累计因子 {i}/{len(trading)} {d}", "factors", snapshot, db, ft, "factors", factor_stocks, d)
 
         report("[6/7] 按月同步历史 ST／*ST 与简称，自动合并有效区间")
         for left, right in windows(start, end):

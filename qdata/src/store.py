@@ -63,11 +63,15 @@ def initialize(db):
         raise
 
 
-def _resolve_ids(db, rows):
+def _resolve_ids(db, rows, dataset):
     """采集记录用类型和当时代码定位，只有数据库分配的稳定 ID 可进入事实表。"""
-    mapping = {key: (sid, left, right) for key, sid, left, right in db.execute("""
+    # 同一证券的新旧代码可能有不同累计尺度，整段因子只用主表代码和上市区间。
+    query = """
         SELECT instrument_type || ':' || symbol, security_id, valid_from, valid_to FROM security_symbol_history
-    """).fetchall()}
+    """
+    if dataset == "factors":
+        query = "SELECT instrument_type || ':' || symbol, security_id, listed_date, delisted_date FROM security"
+    mapping = {key: (sid, left, right) for key, sid, left, right in db.execute(query).fetchall()}
     result = []
     for row in rows:
         key = row["security_id"]
@@ -147,7 +151,7 @@ def write_batch(db, dataset, rows, securities=()):
         written = len(rows)
         _upsert_securities(db, securities)
         if dataset not in ("security", "calendar"):
-            rows = _resolve_ids(db, rows)
+            rows = _resolve_ids(db, rows, dataset)
         source_field = {"limits": "price_limit_source", "suspensions": "suspension_source"}.get(dataset, "source")
         if dataset != "security":
             for row in rows:

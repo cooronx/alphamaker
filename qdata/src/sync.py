@@ -116,7 +116,9 @@ def market_sync(db, ft, dataset, symbols, trading, end):
         WHERE instrument_type='stock' AND symbol IN (SELECT unnest(?))
     """, [symbols])
     columns = [c[0] for c in cursor.description]
-    stocks = expand(db, [dict(zip(columns, row)) for row in cursor.fetchall()])
+    stocks = [dict(zip(columns, row)) for row in cursor.fetchall()]
+    if dataset != "factors":
+        stocks = expand(db, stocks)
     totals = dict(fetched=0, written=0)
     failures, cache = [], {}
     for d in trading:
@@ -176,7 +178,7 @@ def sync(db, dataset, symbols, kind, start, end, *, all_symbols=False):
                 raise RuntimeError(f"指数已写入 {total} 条，未完成：" + "；".join(failures))
             return dict(fetched=total, written=total)
 
-        stocks = expand(db, metadata)
+        stocks = metadata if dataset == "factors" else expand(db, metadata)
         symbols = [r["symbol"] for r in stocks]
         if dataset != "bars":
             rows, _ = client.fetch(dataset, symbols, kind, start, end, metadata=stocks)
