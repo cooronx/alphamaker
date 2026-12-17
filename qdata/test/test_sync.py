@@ -304,6 +304,8 @@ def check_delisting():
             assert source.fetch("limits", [item["symbol"]], "stock", first, first, metadata=[item])[0] == rows
             states = source.status([item], first, second, trading=[first, second])
             assert states[0]["risk_status"] == "normal" and states[0]["is_delisting"] is True
+            unknown = source.status([item | dict(listed_date=None)], first, first, trading=[first])
+            assert unknown[0]["risk_status"] is None and unknown[0]["is_delisting"] is True
             write_batch(db, "status", states, [item])
             write_batch(db, "status", source.status([item], second, second, trading=[second]))
         assert db.execute("SELECT count(*) FROM security_status WHERE is_delisting AND risk_status='normal'").fetchone() == (2,)

@@ -383,7 +383,8 @@ class FTShare:
                         state = "normal"  # 成功拉完整当日名单且在上市区间，才认定正常。
                 if state is not None or name:
                     raw.append(dict(security_id=item["security_id"], effective_date=left, valid_to=right,
-                                    risk_status=state, name=name, is_delisting=retiring and active, source="ftshare"))
+                                    risk_status=state, name=name, source="ftshare",
+                                    is_delisting=retiring and (not until or left < until)))
             result.extend(intervals(raw, ("risk_status", "name", "is_delisting")))
         return result
 
