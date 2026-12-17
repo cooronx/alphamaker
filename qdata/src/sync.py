@@ -59,7 +59,10 @@ def index_bars(db, ft, indices, trading, *, failures, report=None):
     for item in indices:
         symbol = item["symbol"]
         metadata = [item]
-        for dates in years:
+        for year in years:
+            dates = {d for d in year if active(item, d, d)}
+            if not dates:
+                continue
             start, end = min(dates), max(dates)
             try:
                 rows, _ = ft.fetch("bars", [symbol], "index", start, end, metadata=[item], trading_days=dates)

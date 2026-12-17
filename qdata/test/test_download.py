@@ -187,6 +187,15 @@ def check_download():
         assert db.execute("SELECT ex_date,cumulative_factor FROM adjustment_factor ORDER BY ex_date").fetchall() == [
             (d, factor["cumulative_factor"]), (trading[1], factor["cumulative_factor"]), (trading[-1], factor["cumulative_factor"] + 1)]
 
+    # 指数只应检查上市至退市前的交易日。
+    from qdata.sync import index_bars
+    with duckdb.connect(":memory:") as db:
+        initialize(db)
+        failures = []
+        short = index | dict(listed_date=trading[1], delisted_date=trading[2])
+        assert index_bars(db, ft, [short], trading, failures=failures) == 1
+        assert not failures and ft.fetch.call_args.args[3:5] == (trading[1], trading[1])
+
     # FTShare 指数空响应必须报告未完成。
     extra = security("000985.SH", "index", "ftshare")
     ft.securities.side_effect = lambda symbols, kind: [stock] if kind == "stock" else [index, extra]
