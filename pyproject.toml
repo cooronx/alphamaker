@@ -19,7 +19,7 @@ qdata = "qdata.__main__:main"
 
 [tool.setuptools]
 packages = ["qdata"]
-package-dir = {"" = "src"}
+package-dir = {qdata = "src"}
 
 [tool.setuptools.package-data]
 qdata = ["init.sql", "geotrust-intermediate.pem"]

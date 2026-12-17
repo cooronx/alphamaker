@@ -10,7 +10,7 @@ from typing import Any
 
 
 # 可编辑安装从仓库根目录读取配置和数据，普通安装使用运行目录。
-_src = Path(__file__).resolve().parents[1]
+_src = Path(__file__).resolve().parent
 ROOT = _src.parent if _src.name == "src" and (_src.parent / "pyproject.toml").is_file() else Path.cwd()
 DATA_DIR = ROOT / ".data"
 
