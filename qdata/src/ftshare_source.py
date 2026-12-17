@@ -325,9 +325,11 @@ class FTShare:
                 left, right = day(r.get("start_date")), day(r.get("end_date"))
                 if left:  # 最早曾用名起点未知，不伪造。
                     name_ranges.append((left, right + timedelta(days=1) if right else date.max, r["name"]))
+            # 换码不等于公司退市，旧代码的风险状态只跟踪到换码前。
+            until = CODE_SWITCH if item["symbol"] == OLD_SYMBOL else item.get("delisted_date")
             boundaries = sorted({start, end + timedelta(days=1)} | set(trading)
                                 | {d for a, b, _ in name_ranges for d in (a, b) if start <= d <= end}
-                                | {d for d in (item.get("listed_date"), item.get("delisted_date")) if d and start <= d <= end})
+                                | {d for d in (item.get("listed_date"), until) if d and start <= d <= end})
             raw = []
             for left, right in zip(boundaries, boundaries[1:]):
                 name = [n for a, b, n in name_ranges if a <= left < b]
@@ -335,8 +337,7 @@ class FTShare:
                     raise ValueError("曾用名区间重叠")
                 prior = bisect_right(trading, left) - 1
                 state = None
-                active = item["listed_date"] and left >= item["listed_date"] and (
-                    not item["delisted_date"] or left < item["delisted_date"])
+                active = item.get("listed_date") and left >= item["listed_date"] and (not until or left < until)
                 if prior >= 0 and active:
                     risk = risk_by_day[trading[prior]].get(item["code"])
                     if risk:

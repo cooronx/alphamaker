@@ -280,6 +280,11 @@ def check_code_switch():
     stocks = source.securities([], "stock")
     symbols = [item["symbol"] for item in stocks]
     assert sorted(symbols) == ["300114.XSHE", "302132.XSHE"]
+    source.client.namechange.return_value = []
+    source.client.risk_warning_stocks.return_value = [dict(stock_code="000001", risk_type="ST")]
+    old = source.securities(["300114.XSHE"], "stock")
+    states = source.status(old, before, after, trading=[before, after])
+    assert [(r["effective_date"], r["valid_to"], r["risk_status"]) for r in states] == [(before, after, "normal")]
     source.calendar = Mock(return_value=[dict(calendar_date=d, is_open=True) for d in (before, after)])
     raw = [dict(ts_millis=millis(d), open="10", high="12", low="9", close="11",
                 volume=100, turnover="1100") for d in (before, after)]
