@@ -402,7 +402,7 @@ class FTShare:
             if dataset == "factors":
                 result = self.factor_rows(selected, d, d)
         elif dataset == "suspensions":
-            # 空停牌名单可合法；只更新已取得日线的证券，不能制造停牌日价格。
+            # 完整请求成功的空名单表示无全天停牌。
             raw = self.rows("suspension_list", True, trade_date=d.strftime("%Y%m%d"))
             return self.suspension_rows(raw, metadata, d)
         elif dataset == "limits":

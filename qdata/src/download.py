@@ -62,17 +62,16 @@ def download_all(db, start, end, cache=None, report=print):
                 if not rows:
                     raise ValueError("交易日全市场行情为空，不能确认历史覆盖")
                 counts = save(db, "bars", rows, [], symbols, "stock", d, d)
-                # 停牌状态只关联已提交的真实日线，不为缺行情的证券制造价格。
                 daily_stocks.extend(by_id[r["security_id"]] for r in rows)
                 return counts
 
             bars_ok = run(f"交易日 {i}/{len(trading)} {d} / 日线", "bars", bars)
             for dataset in ("limits", "suspensions", "market_cap"):
-                if dataset in ("limits", "suspensions") and not bars_ok:
+                if dataset == "limits" and not bars_ok:
                     report(f"跳过 交易日 {i}/{len(trading)} {d} / {dataset}：当日日线同步失败，补采日线后重试")
                     continue
                 def daily(dataset=dataset):
-                    rows = ft.daily(dataset, daily_stocks if dataset in ("limits", "suspensions") else stocks, d)
+                    rows = ft.daily(dataset, daily_stocks if dataset == "limits" else stocks, d)
                     return save(db, dataset, rows, [], symbols, "stock", d, d)
                 run(f"交易日 {i}/{len(trading)} {d} / {dataset}", dataset, daily)
 
@@ -107,5 +106,5 @@ def download_all(db, start, end, cache=None, report=print):
     if failures:
         report(f"未完成 {len(failures)} 项；已成功批次保留，重新执行相同命令可幂等补采。")
         raise RuntimeError(f"全表同步未全部完成，共 {len(failures)} 项失败；首项：{failures[0]}")
-    report("全部 7 张表同步完成。")
+    report("全部数据集同步完成。")
     return totals

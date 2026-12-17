@@ -15,10 +15,10 @@ from .sync import check_indices, sync
 def main() -> None:
     parser = argparse.ArgumentParser(description="qdata 本地市场数据库")
     commands = parser.add_subparsers(dest="command", required=True)
-    init = commands.add_parser("init", help="创建 DuckDB 文件及 7 张数据表")
+    init = commands.add_parser("init", help="创建 DuckDB 文件及数据表")
     init.add_argument("--db", type=Path, default=DATA_DIR / "qdata.duckdb")
     pull = commands.add_parser("sync", help="采集指定数据集并幂等写入 DuckDB")
-    pull.add_argument("dataset", choices=["all", *TABLES], help="all 自动同步全部7张表，只需日期范围")
+    pull.add_argument("dataset", choices=["all", *TABLES], help="all 自动同步全部数据表，只需日期范围")
     pull.add_argument("--db", type=Path, default=DATA_DIR / "qdata.duckdb")
     selection = pull.add_mutually_exclusive_group()
     selection.add_argument("--symbols", nargs="+", default=[])

@@ -154,7 +154,11 @@ def check_download():
             assert "1 项失败" in str(exc), str(exc)
         else:
             raise AssertionError("日线失败必须汇总报错")
-        assert [call.args[0] for call in ft.daily.call_args_list] == ["bars", "market_cap", "factors"]
+        assert [call.args[0] for call in ft.daily.call_args_list] == ["bars", "suspensions", "market_cap", "factors"]
+        assert db.execute("SELECT is_suspended FROM daily_suspension").fetchone() == (False,)
+        assert db.execute("SELECT count(*) FROM daily_bar WHERE security_id=?", [sid]).fetchone() == (0,)
+        write_batch(db, "bars", [bar])
+        assert db.execute("SELECT is_suspended FROM daily_bar WHERE security_id=?", [sid]).fetchone() == (False,)
         assert any("跳过" in m and "limits" in m and "日线" in m for m in messages)
         assert db.execute("SELECT count(*) FROM daily_market_cap").fetchone() == (1,)
 
@@ -235,8 +239,8 @@ def check_download():
                 main()
             assert sync.call_args.args[1:4] == ("factors", ["000001.SZ"], "stock")
         with duckdb.connect(".data/qdata.duckdb") as db:
-            assert len(db.execute("SELECT * FROM duckdb_tables()").fetchall()) == 7
-    print("通过：日期范围一键同步7表、证券范围、重复运行、失败汇总、批量回滚与自动行业字典")
+            assert len(db.execute("SELECT * FROM duckdb_tables()").fetchall()) == 8
+    print("通过：日期范围一键同步8表、证券范围、重复运行、失败汇总、批量回滚与自动行业字典")
 
 
 if __name__ == "__main__":

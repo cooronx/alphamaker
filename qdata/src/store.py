@@ -11,7 +11,7 @@ TABLES = {
     "calendar": ("trade_calendar", ("market", "calendar_date")),
     "bars": ("daily_bar", ("security_id", "trade_date")),
     "limits": ("daily_bar", ("security_id", "trade_date")),
-    "suspensions": ("daily_bar", ("security_id", "trade_date")),
+    "suspensions": ("daily_suspension", ("security_id", "trade_date")),
     "factors": ("adjustment_factor", ("security_id", "ex_date")),
     "status": ("security_status", ("security_id", "effective_date")),
     "market_cap": ("daily_market_cap", ("security_id", "trade_date")),
@@ -158,9 +158,9 @@ def _bulk(db, dataset, rows):
     if "security_id" in columns and db.execute("""SELECT count(*) FROM _qdata_batch b
             LEFT JOIN security s ON s.security_id=b.security_id WHERE s.security_id IS NULL""").fetchone() != (0,):
         raise ValueError("批量数据包含不存在的证券")
-    if dataset in ("limits", "suspensions") and db.execute(
+    if dataset == "limits" and db.execute(
             f"SELECT count(*) FROM _qdata_batch b LEFT JOIN {table} t ON {condition} WHERE t.security_id IS NULL").fetchone() != (0,):
-        raise ValueError("限价或停牌存在没有日线的记录")
+        raise ValueError("限价存在没有日线的记录")
     if dataset == "factors" and db.execute("""SELECT count(*) FROM adjustment_factor t
             JOIN (SELECT DISTINCT security_id, source FROM _qdata_batch) b USING (security_id) WHERE t.source<>b.source""").fetchone() != (0,):
         raise ValueError("一只股票的复权因子序列禁止混用来源")
@@ -181,7 +181,7 @@ def _bulk(db, dataset, rows):
         if dataset == "limits" and c == "price_limit_source":
             value = f"CASE WHEN excluded.has_price_limit IS NULL THEN {table}.{c} ELSE {value} END"
         updates.append(f"{c} = {value}")
-    if dataset in ("limits", "suspensions"):
+    if dataset == "limits":
         patch = ",".join(updates + ["updated_at = now()"]).replace("excluded.", "b.")
         matched = " AND ".join(f"{table}.{k} = b.{k}" for k in keys)
         db.execute(f"UPDATE {table} SET {patch} FROM _qdata_batch b WHERE {matched}")
@@ -190,7 +190,17 @@ def _bulk(db, dataset, rows):
         db.execute(f"INSERT INTO {table} ({','.join(columns)}) SELECT {','.join(columns)} FROM _qdata_batch "
                    f"ON CONFLICT ({','.join(keys)}) DO UPDATE SET "
                    + ",".join(updates + ["updated_at = now()"]) + protect)
-    return db.fetchone()[0]
+    written = db.fetchone()[0]
+    if dataset in ("bars", "suspensions"):
+        db.execute("""
+            UPDATE daily_bar t SET is_suspended=s.is_suspended, suspension_source=s.suspension_source,
+                updated_at=now()
+            FROM daily_suspension s JOIN _qdata_batch b USING (security_id, trade_date)
+            WHERE t.security_id=s.security_id AND t.trade_date=s.trade_date
+              AND (t.is_suspended IS DISTINCT FROM s.is_suspended
+                   OR t.suspension_source IS DISTINCT FROM s.suspension_source)
+        """)
+    return written
 
 
 def _upsert_securities(db, rows):

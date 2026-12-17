@@ -75,6 +75,19 @@ CREATE TABLE IF NOT EXISTS daily_bar (
 -- FTShare stk_limit 的除权参考价，和上一交易日的实际收盘价含义不同。
 ALTER TABLE daily_bar ADD COLUMN IF NOT EXISTS pre_close DECIMAL(20,6);
 
+-- 停牌名单独立于价格。daily_bar 保留兼容字段，旧库首次升级时回填。
+CREATE TABLE IF NOT EXISTS daily_suspension (
+    security_id VARCHAR NOT NULL CHECK (starts_with(security_id, 'stock:')),
+    trade_date DATE NOT NULL,
+    is_suspended BOOLEAN NOT NULL,
+    suspension_source VARCHAR NOT NULL CHECK (length(trim(suspension_source)) > 0),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT current_timestamp,
+    PRIMARY KEY (security_id, trade_date)
+);
+INSERT INTO daily_suspension
+SELECT security_id, trade_date, is_suspended, suspension_source, updated_at FROM daily_bar
+WHERE is_suspended IS NOT NULL AND NOT EXISTS (SELECT 1 FROM daily_suspension);
+
 -- 默认保存 FTShare 原始累计尺度；首条是有效观测基准，不推定上市日或基准为1。
 CREATE TABLE IF NOT EXISTS adjustment_factor (
     security_id VARCHAR NOT NULL,
