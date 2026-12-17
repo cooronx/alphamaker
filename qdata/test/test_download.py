@@ -63,7 +63,7 @@ def check_download():
     retired = security("000002.SZ", source="ftshare") | dict(delisted_date=d)
     sid = stock["security_id"]
     bar = dict(security_id=sid, trade_date=d, open=Decimal(10), high=Decimal(12), low=Decimal(9),
-               close=Decimal(11), volume=100, amount=Decimal(1100), source="hithink")
+               close=Decimal(11), volume=100, amount=Decimal(1100), source="ftshare")
     limit = dict(security_id=sid, trade_date=d, has_price_limit=True,
                  limit_up=Decimal(12), limit_down=Decimal(9), price_limit_source="ftshare")
     cap = dict(security_id=sid, trade_date=d, total_market_cap=Decimal(1000000), source="ftshare")
@@ -82,25 +82,22 @@ def check_download():
             return ([index_rows[0] | dict(trade_date=start + timedelta(days=i)) for i in range((end-start).days+1)]
                     if symbols == [index["symbol"]] else []), []
         raise AssertionError(dataset)
-    ths = Mock()
-    ths.stock_days.side_effect = lambda symbols, days: ([bar | dict(trade_date=day)] for day in days)
     index_rows = [dict(security_id=index["security_id"], trade_date=d, open=Decimal(3000),
                                    high=Decimal(3100), low=Decimal(2900), close=Decimal(3050),
                                    volume=200, amount=Decimal(610000), source="ftshare")]
     ft.fetch.side_effect = fetch_ft
-    daily_rows = dict(limits=[limit], market_cap=[cap], factors=[factor],
+    daily_rows = dict(bars=[bar], limits=[limit], market_cap=[cap], factors=[factor],
                       suspensions=[dict(security_id=sid, trade_date=d, is_suspended=False, suspension_source="ftshare")])
     ft.daily.side_effect = lambda dataset, metadata, day: daily_rows[dataset]
     ft.status.return_value = [state]
     ak.fetch.return_value = [industry], []
-    clients = dict(HiThink=lambda: ths, FTShare=lambda: ft, AKShare=lambda: ak)
+    clients = dict(FTShare=lambda: ft, AKShare=lambda: ak)
 
     with duckdb.connect(":memory:") as db, patch.multiple("qdata.download", **clients):
         initialize(db)
         summary = download_all(db, d, d, report=lambda message: None)
-        ths.batch.assert_not_called()
         assert dict(db.execute("SELECT security_id,source FROM daily_bar").fetchall()) == {
-            sid: "hithink", index["security_id"]: "ftshare"}
+            sid: "ftshare", index["security_id"]: "ftshare"}
         assert summary["bars"] == 2 and summary["industry"] == 1
         assert summary["suspensions"] == 1 and summary["factors"] == 1
         assert db.execute("SELECT cumulative_factor,source FROM adjustment_factor").fetchone() == (
@@ -143,11 +140,11 @@ def check_download():
 
     # 日线重试耗尽时，跳过依赖日线的限价，独立的市值仍须入库。
     ft.daily.reset_mock()
-    ft.daily.side_effect = lambda dataset, metadata, day: daily_rows[dataset]
-    def bars_failure(symbols, days):
-        yield from ()
-    stock_days = ths.stock_days.side_effect
-    ths.stock_days.side_effect = bars_failure
+    def bars_failure(dataset, metadata, day):
+        if dataset == "bars":
+            raise RuntimeError("日线失败")
+        return daily_rows[dataset]
+    ft.daily.side_effect = bars_failure
     with duckdb.connect(":memory:") as db, patch.multiple("qdata.download", **clients):
         initialize(db)
         messages = []
@@ -157,25 +154,23 @@ def check_download():
             assert "1 项失败" in str(exc), str(exc)
         else:
             raise AssertionError("日线失败必须汇总报错")
-        assert [call.args[0] for call in ft.daily.call_args_list] == ["market_cap", "factors"]
+        assert [call.args[0] for call in ft.daily.call_args_list] == ["bars", "market_cap", "factors"]
         assert any("跳过" in m and "limits" in m and "日线" in m for m in messages)
         assert db.execute("SELECT count(*) FROM daily_market_cap").fetchone() == (1,)
 
     # 跨日批量因子只保存首个观测和变化日，不能每天重设为1或漏掉新因子。
-    ths.stock_days.side_effect = stock_days
     trading = [d + timedelta(days=i) for i in range(3)]
     def fetch_three(dataset, *args, **options):
         if dataset == "calendar":
             return [dict(market=m, calendar_date=day, is_open=True, source="ftshare")
                     for day in trading for m in ("XSHG", "XSHE")], []
-        if dataset == "bars" and args[1] == "stock":
-            assert args[0] == [future["symbol"]] and args[2:] == (trading[1], trading[2])
-            return [bar | dict(security_id=future["security_id"], trade_date=day, source="ftshare")
-                    for day in trading[1:]], []
         return fetch_ft(dataset, *args, **options)
     ft.fetch.side_effect = fetch_three
     def daily_three(dataset, metadata, day):
         rows = daily_rows[dataset]
+        if dataset == "bars":
+            return [bar | dict(trade_date=day, security_id=r["security_id"]) for r in metadata
+                    if r["listed_date"] <= day]
         if dataset == "factors":
             return [factor | dict(ex_date=day, cumulative_factor=factor["cumulative_factor"] + int(day == trading[-1]))]
         return [r | dict(trade_date=day) for r in rows]

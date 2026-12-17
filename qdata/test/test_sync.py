@@ -113,29 +113,30 @@ def check_sync():
     ak_client = Mock(fetch=Mock(return_value=(rows, metadata)))
     with duckdb.connect(":memory:") as db, patch("qdata.sync.FTShare", return_value=ft_client), patch(
             "qdata.sync.AKShare", return_value=ak_client), patch("qdata.sync.HiThink") as ths:
-        ths.return_value.batch.return_value = [bar]
         initialize(db)
+        primary = bar | dict(source="ftshare", close=Decimal(10))
+        ft_client.fetch.return_value = ([primary], [])
         assert sync(db, "bars", ["sz.000001", "000001.SZ"], "stock", d, d)["written"] == 1
-        ths.return_value.batch.assert_called_once_with(["000001.XSHE"], "stock", d, d)
+        ths.assert_not_called()
         ft_client.close.assert_called_once_with()
-        # 缺日补采不能覆盖同花顺，跨日使用同一批 FTShare 年度结果。
-        last = d + timedelta(days=2)
-        ft_client.calendar.return_value = [dict(calendar_date=d + timedelta(days=i), is_open=True) for i in range(3)]
-        def iter_days(*_):
-            yield []
-            yield [bar | dict(trade_date=d + timedelta(days=1))]
-            yield []
-        ths.return_value.stock_days.side_effect = iter_days
-        ft_client.fetch.return_value = ([bar | dict(trade_date=d + timedelta(days=i), source="ftshare",
-                                                   close=Decimal(10)) for i in range(3)], [])
+        # 首日已有 FTShare 数据，缺日补采不能覆盖它，也不能覆盖次日快照。
+        middle, last = d + timedelta(days=1), d + timedelta(days=2)
+        ft_client.calendar.return_value = [dict(calendar_date=day, is_open=True) for day in (d, middle, last)]
+        ft_client.daily.side_effect = [[], [primary | dict(trade_date=middle)], []]
+        ths.return_value.batch.return_value = [bar | dict(trade_date=day) for day in (d, middle, last)]
         sync(db, "bars", ["000001.SZ"], "stock", d, last, all_symbols=True)
-        assert ft_client.fetch.call_count == 1
+        ths.return_value.batch.assert_called_once_with(["000001.XSHE"], "stock", d, last)
         assert db.execute("SELECT source, close FROM daily_bar ORDER BY trade_date").fetchall() == [
-            ("hithink", 11), ("hithink", 11), ("ftshare", 10)]
+            ("ftshare", 10), ("ftshare", 10), ("hithink", 11)]
         ft_client.securities.return_value = [ft | dict(delisted_date=last + timedelta(days=1))]
+        ft_client.fetch.return_value = ([primary | dict(trade_date=day) for day in (d, middle, last)], [])
         sync(db, "bars", ["000001.SZ"], "stock", d, last)
         assert ths.return_value.batch.call_count == 1
-        assert db.execute("SELECT count(*) FROM daily_bar").fetchone() == (3,)
+        assert db.execute("SELECT count(*) FROM daily_bar WHERE source='ftshare'").fetchone() == (3,)
+
+        ft_client.fetch.return_value = ([primary], [])
+        sync(db, "bars", ["000001.SZ"], "stock", d, last)
+        assert ths.return_value.batch.call_count == 1
 
         assert sync(db, "industry", ["000001.XSHE"], "stock", start, end)["written"] == 2
         ak_client.close.assert_called_once_with()

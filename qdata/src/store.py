@@ -21,7 +21,7 @@ TABLES = {
 
 def sources_for(dataset, kind="stock"):
     if dataset == "bars" and kind == "stock":
-        return ("hithink", "ftshare")
+        return ("ftshare", "hithink")
     return ("akshare",) if dataset == "industry" else ("ftshare",)
 
 
@@ -181,7 +181,7 @@ def _bulk(db, dataset, rows):
         matched = " AND ".join(f"{table}.{k} = b.{k}" for k in keys)
         db.execute(f"UPDATE {table} SET {patch} FROM _qdata_batch b WHERE {matched}")
     else:
-        protect = " WHERE daily_bar.source <> 'hithink' OR excluded.source = 'hithink'" if dataset == "bars" else ""
+        protect = " WHERE daily_bar.source <> 'ftshare' OR excluded.source = 'ftshare'" if dataset == "bars" else ""
         db.execute(f"INSERT INTO {table} ({','.join(columns)}) SELECT {','.join(columns)} FROM _qdata_batch "
                    f"ON CONFLICT ({','.join(keys)}) DO UPDATE SET "
                    + ",".join(updates + ["updated_at = now()"]) + protect)
