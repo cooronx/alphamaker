@@ -46,6 +46,27 @@ qdata check-index --symbols 000300.SH --start 20260622 --end 20260626
 
 涨跌停价来自 FTShare。若 `stk_limit` 明确返回上下限均为 `null`，且交易日历确认处于注册制新股上市前五个交易日，写入 `has_price_limit=false`。按上市日判断，科创板从 2019-07-22、创业板从 2020-08-24、主板从 2023-04-10 起适用。上下限齐全时保留原价。缺行、单边缺价或无法确认的空值不覆盖已有数据，首次同步时保持未知。
 
+## 在 PrismAlpha 中选择复权口径
+
+在回测 TOML 中设置输入库和复权口径，路径相对于 TOML 文件所在目录。
+
+```toml
+[duckdb_qdata]
+path = "../qdata/.data/qdata.duckdb"
+adjustment = "reference"
+```
+
+- 默认值 `raw` 读取 FTShare 原始累计因子 `adjustment_factor.cumulative_factor`。
+- `reference` 读取视图 `reference_adjustment.reference_factor`。第一条记录以原始累计值为基准。原始因子变化时，将上次累计值乘以该证券上一条日线的收盘价，再除以当日 FTShare `stk_limit.pre_close`。原始累计值没有变化时不重复复权。
+
+`sync all` 和 `sync limits` 会将参考价写入 `daily_bar.pre_close`。旧库运行 `qdata init --db 路径` 可添加列和视图，历史参考价需重新同步。若某个变动日缺少参考价或上次收盘价，视图会从该日起返回空值。PrismAlpha 对所用证券报错并给出日期，补齐行情或参考价后视图会自动重算。
+
+例如，已有工商银行日线和原始因子时，可单独补采除息日参考价。
+
+```sh
+qdata sync limits --symbols 601398.SH --start 20240716 --end 20240716
+```
+
 ## 本地测试
 
 ```sh
