@@ -2,6 +2,7 @@
 
 from importlib.resources import files
 from typing import Any
+from uuid import uuid4
 
 from .common import intervals
 from .rules import DELISTING_LIMIT, IPO_LIMIT
@@ -27,7 +28,57 @@ def sources_for(dataset, kind="stock"):
 
 
 def initialize(db):
-    db.execute(files("qdata").joinpath("init.sql").read_text(encoding="utf-8"))
+    sql = files("qdata").joinpath("init.sql").read_text(encoding="utf-8")
+    tables = {name for name, in db.execute("SHOW TABLES").fetchall()}
+    if "security" not in tables or "security_symbol_history" in tables:
+        db.execute("BEGIN TRANSACTION;\n" + sql + "\nCOMMIT;")
+        return
+    # 旧库的主键约束绑定了代码，所有事实表在同一事务内更换主键。
+    facts = sorted({table for table, _ in TABLES.values()} & tables - {"security", "trade_calendar"})
+    db.execute("BEGIN")
+    try:
+        db.execute("DROP VIEW IF EXISTS reference_adjustment")
+        for table in ["security", *facts]:
+            db.execute(f"ALTER TABLE {table} RENAME TO legacy_{table}")
+        db.execute(sql)
+        db.execute("""
+            CREATE TEMP TABLE id_map AS
+            SELECT security_id AS old_id, instrument_type || ':' || uuid() AS new_id FROM legacy_security;
+            INSERT INTO security BY NAME
+            SELECT s.* REPLACE (m.new_id AS security_id) FROM legacy_security s JOIN id_map m ON s.security_id=m.old_id;
+            INSERT INTO security_symbol_history(security_id,instrument_type,symbol,valid_from,valid_to,source)
+            SELECT security_id,instrument_type,symbol,listed_date,delisted_date,source FROM security;
+        """)
+        for table in facts:
+            db.execute(f"""INSERT INTO {table} BY NAME SELECT t.* REPLACE (m.new_id AS security_id)
+                           FROM legacy_{table} t LEFT JOIN id_map m ON t.security_id=m.old_id""")
+            db.execute(f"DROP TABLE legacy_{table}")
+        db.execute("DROP TABLE legacy_security; DROP TABLE id_map")
+        if "daily_suspension" not in tables:
+            db.execute("""INSERT INTO daily_suspension SELECT security_id,trade_date,is_suspended,suspension_source,updated_at
+                          FROM daily_bar WHERE is_suspended IS NOT NULL""")
+        db.execute("COMMIT")
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+
+
+def _resolve_ids(db, rows):
+    """采集记录用类型和当时代码定位，只有数据库分配的稳定 ID 可进入事实表。"""
+    mapping = {key: (sid, left, right) for key, sid, left, right in db.execute("""
+        SELECT instrument_type || ':' || symbol, security_id, valid_from, valid_to FROM security_symbol_history
+    """).fetchall()}
+    result = []
+    for row in rows:
+        key = row["security_id"]
+        if key not in mapping:
+            raise ValueError(f"证券主表不存在：{key}")
+        sid, left, right = mapping[key]
+        dt = row.get("trade_date") or row.get("ex_date") or row.get("effective_date")
+        if (left and dt < left) or (right and (dt >= right or (row.get("valid_to") or dt) > right)):
+            raise ValueError(f"{key} {dt} 超出代码有效期")
+        result.append(row | {"security_id": sid})
+    return result
 
 
 def _existing(db, table, keys, row) -> dict[str, Any] | None:
@@ -94,6 +145,8 @@ def write_batch(db, dataset, rows, securities=()):
     try:
         written = len(rows)
         _upsert_securities(db, securities)
+        if dataset not in ("security", "calendar"):
+            rows = _resolve_ids(db, rows)
         source_field = {"limits": "price_limit_source", "suspensions": "suspension_source"}.get(dataset, "source")
         if dataset != "security":
             for row in rows:
@@ -212,12 +265,17 @@ def _upsert_securities(db, rows):
         if original.get("source") not in ("ftshare", "akshare", "manual"):
             raise ValueError("证券来源必须为 ftshare / akshare / manual")
         row = dict(original)
-        old = _existing(db, "security", ("security_id",), row)
+        existing = db.execute("""SELECT security_id FROM security_symbol_history
+                                WHERE instrument_type=? AND symbol=?""", [row["instrument_type"], row["symbol"]]).fetchone()
+        row["security_id"] = existing[0] if existing else f"{row['instrument_type']}:{uuid4()}"
+        old = _existing(db, "security", ("security_id",), row) if existing else None
+        if old and old["symbol"] != row["symbol"]:
+            continue  # 历史代码不得覆盖当前证券资料。
         if old:
             # 空值不清空已知资料；行业源只补自己的代码映射。
             row = {k: v for k, v in row.items() if v is not None}
             if original["source"] in ("akshare", "manual") and old["source"] == "ftshare":
-                row = {"security_id": original["security_id"]}
+                row = {"security_id": old["security_id"]}
             merged = dict(old["source_codes"])
             for name, mapping in original.get("source_codes", {}).items():
                 merged[name] = merged.get(name, {}) | {k: v for k, v in mapping.items() if v is not None}
@@ -232,3 +290,13 @@ def _upsert_securities(db, rows):
             if duplicate:
                 raise ValueError("同一供应商完整代码映射到了不同内部证券")
         _write(db, "security", ("security_id",), row)
+        db.execute("""
+            INSERT INTO security_symbol_history(security_id,instrument_type,symbol,valid_from,valid_to,source)
+            VALUES (?,?,?,?,?,?)
+            ON CONFLICT (instrument_type,symbol) DO UPDATE SET
+                valid_from=coalesce(excluded.valid_from,security_symbol_history.valid_from),
+                valid_to=coalesce(excluded.valid_to,security_symbol_history.valid_to),
+                source=excluded.source, updated_at=now()
+            WHERE security_symbol_history.source <> 'ftshare_timeline'
+        """, [row["security_id"], row["instrument_type"], row["symbol"], row.get("listed_date"),
+              row.get("delisted_date"), row["source"]])

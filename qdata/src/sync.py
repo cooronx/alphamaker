@@ -111,7 +111,7 @@ def snapshot(db, ft, dataset, stocks, d):
 def market_sync(db, ft, dataset, symbols, trading, end):
     """单项 --all 与全表同步复用逐日采集和提交。"""
     cursor = db.execute("""
-        SELECT symbol, security_id, code, board, listed_date, delisted_date FROM security
+        SELECT symbol, 'stock:' || symbol AS security_id, code, board, listed_date, delisted_date FROM security
         WHERE instrument_type='stock' AND symbol IN (SELECT unnest(?))
     """, [symbols])
     columns = [c[0] for c in cursor.description]

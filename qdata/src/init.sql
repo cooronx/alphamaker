@@ -2,7 +2,6 @@
 -- 公告日不落库。历史区间统一为 [effective_date, valid_to)。
 -- DuckDB 含 MAP 的父表被外键引用时不能更新；证券引用由事务写入层校验。
 -- 建表及增量升级均可重复执行。
-BEGIN TRANSACTION;
 
 CREATE TABLE IF NOT EXISTS security (
     security_id VARCHAR PRIMARY KEY,
@@ -20,9 +19,29 @@ CREATE TABLE IF NOT EXISTS security (
     UNIQUE (instrument_type, symbol),
     UNIQUE (instrument_type, market, code),
     CHECK (symbol = code || '.' || market),
-    CHECK (security_id = instrument_type || ':' || symbol),
+    CHECK (starts_with(security_id, instrument_type || ':')),
     CHECK (instrument_type = 'stock' OR board IS NULL),
     CHECK (listed_date IS NULL OR delisted_date IS NULL OR delisted_date >= listed_date)
+);
+
+-- 主表保留当前代码。历史代码的右端不含当日，实际交易日与代码有效期分开。
+CREATE TABLE IF NOT EXISTS security_symbol_history (
+    security_id VARCHAR NOT NULL,
+    instrument_type VARCHAR NOT NULL CHECK (instrument_type IN ('stock','index')),
+    symbol VARCHAR NOT NULL CHECK (regexp_full_match(symbol, '[0-9]{6}[.](XSHG|XSHE)')),
+    valid_from DATE,
+    valid_to DATE,
+    first_trade_date DATE,
+    last_trade_date DATE,
+    source VARCHAR NOT NULL,
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT current_timestamp,
+    PRIMARY KEY (instrument_type, symbol),
+    UNIQUE (security_id, valid_from),
+    CHECK (starts_with(security_id, instrument_type || ':')),
+    CHECK (valid_from < valid_to),
+    CHECK (first_trade_date >= valid_from AND first_trade_date < valid_to),
+    CHECK (last_trade_date >= valid_from AND last_trade_date < valid_to),
+    CHECK (first_trade_date <= last_trade_date)
 );
 
 CREATE TABLE IF NOT EXISTS trade_calendar (
@@ -166,5 +185,3 @@ SELECT security_id, ex_date, cumulative_factor, prior_close, pre_close,
        CASE WHEN count(*) OVER w = count(step) OVER w THEN product(step) OVER w END AS reference_factor
 FROM steps
 WINDOW w AS (PARTITION BY security_id ORDER BY ex_date ROWS UNBOUNDED PRECEDING);
-
-COMMIT;

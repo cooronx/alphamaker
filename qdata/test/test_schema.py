@@ -10,7 +10,7 @@ def check_schema() -> None:
         initialize(db)
         initialize(db)
         assert {row[0] for row in db.execute("SHOW TABLES").fetchall()} == {
-            "security", "trade_calendar", "daily_bar", "daily_suspension", "adjustment_factor",
+            "security", "security_symbol_history", "trade_calendar", "daily_bar", "daily_suspension", "adjustment_factor",
             "security_status", "daily_market_cap", "industry_membership", "reference_adjustment",
         }
         for kind in ("stock", "index"):
@@ -97,7 +97,15 @@ def check_schema() -> None:
         db.execute("UPDATE daily_bar SET pre_close=5 WHERE trade_date='2026-06-26'")
         assert db.execute(query).fetchall() == [(2,), (2.2,), (2.2,), (4.4,), (8.8,)]
         assert db.execute("SELECT max(cumulative_factor) FROM adjustment_factor").fetchone() == (6,)
-    print(f"通过：8 张表、参考价复权视图、重复初始化、映射读写、3 种限价状态、{len(invalid)} 项非法数据检查")
+        db.execute("DROP TABLE security_symbol_history")
+        initialize(db)
+        stable = db.execute("SELECT security_id FROM security WHERE instrument_type='stock'").fetchone()[0]
+        assert stable.startswith("stock:") and stable != "stock:000001.XSHE"
+        assert db.execute("SELECT DISTINCT security_id FROM daily_bar").fetchall() == [(stable,)]
+        initialize(db)
+        assert db.execute("SELECT DISTINCT security_id FROM adjustment_factor").fetchall() == [(stable,)]
+        assert db.execute(query).fetchall() == [(2,), (2.2,), (2.2,), (4.4,), (8.8,)]
+    print(f"通过：9 张表、参考价复权视图、重复初始化、映射读写、3 种限价状态、{len(invalid)} 项非法数据检查")
 
 
 if __name__ == "__main__":

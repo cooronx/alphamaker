@@ -316,8 +316,8 @@ def check_delisting():
             assert unlimited[0]["price_limit_source"] == "derived:ftshare:delisting_first_day"
             write_batch(db, "bars", [source.bar_row(candle, item)], [item])
             write_batch(db, "limits", unlimited)
-            assert db.execute("SELECT price_limit_source FROM daily_bar WHERE security_id=?",
-                              [item["security_id"]]).fetchone() == ("derived:ftshare:delisting_first_day",)
+            assert db.execute("SELECT price_limit_source FROM daily_bar JOIN security USING(security_id) WHERE symbol=?",
+                              [item["symbol"]]).fetchone() == ("derived:ftshare:delisting_first_day",)
             states = source.status([item], first, second, trading=[first, second])
             assert states[0]["risk_status"] == "normal" and states[0]["is_delisting"] is True
             unknown = source.status([item | dict(listed_date=None)], first, first, trading=[first])
@@ -375,7 +375,7 @@ def check_code_switch():
         write_batch(db, "security", stocks)
         for all_symbols in (True, False):
             assert sync(db, "bars", symbols, "stock", before, after, all_symbols=all_symbols)["fetched"] == 2
-            assert db.execute("SELECT security_id,trade_date FROM daily_bar ORDER BY trade_date").fetchall() == [
+            assert db.execute("SELECT instrument_type || ':' || symbol,trade_date FROM daily_bar JOIN security USING(security_id) ORDER BY trade_date").fetchall() == [
                 ("stock:300114.XSHE", before), ("stock:302132.XSHE", after)]
         ths.assert_not_called()
 

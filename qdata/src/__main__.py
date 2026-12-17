@@ -35,9 +35,9 @@ def check_indices(db, symbols, start, end):
         for symbol in batch:
             sid = "index:" + symbol
             local = {d: values for d, *values in db.execute("""
-                SELECT trade_date, open, high, low, close, volume, amount FROM daily_bar
-                WHERE security_id=? AND source='ftshare' AND trade_date BETWEEN ? AND ?
-            """, [sid, start, end]).fetchall()}
+                SELECT trade_date, open, high, low, close, volume, amount FROM daily_bar JOIN security USING(security_id)
+                WHERE instrument_type='index' AND symbol=? AND daily_bar.source='ftshare' AND trade_date BETWEEN ? AND ?
+            """, [symbol, start, end]).fetchall()}
             other = {d: values for (key, d), values in remote.items() if key == sid}
             common = local.keys() & other.keys()
             print(f"{symbol}：共同 {len(common)} 日，仅本地 FTShare {len(local)-len(common)} 日，"

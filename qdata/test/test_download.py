@@ -96,7 +96,7 @@ def check_download():
     with duckdb.connect(":memory:") as db, patch.multiple("qdata.download", **clients):
         initialize(db)
         summary = download_all(db, d, d, report=lambda message: None)
-        assert dict(db.execute("SELECT security_id,source FROM daily_bar").fetchall()) == {
+        assert dict(db.execute("SELECT instrument_type || ':' || symbol,daily_bar.source FROM daily_bar JOIN security USING(security_id)").fetchall()) == {
             sid: "ftshare", index["security_id"]: "ftshare"}
         assert summary["bars"] == 2 and summary["industry"] == 1
         assert summary["suspensions"] == 1 and summary["factors"] == 1
@@ -105,7 +105,7 @@ def check_download():
         for table, count in dict(security=2, trade_calendar=2, daily_bar=2, adjustment_factor=1,
                                  security_status=1, daily_market_cap=1, industry_membership=1).items():
             assert db.execute(f"SELECT count(*) FROM {table}").fetchone() == (count,)
-        assert db.execute("SELECT close,limit_up,is_suspended FROM daily_bar WHERE security_id=?", [sid]).fetchone() == (
+        assert db.execute("SELECT close,limit_up,is_suspended FROM daily_bar WHERE security_id=(SELECT security_id FROM security WHERE instrument_type || ':' || symbol=?)", [sid]).fetchone() == (
             Decimal(11), Decimal(12), False)
         download_all(db, d, d, report=lambda message: None)
         assert db.execute("SELECT count(*) FROM daily_bar").fetchone() == (2,)
@@ -156,9 +156,9 @@ def check_download():
             raise AssertionError("日线失败必须汇总报错")
         assert [call.args[0] for call in ft.daily.call_args_list] == ["bars", "suspensions", "market_cap", "factors"]
         assert db.execute("SELECT is_suspended FROM daily_suspension").fetchone() == (False,)
-        assert db.execute("SELECT count(*) FROM daily_bar WHERE security_id=?", [sid]).fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM daily_bar WHERE security_id=(SELECT security_id FROM security WHERE instrument_type || ':' || symbol=?)", [sid]).fetchone() == (0,)
         write_batch(db, "bars", [bar])
-        assert db.execute("SELECT is_suspended FROM daily_bar WHERE security_id=?", [sid]).fetchone() == (False,)
+        assert db.execute("SELECT is_suspended FROM daily_bar WHERE security_id=(SELECT security_id FROM security WHERE instrument_type || ':' || symbol=?)", [sid]).fetchone() == (False,)
         assert any("跳过" in m and "limits" in m and "日线" in m for m in messages)
         assert db.execute("SELECT count(*) FROM daily_market_cap").fetchone() == (1,)
 
@@ -184,7 +184,7 @@ def check_download():
         summary = download_all(db, d, trading[-1], report=lambda message: None)
         assert summary["factors"] == 3
         assert summary["bars"] == 8
-        assert db.execute("SELECT count(*) FROM daily_bar WHERE security_id=? AND source='ftshare'",
+        assert db.execute("SELECT count(*) FROM daily_bar WHERE security_id=(SELECT security_id FROM security WHERE instrument_type || ':' || symbol=?) AND source='ftshare'",
                           [future["security_id"]]).fetchone() == (2,)
         assert len(next(call.args[1] for call in reversed(ft.daily.call_args_list)
                         if call.args[0] == "limits")) == 2
@@ -211,7 +211,7 @@ def check_download():
             assert "1 项失败" in str(exc) and "000985.XSHG" in str(exc) and "指数日线为空" in str(exc)
         else:
             raise AssertionError("指数历史空响应不能宣称全部完成")
-        assert db.execute("SELECT DISTINCT security_id FROM daily_bar WHERE security_id LIKE 'index:%'").fetchall() == [
+        assert db.execute("SELECT DISTINCT instrument_type || ':' || symbol FROM daily_bar JOIN security USING(security_id) WHERE instrument_type='index'").fetchall() == [
             (index["security_id"],)]
         assert all(call.args[0] == "industry" for call in ak.fetch.call_args_list)
 
@@ -239,8 +239,8 @@ def check_download():
                 main()
             assert sync.call_args.args[1:4] == ("factors", ["000001.SZ"], "stock")
         with duckdb.connect(".data/qdata.duckdb") as db:
-            assert len(db.execute("SELECT * FROM duckdb_tables()").fetchall()) == 8
-    print("通过：日期范围一键同步8表、证券范围、重复运行、失败汇总、批量回滚与自动行业字典")
+            assert len(db.execute("SELECT * FROM duckdb_tables()").fetchall()) == 9
+    print("通过：日期范围一键同步9表、证券范围、重复运行、失败汇总、批量回滚与自动行业字典")
 
 
 if __name__ == "__main__":
