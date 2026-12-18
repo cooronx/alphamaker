@@ -21,7 +21,8 @@ const indicators = {
   annualized_return: "年化收益",
   max_drawdown: "最大回撤",
   sharpe: "夏普比率",
-  daily_turnover: "日均双边换手率",
+  daily_turnover: "日均单边换手率",
+  rebalance_turnover: "调仓日平均单边换手率",
 }
 type Indicator = keyof typeof indicators
 type Value = number | null
@@ -188,18 +189,29 @@ function Portfolio({ data, active }: Comparison) {
   const [large, setLarge] = useState(false)
   const tabs = ["累计净值", "回撤", "换手率"]
   const names = Object.keys(data.groups).sort((a, b) => +a.slice(1) - +b.slice(1))
-  const dates = data.groups[names[0]]?.map((r) => r[0]) ?? []
-  const series: object[] = names.flatMap((key, i) => {
-    if (!all && ![0, Math.floor((names.length - 1) / 2), names.length - 1].includes(i)) return []
-    const values = new Map(data.groups[key].map((r) => [r[0], r[mode + 1] as Value]))
-    return [
-      line(
-        key,
-        dates.map((d) => values.get(d) ?? null),
-        colors[i % 10],
-        i === names.length - 1 ? 2.2 : 1.6,
-      ),
-    ]
+  const turnover = mode === 2
+  const rows = (key: string) =>
+    turnover ? data.groups[key].filter((r) => r[3] != null) : data.groups[key]
+  const dates = rows(names[0]).map((r) => r[0])
+  const series: object[] = []
+  names.forEach((key, i) => {
+    const edge = i === 0 || i === names.length - 1
+    if (!all && !edge && (turnover || i !== Math.floor((names.length - 1) / 2))) return
+    const color = colors[i % 10]
+    if (turnover) {
+      const points: Point[] = rows(key).map((r) => [r[0], r[3]])
+      series.push(
+        {
+          ...line(key + " 单边换手率", points.map((p) => p[1]), color),
+          lineStyle: { width: 1.2, opacity: 0.4 },
+          showSymbol: points.length === 1,
+        },
+        line(key + " 20次均值", rolling(points), color, 2.2),
+      )
+    } else {
+      series.push(line(key, data.groups[key].map((r) => r[mode + 1] as Value), color,
+        i === names.length - 1 ? 2.2 : 1.6))
+    }
   })
   if (!mode) {
     for (const code of active) {
@@ -249,6 +261,11 @@ function Portfolio({ data, active }: Comparison) {
           {large ? <Minimize2 /> : <Maximize2 />}
         </Button>
       </div>
+      {turnover && (
+        <p className="mx-5 mb-1 text-xs text-slate-500">
+          仅显示调仓日（含首次建仓） · 浅线为当次单边换手率，深线为最近 20 次调仓均值
+        </p>
+      )}
       <Chart title={tabs[mode]} option={{ ...axes(dates, mode !== 0, true), series }} />
     </section>
   )

@@ -336,8 +336,13 @@ strong {
   z-index: 10;
   box-shadow: 0 0 0 100vmax #101e3690;
 }
+.portfolio.enlarged {
+  display: flex;
+  flex-direction: column;
+}
 .enlarged .plot {
-  height: calc(100% - 70px);
+  flex: 1;
+  min-height: 0;
 }
 .performance {
   width: 100%;

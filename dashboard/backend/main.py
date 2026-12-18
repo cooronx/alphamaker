@@ -50,18 +50,18 @@ def runs():
 def detail(run: int, factor: str, horizon: int):
     with connect() as db:
         meta = db.execute("""
-            SELECT factor_id, benchmark FROM factor_summary JOIN backtest_profile USING (profile_id)
+            SELECT factor_id, benchmark, label_lag FROM factor_summary JOIN backtest_profile USING (profile_id)
             WHERE profile_id=? AND factor_name=? AND horizon=?
         """, [run, factor, horizon]).fetchone()
         if not meta:
             raise HTTPException(404, "没有匹配的回测结果")
-        factor_id, benchmark = meta
+        factor_id, benchmark, lag = meta
         key = [run, factor_id, horizon]
         summaries = db.execute("""
             SELECT quantile, mean_return, total_return, annualized_return, max_drawdown, sharpe,
                    pow(1 + relative_return, 252.0 / trading_days) - 1,
                    pow(1 + benchmark_return, 252.0 / trading_days) - 1,
-                   total_turnover / trading_days, trading_days
+                   total_turnover / 2, trading_days
             FROM portfolio_summary WHERE profile_id=? AND factor_id=? AND horizon=? ORDER BY quantile
         """, key).fetchall()
         daily = db.execute("""
@@ -79,25 +79,29 @@ def detail(run: int, factor: str, horizon: int):
             """, [*key, daily[0][0], len(daily)]).fetchall()
             curves.update(rows)
 
+    # Match the engine schedule, including initial entry and zero-fill rebalances.
+    rebalances = range(lag, len(daily), horizon)
     performance, returns, groups = {}, {}, {}
     benchmarks = {code: dict(nav=nav, excess={}) for code, nav in curves.items()}
-    for q, mean, total, annual, drawdown, sharpe, relative, base, turnover, days in summaries:
+    for q, mean, total, annual, drawdown, sharpe, relative, base, one_way, days in summaries:
         name = f"Q{q}"
         returns[name] = mean
         if q in (1, 10):
             performance[name] = dict(total_return=total, annualized_return=annual, max_drawdown=drawdown,
                                      sharpe=sharpe, relative_return_annualized=relative,
-                                     benchmark_return_annualized=base, daily_turnover=turnover)
+                                     benchmark_return_annualized=base,
+                                     daily_turnover=one_way / days,
+                                     rebalance_turnover=one_way / len(rebalances) if rebalances else None)
             for code, series in benchmarks.items():
                 end = series["nav"][-1]
                 series["annual"] = end ** (252 / days) - 1
                 series["excess"][name] = ((1 + total) / end) ** (252 / days) - 1 if total is not None else None
         peak = 1.0
         series = []
-        for dt, _, nav, trades, _ in daily:
+        for i, (dt, _, nav, trades, _) in enumerate(daily):
             value = nav[q-1]
             peak = max(peak, value)
-            series.append([dt, value, value / peak - 1, trades[q-1]])
+            series.append([dt, value, value / peak - 1, trades[q-1] / 2 if i in rebalances else None])
         groups[name] = series
     return dict(ic=[[r[0], r[1]] for r in daily], groups=groups, returns=returns,
                 performance=performance, benchmarks=benchmarks, benchmark=benchmark, index=[[r[0], r[4]] for r in daily])
