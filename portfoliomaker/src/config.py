@@ -1,5 +1,6 @@
 """训练流程的配置结构；TOML 只在这里解析一次，其他模块使用类型化配置。"""
 
+import re
 import tomllib
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -22,9 +23,12 @@ class DatasetConfig:
         if (
             not self.factors
             or len(set(self.factors)) != len(self.factors)
-            or any(not isinstance(factor, str) or not factor.strip() for factor in self.factors)
+            or any(
+                not isinstance(factor, str) or not re.fullmatch(r"[a-z0-9_]+[.][a-z0-9_]+", factor)
+                for factor in self.factors
+            )
         ):
-            raise ValueError("factors must be a nonempty unique list of names")
+            raise ValueError("factors must be a nonempty unique list of group.name identifiers")
 
 
 @dataclass(frozen=True)

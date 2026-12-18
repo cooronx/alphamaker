@@ -4,10 +4,10 @@ snapshot_dir = "../.data/portfoliomaker/snapshot"
 cache_dir = "../.data/portfoliomaker/dataset"
 database_config = "../prismalpha/config.local.toml"
 factors = [
-  "alpha001", "alpha002", "alpha003", "alpha004", "alpha005",
-  "alpha006", "alpha007", "alpha008", "alpha009", "alpha010",
-  "alpha011", "alpha012", "alpha013", "alpha014", "alpha015",
-  "alpha016", "alpha017", "alpha018", "alpha019", "alpha020",
+  "alpha101.alpha001", "alpha101.alpha002", "alpha101.alpha003", "alpha101.alpha004", "alpha101.alpha005",
+  "alpha101.alpha006", "alpha101.alpha007", "alpha101.alpha008", "alpha101.alpha009", "alpha101.alpha010",
+  "alpha101.alpha011", "alpha101.alpha012", "alpha101.alpha013", "alpha101.alpha014", "alpha101.alpha015",
+  "alpha101.alpha016", "alpha101.alpha017", "alpha101.alpha018", "alpha101.alpha019", "alpha101.alpha020",
 ]
 
 [training]

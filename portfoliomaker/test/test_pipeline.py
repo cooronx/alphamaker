@@ -64,11 +64,11 @@ def synthetic_snapshot(root):
     values = pd.DataFrame(factors)
 
     source = duckdb.connect(":memory:")
-    source.execute((Path(__file__).with_name("factor_schema.sql")).read_text())
+    source.execute((Path(__file__).resolve().parents[2] / "prismalpha/init.sql").read_text())
     source.executemany(
         "INSERT INTO factor_meta (factor_name, factor_id, start_date, end_date) VALUES (?, ?, ?, ?)",
-        [("alpha001", ids[0], days[0].date(), days[-1].date()),
-         ("alpha002", ids[1], days[0].date(), days[-1].date())],
+        [("alpha101.alpha001", ids[0], days[0].date(), days[-1].date()),
+         ("alpha101.alpha002", ids[1], days[0].date(), days[-1].date())],
     )
     source.executemany(
         "INSERT INTO factor_data (factor_id, dt, symbol, value) VALUES (?, ?, ?, ?)",
@@ -86,7 +86,7 @@ def synthetic_snapshot(root):
             snapshot_dir=snapshot,
             cache_dir=root / "cache",
             database_config=root / "unused.toml",
-            factors=("alpha001", "alpha002"),
+            factors=("alpha101.alpha001", "alpha101.alpha002"),
         ),
         training=TrainingConfig(
             output_dir=root / "run",
@@ -122,7 +122,7 @@ def check(rust_bin=None):
             raise AssertionError("legacy schema must reject prepare")
         source.execute("ALTER TABLE legacy_versions RENAME TO factor_version")
         # 旧库中缺少版本，prepare 必须拒绝，不能为已有数值猜测版本。
-        source.execute("DELETE FROM factor_version WHERE factor_id=(SELECT factor_id FROM factor_meta WHERE factor_name='alpha001')")
+        source.execute("DELETE FROM factor_version WHERE factor_id=(SELECT factor_id FROM factor_meta WHERE factor_name='alpha101.alpha001')")
         try:
             prepare(config, client=source)
         except ValueError as error:
@@ -130,11 +130,11 @@ def check(rust_bin=None):
         else:
             raise AssertionError("unversioned factor data must be rejected")
         assert not config.dataset.cache_dir.exists()
-        source.execute("INSERT INTO factor_version SELECT factor_id, 'formula-v1', 'policy=1', 'code-v1' FROM factor_meta WHERE factor_name='alpha001'")
+        source.execute("INSERT INTO factor_version SELECT factor_id, 'formula-v1', 'policy=1', 'code-v1' FROM factor_meta WHERE factor_name='alpha101.alpha001'")
         prepare(config, client=source)
         frame, manifest = load_dataset(config.dataset.cache_dir)
         assert len(frame) == manifest["rows"]
-        assert frame.alpha002.isna().any() and (frame.alpha001 == 0).any()
+        assert frame["alpha101.alpha002"].isna().any() and (frame["alpha101.alpha001"] == 0).any()
         assert frame.loc[frame.signal_date == frame.signal_date.max(), "future_return"].isna().all()
         boundary = pd.Timestamp("2024-03-01")
         purged = purged_samples(frame, pd.Timestamp("2024-01-01"), boundary, manifest["features"])
@@ -154,7 +154,7 @@ def check(rust_bin=None):
             score_model(model, day.head(1), run["features"], 1)
         prediction = root / "latest.csv"
         assert predict(config, prediction) == 12
-        mismatched = replace(config, dataset=replace(config.dataset, factors=("alpha002", "alpha001")),
+        mismatched = replace(config, dataset=replace(config.dataset, factors=("alpha101.alpha002", "alpha101.alpha001")),
                              training=replace(config.training, output_dir=root / "wrong_run"))
         with TestCase().assertRaisesRegex(ValueError, "configured factors/order"):
             train(mismatched)
@@ -168,7 +168,7 @@ def check(rust_bin=None):
         alternate_manifest = read_manifest(alternate.dataset.cache_dir)
         for field in ["formula_version", "calculation_config", "code_version"]:
             changed = json.loads(json.dumps(alternate_manifest))
-            changed["factor_versions"]["alpha001"][field] += "-changed"
+            changed["factor_versions"]["alpha101.alpha001"][field] += "-changed"
             (alternate.dataset.cache_dir / "manifest.json").write_text(json.dumps(changed))
             rejected = root / f"wrong_{field}.csv"
             try:
@@ -267,7 +267,7 @@ def check(rust_bin=None):
         else:
             raise AssertionError("historical prediction must not use a later model")
         broken = pd.read_parquet(path)
-        broken["alpha001"] = 0.0
+        broken["alpha101.alpha001"] = 0.0
         broken.to_parquet(path, index=False)
         with TestCase().assertRaisesRegex(ValueError, "dataset changed"):
             predict(config, root / "broken.csv")

@@ -13,7 +13,7 @@ python -m pip install -e .
 cp -n config.example.toml config.local.toml
 ```
 
-打开 `config.local.toml`，按实际数据调整[示例配置](config.example.toml)中的因子、日期和路径。默认使用 `alpha001` 至 `alpha020`，因子库位置由 `../prismalpha/config.local.toml` 指定。
+打开 `config.local.toml`，按实际数据调整[示例配置](config.example.toml)中的因子、日期和路径。默认使用 `alpha101.alpha001` 至 `alpha101.alpha020`，因子库位置由 `../prismalpha/config.local.toml` 指定。
 
 <details>
 <summary>还没有 ../.data/portfoliomaker/snapshot？先导出训练快照</summary>
