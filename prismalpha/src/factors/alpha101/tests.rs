@@ -323,7 +323,8 @@ fn registered_alpha101_factors_run_on_standard_panel() -> anyhow::Result<()> {
     .lazy()
     .with_column(col("date").cast(DataType::Date));
 
-    assert_eq!(factors::names().len(), 50);
+    let group = factors::resolve(Some("alpha101"), &[])?;
+    assert_eq!(group.factors.len(), 50);
     let input = input.with_column(lit("industry").alias("industry_l2"));
     let policy = UniversePolicy {
         exclude_st: false,
@@ -333,8 +334,9 @@ fn registered_alpha101_factors_run_on_standard_panel() -> anyhow::Result<()> {
     let end = NaiveDate::from_epoch_days(DAYS as i32 - 1).unwrap();
     let panel = factors::FactorPanel::prepare(&input.clone().collect()?, &[], &policy, end, end)?;
     let input = sorted(input);
-    for name in factors::names() {
-        let spec = factors::lookup(name).unwrap();
+    for (i, spec) in group.factors.iter().enumerate() {
+        let name = spec.name;
+        assert_eq!(name, format!("alpha101.alpha{:03}", i + 1));
         let mut required = vec![
             col("date"),
             col("symbol_id"),
@@ -552,5 +554,16 @@ fn alpha048_matches_independent_level2_industry_residuals() -> PolarsResult<()> 
     }
     assert_eq!(last.column("alpha101.alpha048")?.f64()?.get(2), Some(0.0));
     assert_eq!(last.column("alpha101.alpha048")?.f64()?.get(3), None);
+    Ok(())
+}
+
+#[test]
+fn correlation_range_check_rejects_out_of_range_values() -> PolarsResult<()> {
+    let frame = df!("value" => [0.5_f64, -1.0])?;
+    assert!(check_correlation_range(&frame).is_ok());
+    let frame = df!("value" => [1.01_f64])?;
+    assert!(check_correlation_range(&frame).is_err());
+    let frame = df!("value" => [Some(0.2_f64), None])?;
+    assert!(check_correlation_range(&frame).is_ok());
     Ok(())
 }

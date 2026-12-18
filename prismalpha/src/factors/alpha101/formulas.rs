@@ -2168,6 +2168,3 @@ pub(super) fn alpha050(data: LazyFrame) -> PolarsResult<LazyFrame> {
         .otherwise(lit(NULL));
     Ok(finish(data, expression, "alpha050"))
 }
-
-#[cfg(test)]
-mod tests;
