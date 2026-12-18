@@ -1,4 +1,4 @@
-//! 将回测使用的原始因子值写入 DuckDB 因子库。
+//! 将原始因子值写入 DuckDB 因子库。
 //!
 //! `factor_meta.factor_id` 默认由 DuckDB 的 `uuid()` 生成；同名因子复用已有 id，
 //! 并累计维护数据日期范围。`factor_data.symbol` 使用带市场后缀的规范完整代码，
@@ -19,49 +19,12 @@ pub struct StoreStats {
     pub end_date: NaiveDate,
 }
 
-/// 原始因子的计算口径；源码哈希包含未提交修改，配置中不含连接口令。
+/// 原始因子兼容性只取决于公式、计算配置与生产代码。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FactorVersion {
     pub formula_version: String,
     pub calculation_config: String,
     pub code_version: String,
-}
-
-impl FactorVersion {
-    pub fn from_config(
-        config: &super::ResearchConfig,
-        db: &crate::sources::config::DatabaseConfig,
-    ) -> Result<Self> {
-        #[derive(Serialize)]
-        struct CalculationConfig {
-            policy_version: u32,
-            warmup_months: u32,
-            prefixes: Vec<String>,
-            exclude_st: bool,
-            exclude_delisting: bool,
-            sources: String,
-        }
-        let mut prefixes: Vec<_> = config
-            .universe
-            .active_prefixes()
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        prefixes.sort();
-        prefixes.dedup();
-        Ok(Self {
-            formula_version: env!("FACTOR_FORMULA_VERSION").into(),
-            code_version: env!("FACTOR_CODE_VERSION").into(),
-            calculation_config: toml::to_string(&CalculationConfig {
-                policy_version: 1,
-                warmup_months: config.warmup_months,
-                prefixes,
-                exclude_st: config.universe.exclude_st,
-                exclude_delisting: config.universe.exclude_delisting,
-                sources: db.factor_source_identity()?,
-            })?,
-        })
-    }
 }
 
 /// 在一个事务中写入一个因子的元信息和全部有限因子值。

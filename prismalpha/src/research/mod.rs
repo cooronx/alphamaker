@@ -8,7 +8,7 @@ pub mod labels;
 pub mod neutralize;
 pub mod portfolio;
 pub mod runner;
-pub mod store;
+pub use crate::factors::store;
 
 pub use config::{ResearchConfig, UniversePolicy};
 pub use runner::{

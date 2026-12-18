@@ -26,23 +26,31 @@ fn fingerprint(files: &[std::path::PathBuf]) -> String {
 
 fn main() {
     println!("cargo:rerun-if-changed=src");
-    // ponytail: one shared formula hash; split per factor if unrelated changes make full rebuilds costly.
-    let formula = [
-        "src/factors/alpha101.rs",
-        "src/factors/mod.rs",
-        "src/operators.rs",
-    ]
-    .map(Into::into);
-    println!(
-        "cargo:rustc-env=FACTOR_FORMULA_VERSION={}",
-        fingerprint(&formula)
-    );
     let mut files = vec![];
     sources(Path::new("src"), &mut files);
     files.extend(["Cargo.toml", "Cargo.lock", "build.rs"].map(Into::into));
     files.sort();
     println!(
+        "cargo:rustc-env=PRISMALPHA_BUILD_VERSION={}",
+        fingerprint(&files)
+    );
+
+    // 回测、报告、命令行和存储变更不影响原始因子的增量兼容性。
+    files.retain(|path| {
+        path.starts_with("src/data")
+            || path.starts_with("src/domain")
+            || path.starts_with("src/sources")
+            || (path.starts_with("src/factors") && path != Path::new("src/factors/store.rs"))
+            || path == Path::new("Cargo.toml")
+            || path == Path::new("Cargo.lock")
+    });
+    println!(
         "cargo:rustc-env=FACTOR_CODE_VERSION={}",
+        fingerprint(&files)
+    );
+    files.retain(|path| path.starts_with("src/factors"));
+    println!(
+        "cargo:rustc-env=FACTOR_FORMULA_VERSION={}",
         fingerprint(&files)
     );
 }

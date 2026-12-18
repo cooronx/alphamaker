@@ -4,6 +4,8 @@
 
 pub mod alpha101;
 mod compute;
+pub mod operators;
+pub mod store;
 pub use compute::FactorPanel;
 
 use std::collections::HashSet;

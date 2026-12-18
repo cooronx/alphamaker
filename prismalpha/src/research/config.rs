@@ -217,6 +217,43 @@ impl ResearchConfig {
     }
 }
 
+impl crate::factors::store::FactorVersion {
+    pub fn from_config(
+        config: &ResearchConfig,
+        db: &crate::sources::config::DatabaseConfig,
+    ) -> Result<Self> {
+        #[derive(Serialize)]
+        struct CalculationConfig {
+            policy_version: u32,
+            warmup_months: u32,
+            prefixes: Vec<String>,
+            exclude_st: bool,
+            exclude_delisting: bool,
+            sources: String,
+        }
+        let mut prefixes: Vec<_> = config
+            .universe
+            .active_prefixes()
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        prefixes.sort();
+        prefixes.dedup();
+        Ok(Self {
+            formula_version: env!("FACTOR_FORMULA_VERSION").into(),
+            code_version: env!("FACTOR_CODE_VERSION").into(),
+            calculation_config: toml::to_string(&CalculationConfig {
+                policy_version: 1,
+                warmup_months: config.warmup_months,
+                prefixes,
+                exclude_st: config.universe.exclude_st,
+                exclude_delisting: config.universe.exclude_delisting,
+                sources: db.factor_source_identity()?,
+            })?,
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

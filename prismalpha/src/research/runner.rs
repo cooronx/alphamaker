@@ -632,6 +632,7 @@ fn audit_text(
     let lines = vec![
         if source.qdata.is_some() { "source=qdata DuckDB; unknown price limits block execution" } else { "source=sources adapters (CQuote + Gildata); no local market files" }.to_owned(),
         format!("factor={factor_name}"),
+        format!("build_version={}", env!("PRISMALPHA_BUILD_VERSION")),
         format!("industry_neutralization={}", config.industry_neutralization.as_deref().unwrap_or("none")),
         format!("market_cap_neutralization={}", config.market_cap_neutralization),
         format!("industry_missing_factor_rows={}", stats.neutralization.industry_missing_factor_rows),
