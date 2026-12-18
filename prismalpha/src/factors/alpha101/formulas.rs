@@ -2168,3 +2168,3159 @@ pub(super) fn alpha050(data: LazyFrame) -> PolarsResult<LazyFrame> {
         .otherwise(lit(NULL));
     Ok(finish(data, expression, "alpha050"))
 }
+
+/// Alpha101 — Alpha#51。
+///
+/// 公式：slope = (delay(close, 20) - delay(close, 10)) / 10
+///           - (delay(close, 10) - close) / 10
+///       slope < -0.05 ? 1 : -(close - delay(close, 1))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close。
+/// 与 Alpha#46 使用相同的两段十日价格变化差，阈值改为 -0.05。
+/// 严格小于 -0.05 时取 1，恰好等于阈值或高于阈值时取单日反向变化。
+/// 所有延迟按证券计算，至少需要 21 行数据；slope 缺失时返回 null。
+pub(super) fn alpha051(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close"]);
+    let data = data.with_column(
+        op::delay(col("close"), 20.0)?
+            .over(security())?
+            .alias("_alpha051_close_delay20"),
+    );
+    let data = data.with_column(
+        op::delay(col("close"), 10.0)?
+            .over(security())?
+            .alias("_alpha051_close_delay10"),
+    );
+    let data = data.with_column(
+        op::delta(col("close"), 1.0)?
+            .over(security())?
+            .alias("_alpha051_close_delta"),
+    );
+    let expression = when(
+        (((col("_alpha051_close_delay20") - col("_alpha051_close_delay10")) / lit(10.0))
+            - ((col("_alpha051_close_delay10") - col("close")) / lit(10.0)))
+        .lt(lit(-0.05))
+        .is_not_null(),
+    )
+    .then(
+        when(
+            (((col("_alpha051_close_delay20") - col("_alpha051_close_delay10")) / lit(10.0))
+                - ((col("_alpha051_close_delay10") - col("close")) / lit(10.0)))
+            .lt(lit(-0.05)),
+        )
+        .then(lit(1.0))
+        .otherwise(-col("_alpha051_close_delta")),
+    )
+    .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha051"))
+}
+
+/// Alpha101 — Alpha#52。
+///
+/// 公式：((-1 * ts_min(low, 5)) + delay(ts_min(low, 5), 5))
+///       * rank((sum(returns, 240) - sum(returns, 20)) / 220)
+///       * ts_rank(volume, 5)
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、low、volume、returns。
+/// 最低价五日最小值及其五日延迟按证券计算；240 日与 20 日收益和之差先除以 220，
+/// 再按 date 做截面排名；当日成交量取五日时序名次，三项相乘。
+/// 至少需要 240 行数据，默认两个月预热不足；任一项缺失或非有限时结果为空。
+pub(super) fn alpha052(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["low", "volume", "returns"]);
+    let data = data.with_column(
+        op::ts_min(col("low"), 5.0)?
+            .over(security())?
+            .alias("_alpha052_low_min"),
+    );
+    let data = data.with_column(
+        op::delay(col("_alpha052_low_min"), 5.0)?
+            .over(security())?
+            .alias("_alpha052_low_min_delay"),
+    );
+    let data = data.with_column(
+        op::sum(col("returns"), 240.0)?
+            .over(security())?
+            .alias("_alpha052_returns_sum240"),
+    );
+    let data = data.with_column(
+        op::sum(col("returns"), 20.0)?
+            .over(security())?
+            .alias("_alpha052_returns_sum20"),
+    );
+    let data = data.with_column(
+        op::rank((col("_alpha052_returns_sum240") - col("_alpha052_returns_sum20")) / lit(220.0))
+            .over([col("date")])?
+            .alias("_alpha052_returns_rank"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("volume"), 5.0)?
+            .over(security())?
+            .alias("_alpha052_volume_rank"),
+    );
+    let expression = (((lit(-1.0) * col("_alpha052_low_min")) + col("_alpha052_low_min_delay"))
+        * col("_alpha052_returns_rank"))
+        * col("_alpha052_volume_rank");
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha052"))
+}
+
+/// Alpha101 — Alpha#53。
+///
+/// 公式：-delta((((close - low) - (high - close)) / (close - low)), 9)
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、low、high。
+/// 先按证券计算收盘价在当日区间中的相对位置变化，再取九日差分并取负。
+/// 至少需要 10 行数据；收盘价等于最低价导致比值非有限时该行结果为空。
+pub(super) fn alpha053(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "low", "high"]).with_column(
+        (((col("close") - col("low")) - (col("high") - col("close")))
+            / (col("close") - col("low")))
+        .alias("_alpha053_close_location"),
+    );
+    let expression = -op::delta(col("_alpha053_close_location"), 9.0)?.over(security())?;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha053"))
+}
+
+/// Alpha101 — Alpha#54。
+///
+/// 公式：(-1 * ((low - close) * (open^5))) / ((low - high) * (close^5))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、open、high、low、close。
+/// 只读取当日行情，计算区间下沿与收盘价差及五次日方价格比，无时序窗口或截面排名。
+/// 分母为零导致的非有限结果返回 null。
+pub(super) fn alpha054(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["open", "high", "low", "close"]);
+    let expression = (lit(-1.0) * ((col("low") - col("close")) * col("open").pow(lit(5.0))))
+        / ((col("low") - col("high")) * col("close").pow(lit(5.0)));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha054"))
+}
+
+/// Alpha101 — Alpha#55。
+///
+/// 公式：-correlation(rank(((close - ts_min(low, 12))
+///           / (ts_max(high, 12) - ts_min(low, 12)))), rank(volume), 6)
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、low、high、volume。
+/// 先用证券内十二日最高价与最低价把收盘价归一到区间位置，再按 date 排名；
+/// 与成交量截面排名按证券计算六日 Pearson 相关并取负。
+/// 至少需要 17 行数据；区间宽度为零导致的非有限位置不参与排名。
+pub(super) fn alpha055(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "low", "high", "volume"]);
+    let data = data.with_column(
+        op::ts_min(col("low"), 12.0)?
+            .over(security())?
+            .alias("_alpha055_low_min"),
+    );
+    let data = data.with_column(
+        op::ts_max(col("high"), 12.0)?
+            .over(security())?
+            .alias("_alpha055_high_max"),
+    );
+    let data = data.with_column(
+        ((col("close") - col("_alpha055_low_min"))
+            / (col("_alpha055_high_max") - col("_alpha055_low_min")))
+        .alias("_alpha055_position"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha055_position"))
+            .over([col("date")])?
+            .alias("_alpha055_position_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("volume"))
+            .over([col("date")])?
+            .alias("_alpha055_volume_rank"),
+    );
+    let expression = -op::correlation(
+        col("_alpha055_position_rank"),
+        col("_alpha055_volume_rank"),
+        6.0,
+    )?
+    .over(security())?;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha055"))
+}
+
+/// Alpha101 — Alpha#56。
+///
+/// 公式：0 - (1 * (rank((sum(returns, 10) / sum(sum(returns, 2), 3)))
+///       * rank((returns * cap))))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、returns、market_cap。
+/// cap 使用面板总市值 market_cap；先按证券计算收益十日和及二日和的三日再和，
+/// 两者比值与当日收益乘市值分别按 date 排名后相乘并取负。
+/// 至少需要 10 行数据；分母为零或任一排名缺失时结果为空。
+pub(super) fn alpha056(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["returns", "market_cap"]);
+    let data = data.with_column(
+        op::sum(col("returns"), 10.0)?
+            .over(security())?
+            .alias("_alpha056_returns_sum10"),
+    );
+    let data = data.with_column(
+        op::sum(col("returns"), 2.0)?
+            .over(security())?
+            .alias("_alpha056_returns_sum2"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha056_returns_sum2"), 3.0)?
+            .over(security())?
+            .alias("_alpha056_returns_sum2x3"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha056_returns_sum10") / col("_alpha056_returns_sum2x3"))
+            .over([col("date")])?
+            .alias("_alpha056_returns_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("returns") * col("market_cap"))
+            .over([col("date")])?
+            .alias("_alpha056_cap_rank"),
+    );
+    let expression = -(col("_alpha056_returns_rank") * col("_alpha056_cap_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha056"))
+}
+
+/// Alpha101 — Alpha#57。
+///
+/// 公式：0 - (1 * ((close - vwap) / decay_linear(rank(ts_argmax(close, 30)), 2)))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、vwap。
+/// 收盘价三十日时序最大值位置先按 date 排名，再按证券做二日线性衰减；
+/// 当日收盘价与 vwap 之差除以该衰减值并取负。
+/// vwap 缺失时保持空值；至少需要 31 行数据。
+pub(super) fn alpha057(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "vwap"]);
+    let data = data.with_column(
+        op::ts_argmax(col("close"), 30.0)?
+            .over(security())?
+            .alias("_alpha057_close_argmax"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha057_close_argmax"))
+            .over([col("date")])?
+            .alias("_alpha057_argmax_rank"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha057_argmax_rank"), 2.0)?
+            .over(security())?
+            .alias("_alpha057_decay"),
+    );
+    let expression = -((col("close") - col("vwap")) / col("_alpha057_decay"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha057"))
+}
+
+/// Alpha101 — Alpha#58。
+///
+/// 公式：-1 * Ts_Rank(decay_linear(correlation(
+///           IndNeutralize(vwap, IndClass.sector), volume, 3.92795), 7.89291), 5.50322)
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume、industry_l1。
+/// sector 使用一级行业 industry_l1；vwap 按 (date, industry_l1) 去均值后与成交量
+/// 按证券计算 Pearson 相关，小数周期向下取整为 3、7、5 日，依次衰减与取时序名次并取负。
+/// 至少需要 13 行数据；行业缺失或窗口不完整时结果为空。
+pub(super) fn alpha058(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume", "industry_l1"]);
+    let data = data.with_column(
+        op::indneutralize(col("vwap"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha058_neutralized_vwap"),
+    );
+    let data = data.with_column(
+        op::correlation(col("_alpha058_neutralized_vwap"), col("volume"), 3.92795)?
+            .over(security())?
+            .alias("_alpha058_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha058_correlation"), 7.89291)?
+            .over(security())?
+            .alias("_alpha058_decay"),
+    );
+    let expression = -op::ts_rank(col("_alpha058_decay"), 5.50322)?.over(security())?;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha058"))
+}
+
+/// Alpha101 — Alpha#59。
+///
+/// 公式：-1 * Ts_Rank(decay_linear(correlation(
+///           IndNeutralize(((vwap * 0.728317) + (vwap * (1 - 0.728317))),
+///                         IndClass.industry), volume, 4.25197), 16.2289), 8.19648)
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；保留公式中的线性组合后按 (date, industry_l1)
+/// 去均值，与成交量按证券计算相关，小数周期向下取整为 4、16、8 日。
+/// 至少需要 26 行数据；行业缺失或窗口不完整时结果为空。
+pub(super) fn alpha059(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume", "industry_l1"]);
+    let data = data.with_column(
+        ((col("vwap") * lit(0.728317)) + (col("vwap") * (lit(1.0) - lit(0.728317))))
+            .alias("_alpha059_weighted_vwap"),
+    );
+    let data = data.with_column(
+        op::indneutralize(
+            col("_alpha059_weighted_vwap"),
+            &[col("date"), col("industry_l1")],
+        )?
+        .alias("_alpha059_neutralized_vwap"),
+    );
+    let data = data.with_column(
+        op::correlation(col("_alpha059_neutralized_vwap"), col("volume"), 4.25197)?
+            .over(security())?
+            .alias("_alpha059_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha059_correlation"), 16.2289)?
+            .over(security())?
+            .alias("_alpha059_decay"),
+    );
+    let expression = -op::ts_rank(col("_alpha059_decay"), 8.19648)?.over(security())?;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha059"))
+}
+
+/// Alpha101 — Alpha#60。
+///
+/// 公式：0 - (1 * ((2 * scale(rank(((((close - low) - (high - close))
+///                             / (high - low)) * volume))))
+///                  - scale(rank(ts_argmax(close, 10)))))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、low、high、volume。
+/// 当日区间位置乘成交量先按 date 排名并缩放到绝对值和为 1，再乘以 2；
+/// 收盘价十日时序最大值位置排名并缩放后相减取负。
+/// 至少需要 10 行数据；区间宽度为零或截面缩放无效时结果为空。
+pub(super) fn alpha060(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "low", "high", "volume"]);
+    let data = data.with_column(
+        ((((col("close") - col("low")) - (col("high") - col("close")))
+            / (col("high") - col("low")))
+            * col("volume"))
+        .alias("_alpha060_volume_weighted_range"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha060_volume_weighted_range"))
+            .over([col("date")])?
+            .alias("_alpha060_range_rank"),
+    );
+    let data = data.with_column(
+        op::scale(col("_alpha060_range_rank"), 1.0)?
+            .over([col("date")])?
+            .alias("_alpha060_scaled_range_rank"),
+    );
+    let data = data.with_column(
+        op::ts_argmax(col("close"), 10.0)?
+            .over(security())?
+            .alias("_alpha060_close_argmax"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha060_close_argmax"))
+            .over([col("date")])?
+            .alias("_alpha060_argmax_rank"),
+    );
+    let data = data.with_column(
+        op::scale(col("_alpha060_argmax_rank"), 1.0)?
+            .over([col("date")])?
+            .alias("_alpha060_scaled_argmax_rank"),
+    );
+    let expression =
+        (lit(2.0) * col("_alpha060_scaled_range_rank")) - col("_alpha060_scaled_argmax_rank");
+    let expression = -(lit(1.0) * expression);
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha060"))
+}
+
+/// Alpha101 — Alpha#61。
+///
+/// 公式：rank((vwap - ts_min(vwap, 16.1219)))
+///       < rank(correlation(vwap, adv180, 17.9282))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume。
+/// adv180 为成交量 180 日均值；小数周期向下取整为 16 日和 17 日。
+/// 偏离最低价的截面排名小于相关排名时取 1，否则取 0。
+/// 至少需要 196 行数据，默认两个月预热不足；比较输入缺失时结果为空。
+pub(super) fn alpha061(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume"]);
+    let data = data.with_column(
+        op::ts_min(col("vwap"), 16.1219)?
+            .over(security())?
+            .alias("_alpha061_vwap_min"),
+    );
+    let data = data.with_column(
+        op::rank(col("vwap") - col("_alpha061_vwap_min"))
+            .over([col("date")])?
+            .alias("_alpha061_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 180.0)?
+            .over(security())?
+            .alias("_alpha061_adv180"),
+    );
+    let data = data.with_column(
+        op::correlation(col("vwap"), col("_alpha061_adv180"), 17.9282)?
+            .over(security())?
+            .alias("_alpha061_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha061_correlation"))
+            .over([col("date")])?
+            .alias("_alpha061_correlation_rank"),
+    );
+    let condition = col("_alpha061_vwap_rank").lt(col("_alpha061_correlation_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha061"))
+}
+
+/// Alpha101 — Alpha#62。
+///
+/// 公式：(rank(correlation(vwap, sum(adv20, 22.4101), 9.91009))
+///        < rank(((rank(open) + rank(open))
+///                < (rank(((high + low) / 2)) + rank(high))))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume、open、high、low。
+/// adv20 为成交量 20 日均值；小数周期向下取整为 22 日和 9 日。
+/// 保留公式中对布尔比较再次做 rank 的结构；条件成立返回 -1，否则返回 0。
+/// 至少需要 49 行数据；任一比较输入缺失时结果为空。
+pub(super) fn alpha062(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume", "open", "high", "low"]);
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 20.0)?
+            .over(security())?
+            .alias("_alpha062_adv20"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha062_adv20"), 22.4101)?
+            .over(security())?
+            .alias("_alpha062_adv20_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(col("vwap"), col("_alpha062_adv20_sum"), 9.91009)?
+            .over(security())?
+            .alias("_alpha062_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha062_correlation"))
+            .over([col("date")])?
+            .alias("_alpha062_correlation_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("open"))
+            .over([col("date")])?
+            .alias("_alpha062_open_rank"),
+    );
+    let data = data.with_column(
+        op::rank((col("high") + col("low")) / lit(2.0))
+            .over([col("date")])?
+            .alias("_alpha062_mid_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("high"))
+            .over([col("date")])?
+            .alias("_alpha062_high_rank"),
+    );
+    let inner_condition =
+        (col("_alpha062_open_rank") + col("_alpha062_open_rank"))
+            .lt(col("_alpha062_mid_rank") + col("_alpha062_high_rank"));
+    let data = data.with_column(
+        op::rank(inner_condition)
+            .over([col("date")])?
+            .alias("_alpha062_inner_rank"),
+    );
+    let condition = col("_alpha062_correlation_rank").lt(col("_alpha062_inner_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(-1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha062"))
+}
+
+/// Alpha101 — Alpha#63。
+///
+/// 公式：(rank(decay_linear(delta(
+///           IndNeutralize(close, IndClass.industry), 2.25164), 8.22237))
+///        - rank(decay_linear(correlation(
+///           ((vwap * 0.318108) + (open * (1 - 0.318108))),
+///           sum(adv180, 37.2467), 13.557), 12.2883))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、vwap、open、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；adv180 为成交量 180 日均值。
+/// 第一项为中性化收盘价的二日变化及八日衰减截面排名；
+/// 第二项为加权价与 adv180 三十七日和的相关、衰减及截面排名，相减后取负。
+/// 小数周期向下取整；至少需要 239 行数据，默认两个月预热不足。
+pub(super) fn alpha063(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "vwap", "open", "volume", "industry_l1"]);
+    let data = data.with_column(
+        op::indneutralize(col("close"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha063_neutralized_close"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha063_neutralized_close"), 2.25164)?
+            .over(security())?
+            .alias("_alpha063_close_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha063_close_delta"), 8.22237)?
+            .over(security())?
+            .alias("_alpha063_close_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha063_close_decay"))
+            .over([col("date")])?
+            .alias("_alpha063_close_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 180.0)?
+            .over(security())?
+            .alias("_alpha063_adv180"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha063_adv180"), 37.2467)?
+            .over(security())?
+            .alias("_alpha063_adv180_sum"),
+    );
+    let data = data.with_column(
+        ((col("vwap") * lit(0.318108)) + (col("open") * (lit(1.0) - lit(0.318108))))
+            .alias("_alpha063_weighted_price"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha063_weighted_price"),
+            col("_alpha063_adv180_sum"),
+            13.557,
+        )?
+        .over(security())?
+        .alias("_alpha063_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha063_correlation"), 12.2883)?
+            .over(security())?
+            .alias("_alpha063_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha063_correlation_decay"))
+            .over([col("date")])?
+            .alias("_alpha063_correlation_rank"),
+    );
+    let expression = lit(-1.0) * (col("_alpha063_close_rank") - col("_alpha063_correlation_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha063"))
+}
+
+/// Alpha101 — Alpha#64。
+///
+/// 公式：(rank(correlation(
+///           sum(((open * 0.178404) + (low * (1 - 0.178404))), 12.7054),
+///           sum(adv120, 12.7054), 16.6208))
+///        < rank(delta(((((high + low) / 2) * 0.178404)
+///                      + (vwap * (1 - 0.178404))), 3.69741))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、open、low、high、vwap、volume。
+/// adv120 为成交量 120 日均值；小数周期向下取整为 12、12、16 日和 3 日。
+/// 左侧条件成立返回 -1，否则返回 0；至少需要 146 行数据，默认两个月预热不足。
+pub(super) fn alpha064(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["open", "low", "high", "vwap", "volume"]);
+    let data = data.with_column(
+        ((col("open") * lit(0.178404)) + (col("low") * (lit(1.0) - lit(0.178404))))
+            .alias("_alpha064_weighted_open_low"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha064_weighted_open_low"), 12.7054)?
+            .over(security())?
+            .alias("_alpha064_weighted_sum"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 120.0)?
+            .over(security())?
+            .alias("_alpha064_adv120"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha064_adv120"), 12.7054)?
+            .over(security())?
+            .alias("_alpha064_adv120_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha064_weighted_sum"),
+            col("_alpha064_adv120_sum"),
+            16.6208,
+        )?
+        .over(security())?
+        .alias("_alpha064_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha064_correlation"))
+            .over([col("date")])?
+            .alias("_alpha064_correlation_rank"),
+    );
+    let data = data.with_column(
+        ((((col("high") + col("low")) / lit(2.0)) * lit(0.178404))
+            + (col("vwap") * (lit(1.0) - lit(0.178404))))
+        .alias("_alpha064_weighted_mid_vwap"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha064_weighted_mid_vwap"), 3.69741)?
+            .over(security())?
+            .alias("_alpha064_weighted_delta"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha064_weighted_delta"))
+            .over([col("date")])?
+            .alias("_alpha064_delta_rank"),
+    );
+    let condition = col("_alpha064_correlation_rank").lt(col("_alpha064_delta_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(-1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha064"))
+}
+
+/// Alpha101 — Alpha#65。
+///
+/// 公式：(rank(correlation(
+///           ((open * 0.00817205) + (vwap * (1 - 0.00817205))),
+///           sum(adv60, 8.6911), 6.40374))
+///        < rank((open - ts_min(open, 13.635)))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、open、vwap、volume。
+/// adv60 为成交量 60 日均值；小数周期向下取整为 8、6、13 日。
+/// 条件成立返回 -1，否则返回 0；至少需要 72 行数据。
+pub(super) fn alpha065(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["open", "vwap", "volume"]);
+    let data = data.with_column(
+        ((col("open") * lit(0.00817205)) + (col("vwap") * (lit(1.0) - lit(0.00817205))))
+            .alias("_alpha065_weighted_price"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 60.0)?
+            .over(security())?
+            .alias("_alpha065_adv60"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha065_adv60"), 8.6911)?
+            .over(security())?
+            .alias("_alpha065_adv60_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha065_weighted_price"),
+            col("_alpha065_adv60_sum"),
+            6.40374,
+        )?
+        .over(security())?
+        .alias("_alpha065_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha065_correlation"))
+            .over([col("date")])?
+            .alias("_alpha065_correlation_rank"),
+    );
+    let data = data.with_column(
+        op::ts_min(col("open"), 13.635)?
+            .over(security())?
+            .alias("_alpha065_open_min"),
+    );
+    let data = data.with_column(
+        op::rank(col("open") - col("_alpha065_open_min"))
+            .over([col("date")])?
+            .alias("_alpha065_open_rank"),
+    );
+    let condition = col("_alpha065_correlation_rank").lt(col("_alpha065_open_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(-1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha065"))
+}
+
+/// Alpha101 — Alpha#66。
+///
+/// 公式：(rank(decay_linear(delta(vwap, 3.51013), 7.23052))
+///        + Ts_Rank(decay_linear(((((low * 0.96633) + (low * (1 - 0.96633))) - vwap)
+///                                / (open - ((high + low) / 2))), 11.4157), 6.72611)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、low、high、open。
+/// 第一项为 vwap 三日变化、七日线性衰减及截面排名；
+/// 第二项为保留线性组合的区间偏离比值，取十一日衰减和六日时序名次。
+/// 小数周期向下取整，两项相加后取负；至少需要 16 行数据。
+pub(super) fn alpha066(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "low", "high", "open"]);
+    let data = data.with_column(
+        op::delta(col("vwap"), 3.51013)?
+            .over(security())?
+            .alias("_alpha066_vwap_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha066_vwap_delta"), 7.23052)?
+            .over(security())?
+            .alias("_alpha066_vwap_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha066_vwap_decay"))
+            .over([col("date")])?
+            .alias("_alpha066_vwap_rank"),
+    );
+    let data = data.with_column(
+        ((((col("low") * lit(0.96633)) + (col("low") * (lit(1.0) - lit(0.96633)))) - col("vwap"))
+            / (col("open") - ((col("high") + col("low")) / lit(2.0))))
+        .alias("_alpha066_ratio"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha066_ratio"), 11.4157)?
+            .over(security())?
+            .alias("_alpha066_ratio_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha066_ratio_decay"), 6.72611)?
+            .over(security())?
+            .alias("_alpha066_ratio_rank"),
+    );
+    let expression = lit(-1.0) * (col("_alpha066_vwap_rank") + col("_alpha066_ratio_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha066"))
+}
+
+/// Alpha101 — Alpha#67。
+///
+/// 公式：(rank((high - ts_min(high, 2.14593)))
+///        ^ rank(correlation(IndNeutralize(vwap, IndClass.sector),
+///                            IndNeutralize(adv20, IndClass.subindustry), 6.02936))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、high、vwap、volume、industry_l1、industry_l2。
+/// sector 使用一级行业 industry_l1，subindustry 使用二级行业 industry_l2。
+/// adv20 为成交量 20 日均值；小数周期向下取整为 2 日和 6 日。
+/// 两个截面排名按幂次组合后取负；至少需要 25 行数据。
+pub(super) fn alpha067(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(
+        data,
+        &["high", "vwap", "volume", "industry_l1", "industry_l2"],
+    );
+    let data = data.with_column(
+        op::ts_min(col("high"), 2.14593)?
+            .over(security())?
+            .alias("_alpha067_high_min"),
+    );
+    let data = data.with_column(
+        op::rank(col("high") - col("_alpha067_high_min"))
+            .over([col("date")])?
+            .alias("_alpha067_high_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 20.0)?
+            .over(security())?
+            .alias("_alpha067_adv20"),
+    );
+    let data = data.with_column(
+        op::indneutralize(col("vwap"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha067_neutralized_vwap"),
+    );
+    let data = data.with_column(
+        op::indneutralize(col("_alpha067_adv20"), &[col("date"), col("industry_l2")])?
+            .alias("_alpha067_neutralized_adv20"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha067_neutralized_vwap"),
+            col("_alpha067_neutralized_adv20"),
+            6.02936,
+        )?
+        .over(security())?
+        .alias("_alpha067_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha067_correlation"))
+            .over([col("date")])?
+            .alias("_alpha067_correlation_rank"),
+    );
+    let expression = lit(-1.0) * col("_alpha067_high_rank").pow(col("_alpha067_correlation_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha067"))
+}
+
+/// Alpha101 — Alpha#68。
+///
+/// 公式：(Ts_Rank(correlation(rank(high), rank(adv15), 8.91644), 13.9333)
+///        < rank(delta(((close * 0.518371) + (low * (1 - 0.518371))), 1.06157))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、high、volume、close、low。
+/// adv15 为成交量 15 日均值；小数周期向下取整为 8、13、1 日。
+/// 条件成立返回 -1，否则返回 0；至少需要 34 行数据。
+pub(super) fn alpha068(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["high", "volume", "close", "low"]);
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 15.0)?
+            .over(security())?
+            .alias("_alpha068_adv15"),
+    );
+    let data = data.with_column(
+        op::rank(col("high"))
+            .over([col("date")])?
+            .alias("_alpha068_high_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha068_adv15"))
+            .over([col("date")])?
+            .alias("_alpha068_adv15_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha068_high_rank"),
+            col("_alpha068_adv15_rank"),
+            8.91644,
+        )?
+        .over(security())?
+        .alias("_alpha068_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha068_correlation"), 13.9333)?
+            .over(security())?
+            .alias("_alpha068_correlation_rank"),
+    );
+    let data = data.with_column(
+        ((col("close") * lit(0.518371)) + (col("low") * (lit(1.0) - lit(0.518371))))
+            .alias("_alpha068_weighted_price"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha068_weighted_price"), 1.06157)?
+            .over(security())?
+            .alias("_alpha068_weighted_delta"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha068_weighted_delta"))
+            .over([col("date")])?
+            .alias("_alpha068_delta_rank"),
+    );
+    let condition = col("_alpha068_correlation_rank").lt(col("_alpha068_delta_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(-1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha068"))
+}
+
+/// Alpha101 — Alpha#69。
+///
+/// 公式：(rank(ts_max(delta(IndNeutralize(vwap, IndClass.industry), 2.72412), 4.79344))
+///        ^ Ts_Rank(correlation(((close * 0.490655) + (vwap * (1 - 0.490655))),
+///                              adv20, 4.92416), 9.0615)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、close、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；adv20 为成交量 20 日均值。
+/// 小数周期向下取整为 2、4、4、9 日；排名幂次组合后取负，至少需要 31 行数据。
+pub(super) fn alpha069(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "close", "volume", "industry_l1"]);
+    let data = data.with_column(
+        op::indneutralize(col("vwap"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha069_neutralized_vwap"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha069_neutralized_vwap"), 2.72412)?
+            .over(security())?
+            .alias("_alpha069_vwap_delta"),
+    );
+    let data = data.with_column(
+        op::ts_max(col("_alpha069_vwap_delta"), 4.79344)?
+            .over(security())?
+            .alias("_alpha069_delta_max"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha069_delta_max"))
+            .over([col("date")])?
+            .alias("_alpha069_delta_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 20.0)?
+            .over(security())?
+            .alias("_alpha069_adv20"),
+    );
+    let data = data.with_column(
+        ((col("close") * lit(0.490655)) + (col("vwap") * (lit(1.0) - lit(0.490655))))
+            .alias("_alpha069_weighted_price"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha069_weighted_price"),
+            col("_alpha069_adv20"),
+            4.92416,
+        )?
+        .over(security())?
+        .alias("_alpha069_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha069_correlation"), 9.0615)?
+            .over(security())?
+            .alias("_alpha069_correlation_rank"),
+    );
+    let expression = lit(-1.0) * col("_alpha069_delta_rank").pow(col("_alpha069_correlation_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha069"))
+}
+
+/// Alpha101 — Alpha#70。
+///
+/// 公式：(rank(delta(vwap, 1.29456))
+///        ^ Ts_Rank(correlation(IndNeutralize(close, IndClass.industry), adv50, 17.8256),
+///                  17.9171)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、close、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；adv50 为成交量 50 日均值。
+/// 小数周期向下取整为 1、17、17 日；排名幂次组合后取负，至少需要 82 行数据。
+pub(super) fn alpha070(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "close", "volume", "industry_l1"]);
+    let data = data.with_column(
+        op::delta(col("vwap"), 1.29456)?
+            .over(security())?
+            .alias("_alpha070_vwap_delta"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha070_vwap_delta"))
+            .over([col("date")])?
+            .alias("_alpha070_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::indneutralize(col("close"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha070_neutralized_close"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 50.0)?
+            .over(security())?
+            .alias("_alpha070_adv50"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha070_neutralized_close"),
+            col("_alpha070_adv50"),
+            17.8256,
+        )?
+        .over(security())?
+        .alias("_alpha070_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha070_correlation"), 17.9171)?
+            .over(security())?
+            .alias("_alpha070_correlation_rank"),
+    );
+    let expression = lit(-1.0) * col("_alpha070_vwap_rank").pow(col("_alpha070_correlation_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha070"))
+}
+
+/// Alpha101 — Alpha#71。
+///
+/// 公式：max(Ts_Rank(decay_linear(correlation(
+///           Ts_Rank(close, 3.43976), Ts_Rank(adv180, 12.0647), 18.0175), 4.20501), 15.6948),
+///         Ts_Rank(decay_linear((rank(((low + open) - (vwap + vwap)))^2), 16.4662), 4.4388))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、volume、low、open、vwap。
+/// adv180 为成交量 180 日均值；第一项嵌套三层时序名次、相关、衰减与名次。
+/// 第二项对 (low + open - 2 * vwap) 的截面排名平方后衰减并取时序名次。
+/// 小数周期向下取整；两项取逐行最大值，至少需要 225 行数据，默认两个月预热不足。
+pub(super) fn alpha071(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "volume", "low", "open", "vwap"]);
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 180.0)?
+            .over(security())?
+            .alias("_alpha071_adv180"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("close"), 3.43976)?
+            .over(security())?
+            .alias("_alpha071_close_rank"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha071_adv180"), 12.0647)?
+            .over(security())?
+            .alias("_alpha071_adv180_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha071_close_rank"),
+            col("_alpha071_adv180_rank"),
+            18.0175,
+        )?
+        .over(security())?
+        .alias("_alpha071_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha071_correlation"), 4.20501)?
+            .over(security())?
+            .alias("_alpha071_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha071_decay"), 15.6948)?
+            .over(security())?
+            .alias("_alpha071_left"),
+    );
+    let data = data.with_column(
+        op::rank((col("low") + col("open")) - (col("vwap") + col("vwap")))
+            .over([col("date")])?
+            .alias("_alpha071_spread_rank"),
+    );
+    let data = data.with_column(
+        col("_alpha071_spread_rank")
+            .pow(lit(2.0))
+            .alias("_alpha071_spread_rank_squared"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha071_spread_rank_squared"), 16.4662)?
+            .over(security())?
+            .alias("_alpha071_spread_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha071_spread_decay"), 4.4388)?
+            .over(security())?
+            .alias("_alpha071_right"),
+    );
+    let expression = when(
+        col("_alpha071_left")
+            .is_not_null()
+            .and(col("_alpha071_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha071_left").gt(col("_alpha071_right")))
+            .then(col("_alpha071_left"))
+            .otherwise(col("_alpha071_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha071"))
+}
+
+/// Alpha101 — Alpha#72。
+///
+/// 公式：rank(decay_linear(correlation(((high + low) / 2), adv40, 8.93345), 10.1519))
+///       / rank(decay_linear(correlation(
+///           Ts_Rank(vwap, 3.72469), Ts_Rank(volume, 18.5188), 6.86671), 2.95011))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、high、low、vwap、volume。
+/// adv40 为成交量 40 日均值；分子为中间价与 adv40 的相关衰减排名，
+/// 分母为 vwap 与成交量时序名次的相关衰减排名；小数周期向下取整。
+/// 至少需要 56 行数据；分母为零或任一窗口不完整时结果为空。
+pub(super) fn alpha072(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["high", "low", "vwap", "volume"]);
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 40.0)?
+            .over(security())?
+            .alias("_alpha072_adv40"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            (col("high") + col("low")) / lit(2.0),
+            col("_alpha072_adv40"),
+            8.93345,
+        )?
+        .over(security())?
+        .alias("_alpha072_numerator_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha072_numerator_correlation"), 10.1519)?
+            .over(security())?
+            .alias("_alpha072_numerator_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha072_numerator_decay"))
+            .over([col("date")])?
+            .alias("_alpha072_numerator_rank"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("vwap"), 3.72469)?
+            .over(security())?
+            .alias("_alpha072_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("volume"), 18.5188)?
+            .over(security())?
+            .alias("_alpha072_volume_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha072_vwap_rank"),
+            col("_alpha072_volume_rank"),
+            6.86671,
+        )?
+        .over(security())?
+        .alias("_alpha072_denominator_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha072_denominator_correlation"), 2.95011)?
+            .over(security())?
+            .alias("_alpha072_denominator_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha072_denominator_decay"))
+            .over([col("date")])?
+            .alias("_alpha072_denominator_rank"),
+    );
+    let expression = col("_alpha072_numerator_rank") / col("_alpha072_denominator_rank");
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha072"))
+}
+
+/// Alpha101 — Alpha#73。
+///
+/// 公式：max(rank(decay_linear(delta(vwap, 4.72775), 2.91864)),
+///           Ts_Rank(decay_linear(((delta(((open * 0.147155) + (low * (1 - 0.147155))),
+///                                           2.03608)
+///                                  / ((open * 0.147155) + (low * (1 - 0.147155)))) * -1),
+///                                3.33829), 16.7411)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、open、low。
+/// 第一项为 vwap 变化衰减后的截面排名；第二项为开低加权价的变化率反向序列，
+/// 经衰减后取时序名次；小数周期向下取整，两项取逐行最大值后取负。
+/// 至少需要 20 行数据；加权价为零导致的非有限结果返回 null。
+pub(super) fn alpha073(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "open", "low"]);
+    let data = data.with_column(
+        op::delta(col("vwap"), 4.72775)?
+            .over(security())?
+            .alias("_alpha073_vwap_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha073_vwap_delta"), 2.91864)?
+            .over(security())?
+            .alias("_alpha073_vwap_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha073_vwap_decay"))
+            .over([col("date")])?
+            .alias("_alpha073_left"),
+    );
+    let data = data.with_column(
+        ((col("open") * lit(0.147155)) + (col("low") * (lit(1.0) - lit(0.147155))))
+            .alias("_alpha073_weighted_price"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha073_weighted_price"), 2.03608)?
+            .over(security())?
+            .alias("_alpha073_weighted_delta"),
+    );
+    let data = data.with_column(
+        (lit(-1.0) * (col("_alpha073_weighted_delta") / col("_alpha073_weighted_price")))
+            .alias("_alpha073_weighted_change"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha073_weighted_change"), 3.33829)?
+            .over(security())?
+            .alias("_alpha073_weighted_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha073_weighted_decay"), 16.7411)?
+            .over(security())?
+            .alias("_alpha073_right"),
+    );
+    let expression = when(
+        col("_alpha073_left")
+            .is_not_null()
+            .and(col("_alpha073_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha073_left").gt(col("_alpha073_right")))
+            .then(col("_alpha073_left"))
+            .otherwise(col("_alpha073_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = lit(-1.0) * expression;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha073"))
+}
+
+/// Alpha101 — Alpha#74。
+///
+/// 公式：(rank(correlation(close, sum(adv30, 37.4843), 15.1365))
+///        < rank(correlation(rank(((high * 0.0261661) + (vwap * (1 - 0.0261661)))),
+///                           rank(volume), 11.4791))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、volume、high、vwap。
+/// adv30 为成交量 30 日均值；小数周期向下取整为 37、15、11 日。
+/// 条件成立返回 -1，否则返回 0；至少需要 80 行数据。
+pub(super) fn alpha074(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "volume", "high", "vwap"]);
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 30.0)?
+            .over(security())?
+            .alias("_alpha074_adv30"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha074_adv30"), 37.4843)?
+            .over(security())?
+            .alias("_alpha074_adv30_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(col("close"), col("_alpha074_adv30_sum"), 15.1365)?
+            .over(security())?
+            .alias("_alpha074_left_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha074_left_correlation"))
+            .over([col("date")])?
+            .alias("_alpha074_left_rank"),
+    );
+    let data = data.with_column(
+        ((col("high") * lit(0.0261661)) + (col("vwap") * (lit(1.0) - lit(0.0261661))))
+            .alias("_alpha074_weighted_price"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha074_weighted_price"))
+            .over([col("date")])?
+            .alias("_alpha074_weighted_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("volume"))
+            .over([col("date")])?
+            .alias("_alpha074_volume_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha074_weighted_rank"),
+            col("_alpha074_volume_rank"),
+            11.4791,
+        )?
+        .over(security())?
+        .alias("_alpha074_right_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha074_right_correlation"))
+            .over([col("date")])?
+            .alias("_alpha074_right_rank"),
+    );
+    let condition = col("_alpha074_left_rank").lt(col("_alpha074_right_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(-1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha074"))
+}
+
+/// Alpha101 — Alpha#75。
+///
+/// 公式：rank(correlation(vwap, volume, 4.24304))
+///       < rank(correlation(rank(low), rank(adv50), 12.4413))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume、low。
+/// adv50 为成交量 50 日均值；小数周期向下取整为 4 日和 12 日。
+/// 左侧排名小于右侧排名时取 1，否则取 0；至少需要 61 行数据。
+pub(super) fn alpha075(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume", "low"]);
+    let data = data.with_column(
+        op::correlation(col("vwap"), col("volume"), 4.24304)?
+            .over(security())?
+            .alias("_alpha075_left_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha075_left_correlation"))
+            .over([col("date")])?
+            .alias("_alpha075_left_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 50.0)?
+            .over(security())?
+            .alias("_alpha075_adv50"),
+    );
+    let data = data.with_column(
+        op::rank(col("low"))
+            .over([col("date")])?
+            .alias("_alpha075_low_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha075_adv50"))
+            .over([col("date")])?
+            .alias("_alpha075_adv50_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha075_low_rank"),
+            col("_alpha075_adv50_rank"),
+            12.4413,
+        )?
+        .over(security())?
+        .alias("_alpha075_right_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha075_right_correlation"))
+            .over([col("date")])?
+            .alias("_alpha075_right_rank"),
+    );
+    let condition = col("_alpha075_left_rank").lt(col("_alpha075_right_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha075"))
+}
+
+/// Alpha101 — Alpha#76。
+///
+/// 公式：max(rank(decay_linear(delta(vwap, 1.24383), 11.8259)),
+///           Ts_Rank(decay_linear(Ts_Rank(correlation(
+///             IndNeutralize(low, IndClass.sector), adv81, 8.14941), 19.569),
+///             17.1543), 19.383)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、low、volume、industry_l1。
+/// sector 使用一级行业 industry_l1；adv81 为成交量 81 日均值。
+/// 小数周期向下取整为 1、11、8、19、17、19 日；两项取逐行最大值后取负。
+/// 至少需要 140 行数据，默认两个月预热不足。
+pub(super) fn alpha076(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "low", "volume", "industry_l1"]);
+    let data = data.with_column(
+        op::delta(col("vwap"), 1.24383)?
+            .over(security())?
+            .alias("_alpha076_vwap_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha076_vwap_delta"), 11.8259)?
+            .over(security())?
+            .alias("_alpha076_vwap_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha076_vwap_decay"))
+            .over([col("date")])?
+            .alias("_alpha076_left"),
+    );
+    let data = data.with_column(
+        op::indneutralize(col("low"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha076_neutralized_low"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 81.0)?
+            .over(security())?
+            .alias("_alpha076_adv81"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha076_neutralized_low"),
+            col("_alpha076_adv81"),
+            8.14941,
+        )?
+        .over(security())?
+        .alias("_alpha076_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha076_correlation"), 19.569)?
+            .over(security())?
+            .alias("_alpha076_correlation_rank"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha076_correlation_rank"), 17.1543)?
+            .over(security())?
+            .alias("_alpha076_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha076_correlation_decay"), 19.383)?
+            .over(security())?
+            .alias("_alpha076_right"),
+    );
+    let expression = when(
+        col("_alpha076_left")
+            .is_not_null()
+            .and(col("_alpha076_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha076_left").gt(col("_alpha076_right")))
+            .then(col("_alpha076_left"))
+            .otherwise(col("_alpha076_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = lit(-1.0) * expression;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha076"))
+}
+
+/// Alpha101 — Alpha#77。
+///
+/// 公式：min(rank(decay_linear(((((high + low) / 2) + high) - (vwap + high)), 20.0451)),
+///           rank(decay_linear(correlation(((high + low) / 2), adv40, 3.1614), 5.64125)))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、high、low、vwap、volume。
+/// adv40 为成交量 40 日均值；第一项为保留原式的价格差二十日衰减截面排名，
+/// 第二项为中间价与 adv40 的相关衰减截面排名；小数周期向下取整。
+/// 两项取逐行最小值，至少需要 46 行数据。
+pub(super) fn alpha077(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["high", "low", "vwap", "volume"]);
+    let data = data.with_column(
+        ((((col("high") + col("low")) / lit(2.0)) + col("high")) - (col("vwap") + col("high")))
+            .alias("_alpha077_price_spread"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha077_price_spread"), 20.0451)?
+            .over(security())?
+            .alias("_alpha077_price_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha077_price_decay"))
+            .over([col("date")])?
+            .alias("_alpha077_left"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 40.0)?
+            .over(security())?
+            .alias("_alpha077_adv40"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            (col("high") + col("low")) / lit(2.0),
+            col("_alpha077_adv40"),
+            3.1614,
+        )?
+        .over(security())?
+        .alias("_alpha077_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha077_correlation"), 5.64125)?
+            .over(security())?
+            .alias("_alpha077_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha077_correlation_decay"))
+            .over([col("date")])?
+            .alias("_alpha077_right"),
+    );
+    let expression = when(
+        col("_alpha077_left")
+            .is_not_null()
+            .and(col("_alpha077_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha077_left").lt(col("_alpha077_right")))
+            .then(col("_alpha077_left"))
+            .otherwise(col("_alpha077_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha077"))
+}
+
+/// Alpha101 — Alpha#78。
+///
+/// 公式：(rank(correlation(sum(((low * 0.352233) + (vwap * (1 - 0.352233))), 19.7428),
+///                        sum(adv40, 19.7428), 6.83313))
+///        ^ rank(correlation(rank(vwap), rank(volume), 5.77492)))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、low、vwap、volume。
+/// adv40 为成交量 40 日均值；小数周期向下取整为 19、19、6、5 日。
+/// 两个截面排名按幂次组合；至少需要 63 行数据。
+pub(super) fn alpha078(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["low", "vwap", "volume"]);
+    let data = data.with_column(
+        ((col("low") * lit(0.352233)) + (col("vwap") * (lit(1.0) - lit(0.352233))))
+            .alias("_alpha078_weighted_price"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha078_weighted_price"), 19.7428)?
+            .over(security())?
+            .alias("_alpha078_weighted_sum"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 40.0)?
+            .over(security())?
+            .alias("_alpha078_adv40"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha078_adv40"), 19.7428)?
+            .over(security())?
+            .alias("_alpha078_adv40_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha078_weighted_sum"),
+            col("_alpha078_adv40_sum"),
+            6.83313,
+        )?
+        .over(security())?
+        .alias("_alpha078_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha078_correlation"))
+            .over([col("date")])?
+            .alias("_alpha078_correlation_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("vwap"))
+            .over([col("date")])?
+            .alias("_alpha078_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("volume"))
+            .over([col("date")])?
+            .alias("_alpha078_volume_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha078_vwap_rank"),
+            col("_alpha078_volume_rank"),
+            5.77492,
+        )?
+        .over(security())?
+        .alias("_alpha078_volume_vwap_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha078_volume_vwap_correlation"))
+            .over([col("date")])?
+            .alias("_alpha078_volume_vwap_rank"),
+    );
+    let expression = col("_alpha078_correlation_rank").pow(col("_alpha078_volume_vwap_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha078"))
+}
+
+/// Alpha101 — Alpha#79。
+///
+/// 公式：(rank(delta(IndNeutralize(((close * 0.60733) + (open * (1 - 0.60733))),
+///                                IndClass.sector), 1.23438))
+///        < rank(correlation(Ts_Rank(vwap, 3.60973), Ts_Rank(adv150, 9.18637), 14.6644)))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、open、vwap、volume、industry_l1。
+/// sector 使用一级行业 industry_l1；adv150 为成交量 150 日均值。
+/// 小数周期向下取整为 1、3、9、14 日；条件成立返回 1，否则返回 0。
+/// 至少需要 171 行数据，默认两个月预热不足。
+pub(super) fn alpha079(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "open", "vwap", "volume", "industry_l1"]);
+    let data = data.with_column(
+        ((col("close") * lit(0.60733)) + (col("open") * (lit(1.0) - lit(0.60733))))
+            .alias("_alpha079_weighted_price"),
+    );
+    let data = data.with_column(
+        op::indneutralize(
+            col("_alpha079_weighted_price"),
+            &[col("date"), col("industry_l1")],
+        )?
+        .alias("_alpha079_neutralized_price"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha079_neutralized_price"), 1.23438)?
+            .over(security())?
+            .alias("_alpha079_price_delta"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha079_price_delta"))
+            .over([col("date")])?
+            .alias("_alpha079_price_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 150.0)?
+            .over(security())?
+            .alias("_alpha079_adv150"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("vwap"), 3.60973)?
+            .over(security())?
+            .alias("_alpha079_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha079_adv150"), 9.18637)?
+            .over(security())?
+            .alias("_alpha079_adv150_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha079_vwap_rank"),
+            col("_alpha079_adv150_rank"),
+            14.6644,
+        )?
+        .over(security())?
+        .alias("_alpha079_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha079_correlation"))
+            .over([col("date")])?
+            .alias("_alpha079_correlation_rank"),
+    );
+    let condition = col("_alpha079_price_rank").lt(col("_alpha079_correlation_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha079"))
+}
+
+/// Alpha101 — Alpha#80。
+///
+/// 公式：(rank(Sign(delta(
+///           IndNeutralize(((open * 0.868128) + (high * (1 - 0.868128))),
+///                         IndClass.industry), 4.04545)))
+///        ^ Ts_Rank(correlation(high, adv10, 5.11456), 5.53756)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、open、high、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；adv10 为成交量 10 日均值。
+/// 小数周期向下取整为 4、5、5 日；排名幂次组合后取负，至少需要 18 行数据。
+pub(super) fn alpha080(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["open", "high", "volume", "industry_l1"]);
+    let data = data.with_column(
+        ((col("open") * lit(0.868128)) + (col("high") * (lit(1.0) - lit(0.868128))))
+            .alias("_alpha080_weighted_price"),
+    );
+    let data = data.with_column(
+        op::indneutralize(
+            col("_alpha080_weighted_price"),
+            &[col("date"), col("industry_l1")],
+        )?
+        .alias("_alpha080_neutralized_price"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha080_neutralized_price"), 4.04545)?
+            .over(security())?
+            .alias("_alpha080_price_delta"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha080_price_delta").sign())
+            .over([col("date")])?
+            .alias("_alpha080_price_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 10.0)?
+            .over(security())?
+            .alias("_alpha080_adv10"),
+    );
+    let data = data.with_column(
+        op::correlation(col("high"), col("_alpha080_adv10"), 5.11456)?
+            .over(security())?
+            .alias("_alpha080_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha080_correlation"), 5.53756)?
+            .over(security())?
+            .alias("_alpha080_correlation_rank"),
+    );
+    let expression = lit(-1.0) * col("_alpha080_price_rank").pow(col("_alpha080_correlation_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha080"))
+}
+
+/// Alpha101 — Alpha#81。
+///
+/// 公式：(rank(Log(product(rank((rank(correlation(
+///           vwap, sum(adv10, 49.6054), 8.47743))^4)), 14.9655)))
+///        < rank(correlation(rank(vwap), rank(volume), 5.07914))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume。
+/// adv10 为成交量 10 日均值；小数周期向下取整为 49、8、14、5 日。
+/// log 为自然对数；左侧包含相关排名四次方、再次排名及连乘。条件成立返回 -1，否则返回 0。
+/// 至少需要 78 行数据；窗口不完整或乘积非正导致的非有限结果返回 null。
+pub(super) fn alpha081(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume"]);
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 10.0)?
+            .over(security())?
+            .alias("_alpha081_adv10"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha081_adv10"), 49.6054)?
+            .over(security())?
+            .alias("_alpha081_adv10_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(col("vwap"), col("_alpha081_adv10_sum"), 8.47743)?
+            .over(security())?
+            .alias("_alpha081_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha081_correlation"))
+            .over([col("date")])?
+            .alias("_alpha081_correlation_rank"),
+    );
+    let data = data.with_column(
+        col("_alpha081_correlation_rank")
+            .pow(lit(4.0))
+            .alias("_alpha081_correlation_rank_power"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha081_correlation_rank_power"))
+            .over([col("date")])?
+            .alias("_alpha081_nested_rank"),
+    );
+    let data = data.with_column(
+        op::product(col("_alpha081_nested_rank"), 14.9655)?
+            .over(security())?
+            .alias("_alpha081_product"),
+    );
+    let data = data.with_column(
+        col("_alpha081_product")
+            .log(lit(std::f64::consts::E))
+            .alias("_alpha081_product_log"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha081_product_log"))
+            .over([col("date")])?
+            .alias("_alpha081_left_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("vwap"))
+            .over([col("date")])?
+            .alias("_alpha081_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("volume"))
+            .over([col("date")])?
+            .alias("_alpha081_volume_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha081_vwap_rank"),
+            col("_alpha081_volume_rank"),
+            5.07914,
+        )?
+        .over(security())?
+        .alias("_alpha081_volume_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha081_volume_correlation"))
+            .over([col("date")])?
+            .alias("_alpha081_right_rank"),
+    );
+    let condition = col("_alpha081_left_rank").lt(col("_alpha081_right_rank"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(-1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha081"))
+}
+
+/// Alpha101 — Alpha#82。
+///
+/// 公式：(min(rank(decay_linear(delta(open, 1.46063), 14.8717)),
+///             Ts_Rank(decay_linear(correlation(
+///               IndNeutralize(volume, IndClass.sector),
+///               ((open * 0.634196) + (open * (1 - 0.634196))),
+///               17.4842), 6.92131), 13.4283)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、open、volume、industry_l1。
+/// sector 使用一级行业 industry_l1；小数周期向下取整为 1、14、17、6、13 日。
+/// 两项取逐行最小值后取负；至少需要 34 行数据。
+pub(super) fn alpha082(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["open", "volume", "industry_l1"]);
+    let data = data.with_column(
+        op::delta(col("open"), 1.46063)?
+            .over(security())?
+            .alias("_alpha082_open_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha082_open_delta"), 14.8717)?
+            .over(security())?
+            .alias("_alpha082_open_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha082_open_decay"))
+            .over([col("date")])?
+            .alias("_alpha082_left"),
+    );
+    let data = data.with_column(
+        op::indneutralize(col("volume"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha082_neutralized_volume"),
+    );
+    let data = data.with_column(
+        ((col("open") * lit(0.634196)) + (col("open") * (lit(1.0) - lit(0.634196))))
+            .alias("_alpha082_weighted_open"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha082_neutralized_volume"),
+            col("_alpha082_weighted_open"),
+            17.4842,
+        )?
+        .over(security())?
+        .alias("_alpha082_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha082_correlation"), 6.92131)?
+            .over(security())?
+            .alias("_alpha082_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha082_correlation_decay"), 13.4283)?
+            .over(security())?
+            .alias("_alpha082_right"),
+    );
+    let expression = when(
+        col("_alpha082_left")
+            .is_not_null()
+            .and(col("_alpha082_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha082_left").lt(col("_alpha082_right")))
+            .then(col("_alpha082_left"))
+            .otherwise(col("_alpha082_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = lit(-1.0) * expression;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha082"))
+}
+
+/// Alpha101 — Alpha#83。
+///
+/// 公式：(rank(delay(((high - low) / (sum(close, 5) / 5)), 2))
+///        * rank(rank(volume)))
+///       / (((high - low) / (sum(close, 5) / 5)) / (vwap - close))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、high、low、close、volume、vwap。
+/// 先按证券计算五日收盘价均值归一的价格区间，再滞后两日并按 date 排名；
+/// 成交量取两次截面排名后与前者相乘，再除以区间值与 vwap 收盘价差的比值。
+/// 至少需要 7 行数据；分母为零或非有限时结果为空。
+pub(super) fn alpha083(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["high", "low", "close", "volume", "vwap"]);
+    let data = data.with_column(
+        op::sum(col("close"), 5.0)?
+            .over(security())?
+            .alias("_alpha083_close_sum"),
+    );
+    let data = data.with_column(
+        ((col("high") - col("low")) / (col("_alpha083_close_sum") / lit(5.0)))
+            .alias("_alpha083_range_ratio"),
+    );
+    let data = data.with_column(
+        op::delay(col("_alpha083_range_ratio"), 2.0)?
+            .over(security())?
+            .alias("_alpha083_range_ratio_delay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha083_range_ratio_delay"))
+            .over([col("date")])?
+            .alias("_alpha083_range_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("volume"))
+            .over([col("date")])?
+            .alias("_alpha083_volume_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha083_volume_rank"))
+            .over([col("date")])?
+            .alias("_alpha083_nested_volume_rank"),
+    );
+    let expression = (col("_alpha083_range_rank") * col("_alpha083_nested_volume_rank"))
+        / (col("_alpha083_range_ratio") / (col("vwap") - col("close")));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha083"))
+}
+
+/// Alpha101 — Alpha#84。
+///
+/// 公式：SignedPower(Ts_Rank((vwap - ts_max(vwap, 15.3217)), 20.7127),
+///                   delta(close, 4.96796))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、close。
+/// vwap 相对十五日最高价的偏离取二十日时序名次，作为带符号幂的底数；
+/// 指数为收盘价四日变化；小数周期向下取整，至少需要 34 行数据。
+pub(super) fn alpha084(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "close"]);
+    let data = data.with_column(
+        op::ts_max(col("vwap"), 15.3217)?
+            .over(security())?
+            .alias("_alpha084_vwap_max"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("vwap") - col("_alpha084_vwap_max"), 20.7127)?
+            .over(security())?
+            .alias("_alpha084_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::delta(col("close"), 4.96796)?
+            .over(security())?
+            .alias("_alpha084_close_delta"),
+    );
+    let expression = op::signed_power(col("_alpha084_vwap_rank"), col("_alpha084_close_delta"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha084"))
+}
+
+/// Alpha101 — Alpha#85。
+///
+/// 公式：(rank(correlation(((high * 0.876703) + (close * (1 - 0.876703))),
+///                        adv30, 9.61331))
+///        ^ rank(correlation(Ts_Rank(((high + low) / 2), 3.70596),
+///                           Ts_Rank(volume, 10.1595), 7.11408)))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、high、low、close、volume。
+/// adv30 为成交量 30 日均值；小数周期向下取整为 9、3、10、7 日。
+/// 两个截面排名按幂次组合；至少需要 38 行数据。
+pub(super) fn alpha085(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["high", "low", "close", "volume"]);
+    let data = data.with_column(
+        ((col("high") * lit(0.876703)) + (col("close") * (lit(1.0) - lit(0.876703))))
+            .alias("_alpha085_weighted_price"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 30.0)?
+            .over(security())?
+            .alias("_alpha085_adv30"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha085_weighted_price"),
+            col("_alpha085_adv30"),
+            9.61331,
+        )?
+        .over(security())?
+        .alias("_alpha085_price_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha085_price_correlation"))
+            .over([col("date")])?
+            .alias("_alpha085_price_rank"),
+    );
+    let data = data.with_column(
+        op::ts_rank((col("high") + col("low")) / lit(2.0), 3.70596)?
+            .over(security())?
+            .alias("_alpha085_mid_rank"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("volume"), 10.1595)?
+            .over(security())?
+            .alias("_alpha085_volume_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha085_mid_rank"),
+            col("_alpha085_volume_rank"),
+            7.11408,
+        )?
+        .over(security())?
+        .alias("_alpha085_volume_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha085_volume_correlation"))
+            .over([col("date")])?
+            .alias("_alpha085_volume_rank_cs"),
+    );
+    let expression = col("_alpha085_price_rank").pow(col("_alpha085_volume_rank_cs"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha085"))
+}
+
+/// Alpha101 — Alpha#86。
+///
+/// 公式：(Ts_Rank(correlation(close, sum(adv20, 14.7444), 6.00049), 20.4195)
+///        < rank(((open + close) - (vwap + open)))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、volume、open、vwap。
+/// adv20 为成交量 20 日均值；小数周期向下取整为 14、6、20 日。
+/// 条件成立返回 -1，否则返回 0；至少需要 57 行数据。
+pub(super) fn alpha086(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "volume", "open", "vwap"]);
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 20.0)?
+            .over(security())?
+            .alias("_alpha086_adv20"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha086_adv20"), 14.7444)?
+            .over(security())?
+            .alias("_alpha086_adv20_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(col("close"), col("_alpha086_adv20_sum"), 6.00049)?
+            .over(security())?
+            .alias("_alpha086_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha086_correlation"), 20.4195)?
+            .over(security())?
+            .alias("_alpha086_left"),
+    );
+    let data = data.with_column(
+        op::rank((col("open") + col("close")) - (col("vwap") + col("open")))
+            .over([col("date")])?
+            .alias("_alpha086_right"),
+    );
+    let condition = col("_alpha086_left").lt(col("_alpha086_right"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(-1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha086"))
+}
+
+/// Alpha101 — Alpha#87。
+///
+/// 公式：(max(rank(decay_linear(delta(
+///           ((close * 0.369701) + (vwap * (1 - 0.369701))), 1.91233), 2.65461)),
+///         Ts_Rank(decay_linear(abs(correlation(
+///           IndNeutralize(adv81, IndClass.industry), close, 13.4132)),
+///           4.89768), 14.4535)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、vwap、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；adv81 为成交量 81 日均值。
+/// 小数周期向下取整为 1、2、13、4、14 日；两项取逐行最大值后取负。
+/// 至少需要 109 行数据，默认两个月预热不足。
+pub(super) fn alpha087(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "vwap", "volume", "industry_l1"]);
+    let data = data.with_column(
+        ((col("close") * lit(0.369701)) + (col("vwap") * (lit(1.0) - lit(0.369701))))
+            .alias("_alpha087_weighted_price"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha087_weighted_price"), 1.91233)?
+            .over(security())?
+            .alias("_alpha087_weighted_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha087_weighted_delta"), 2.65461)?
+            .over(security())?
+            .alias("_alpha087_weighted_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha087_weighted_decay"))
+            .over([col("date")])?
+            .alias("_alpha087_left"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 81.0)?
+            .over(security())?
+            .alias("_alpha087_adv81"),
+    );
+    let data = data.with_column(
+        op::indneutralize(col("_alpha087_adv81"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha087_neutralized_adv81"),
+    );
+    let data = data.with_column(
+        op::correlation(col("_alpha087_neutralized_adv81"), col("close"), 13.4132)?
+            .over(security())?
+            .alias("_alpha087_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha087_correlation").abs(), 4.89768)?
+            .over(security())?
+            .alias("_alpha087_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha087_correlation_decay"), 14.4535)?
+            .over(security())?
+            .alias("_alpha087_right"),
+    );
+    let expression = when(
+        col("_alpha087_left")
+            .is_not_null()
+            .and(col("_alpha087_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha087_left").gt(col("_alpha087_right")))
+            .then(col("_alpha087_left"))
+            .otherwise(col("_alpha087_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = lit(-1.0) * expression;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha087"))
+}
+
+/// Alpha101 — Alpha#88。
+///
+/// 公式：min(rank(decay_linear(((rank(open) + rank(low))
+///                              - (rank(high) + rank(close))), 8.06882)),
+///             Ts_Rank(decay_linear(correlation(
+///               Ts_Rank(close, 8.44728), Ts_Rank(adv60, 20.6966), 8.01266),
+///               6.65053), 2.61957))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、open、high、low、close、volume。
+/// adv60 为成交量 60 日均值；小数周期向下取整为 8、8、20、8、6、2 日。
+/// 两项取逐行最小值；至少需要 92 行数据，默认两个月预热不足。
+pub(super) fn alpha088(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["open", "high", "low", "close", "volume"]);
+    let data = data.with_column(
+        op::rank(col("open"))
+            .over([col("date")])?
+            .alias("_alpha088_open_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("low"))
+            .over([col("date")])?
+            .alias("_alpha088_low_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("high"))
+            .over([col("date")])?
+            .alias("_alpha088_high_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("close"))
+            .over([col("date")])?
+            .alias("_alpha088_close_rank"),
+    );
+    let data = data.with_column(
+        ((col("_alpha088_open_rank") + col("_alpha088_low_rank"))
+            - (col("_alpha088_high_rank") + col("_alpha088_close_rank")))
+        .alias("_alpha088_rank_spread"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha088_rank_spread"), 8.06882)?
+            .over(security())?
+            .alias("_alpha088_rank_spread_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha088_rank_spread_decay"))
+            .over([col("date")])?
+            .alias("_alpha088_left"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("close"), 8.44728)?
+            .over(security())?
+            .alias("_alpha088_close_rank_ts"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 60.0)?
+            .over(security())?
+            .alias("_alpha088_adv60"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha088_adv60"), 20.6966)?
+            .over(security())?
+            .alias("_alpha088_adv60_rank_ts"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha088_close_rank_ts"),
+            col("_alpha088_adv60_rank_ts"),
+            8.01266,
+        )?
+        .over(security())?
+        .alias("_alpha088_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha088_correlation"), 6.65053)?
+            .over(security())?
+            .alias("_alpha088_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha088_correlation_decay"), 2.61957)?
+            .over(security())?
+            .alias("_alpha088_right"),
+    );
+    let expression = when(
+        col("_alpha088_left")
+            .is_not_null()
+            .and(col("_alpha088_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha088_left").lt(col("_alpha088_right")))
+            .then(col("_alpha088_left"))
+            .otherwise(col("_alpha088_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha088"))
+}
+
+/// Alpha101 — Alpha#89。
+///
+/// 公式：(Ts_Rank(decay_linear(correlation(
+///           ((low * 0.967285) + (low * (1 - 0.967285))), adv10, 6.94279),
+///           5.51607), 3.79744)
+///        - Ts_Rank(decay_linear(delta(
+///           IndNeutralize(vwap, IndClass.industry), 3.48158), 10.1466), 15.3012))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、low、vwap、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；adv10 为成交量 10 日均值。
+/// 小数周期向下取整为 6、5、3、3、10、15 日；两项时序名次相减。
+/// 至少需要 27 行数据；窗口不完整或行业缺失时结果为空。
+pub(super) fn alpha089(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["low", "vwap", "volume", "industry_l1"]);
+    let data = data.with_column(
+        ((col("low") * lit(0.967285)) + (col("low") * (lit(1.0) - lit(0.967285))))
+            .alias("_alpha089_weighted_low"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 10.0)?
+            .over(security())?
+            .alias("_alpha089_adv10"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha089_weighted_low"),
+            col("_alpha089_adv10"),
+            6.94279,
+        )?
+        .over(security())?
+        .alias("_alpha089_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha089_correlation"), 5.51607)?
+            .over(security())?
+            .alias("_alpha089_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha089_correlation_decay"), 3.79744)?
+            .over(security())?
+            .alias("_alpha089_left"),
+    );
+    let data = data.with_column(
+        op::indneutralize(col("vwap"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha089_neutralized_vwap"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha089_neutralized_vwap"), 3.48158)?
+            .over(security())?
+            .alias("_alpha089_vwap_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha089_vwap_delta"), 10.1466)?
+            .over(security())?
+            .alias("_alpha089_vwap_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha089_vwap_decay"), 15.3012)?
+            .over(security())?
+            .alias("_alpha089_right"),
+    );
+    let expression = col("_alpha089_left") - col("_alpha089_right");
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha089"))
+}
+
+/// Alpha101 — Alpha#90。
+///
+/// 公式：(rank((close - ts_max(close, 4.66719)))
+///        ^ Ts_Rank(correlation(
+///          IndNeutralize(adv40, IndClass.subindustry), low, 5.38375), 3.21856)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、low、volume、industry_l2。
+/// subindustry 使用二级行业 industry_l2；adv40 为成交量 40 日均值。
+/// 小数周期向下取整为 4、5、3 日；排名幂次组合后取负，至少需要 46 行数据。
+pub(super) fn alpha090(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "low", "volume", "industry_l2"]);
+    let data = data.with_column(
+        op::ts_max(col("close"), 4.66719)?
+            .over(security())?
+            .alias("_alpha090_close_max"),
+    );
+    let data = data.with_column(
+        op::rank(col("close") - col("_alpha090_close_max"))
+            .over([col("date")])?
+            .alias("_alpha090_price_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 40.0)?
+            .over(security())?
+            .alias("_alpha090_adv40"),
+    );
+    let data = data.with_column(
+        op::indneutralize(col("_alpha090_adv40"), &[col("date"), col("industry_l2")])?
+            .alias("_alpha090_neutralized_adv40"),
+    );
+    let data = data.with_column(
+        op::correlation(col("_alpha090_neutralized_adv40"), col("low"), 5.38375)?
+            .over(security())?
+            .alias("_alpha090_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha090_correlation"), 3.21856)?
+            .over(security())?
+            .alias("_alpha090_correlation_rank"),
+    );
+    let expression = lit(-1.0) * col("_alpha090_price_rank").pow(col("_alpha090_correlation_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha090"))
+}
+
+/// Alpha101 — Alpha#91。
+///
+/// 公式：(Ts_Rank(decay_linear(decay_linear(correlation(
+///           IndNeutralize(close, IndClass.industry), volume, 9.74928),
+///           16.398), 3.83219), 4.8667)
+///        - rank(decay_linear(correlation(vwap, adv30, 4.01303), 2.6809))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、volume、vwap、industry_l1。
+/// industry 使用一级行业 industry_l1；adv30 为成交量 30 日均值。
+/// 小数周期向下取整为 9、16、3、4、4、2 日；两项相减后取负。
+/// 至少需要 34 行数据；行业缺失或窗口不完整时结果为空。
+pub(super) fn alpha091(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "volume", "vwap", "industry_l1"]);
+    let data = data.with_column(
+        op::indneutralize(col("close"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha091_neutralized_close"),
+    );
+    let data = data.with_column(
+        op::correlation(col("_alpha091_neutralized_close"), col("volume"), 9.74928)?
+            .over(security())?
+            .alias("_alpha091_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha091_correlation"), 16.398)?
+            .over(security())?
+            .alias("_alpha091_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha091_correlation_decay"), 3.83219)?
+            .over(security())?
+            .alias("_alpha091_nested_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha091_nested_decay"), 4.8667)?
+            .over(security())?
+            .alias("_alpha091_left"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 30.0)?
+            .over(security())?
+            .alias("_alpha091_adv30"),
+    );
+    let data = data.with_column(
+        op::correlation(col("vwap"), col("_alpha091_adv30"), 4.01303)?
+            .over(security())?
+            .alias("_alpha091_volume_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha091_volume_correlation"), 2.6809)?
+            .over(security())?
+            .alias("_alpha091_volume_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha091_volume_decay"))
+            .over([col("date")])?
+            .alias("_alpha091_right"),
+    );
+    let expression = lit(-1.0) * (col("_alpha091_left") - col("_alpha091_right"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha091"))
+}
+
+/// Alpha101 — Alpha#92。
+///
+/// 公式：min(Ts_Rank(decay_linear(((((high + low) / 2) + close) < (low + open)),
+///                               14.7221), 18.8683),
+///             Ts_Rank(decay_linear(correlation(
+///               rank(low), rank(adv30), 7.58555), 6.94024), 6.80584))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、high、low、close、open、volume。
+/// adv30 为成交量 30 日均值；小数周期向下取整为 14、18、7、6、6 日。
+/// 左侧对布尔比较做衰减和时序排名；右侧对最低价与 adv30 排名相关做衰减和时序排名。
+/// 两项取逐行最小值，至少需要 46 行数据。
+pub(super) fn alpha092(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["high", "low", "close", "open", "volume"]);
+    let condition =
+        (((col("high") + col("low")) / lit(2.0)) + col("close")).lt(col("low") + col("open"));
+    let data = data.with_column(
+        op::decay_linear(condition, 14.7221)?
+            .over(security())?
+            .alias("_alpha092_condition_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha092_condition_decay"), 18.8683)?
+            .over(security())?
+            .alias("_alpha092_left"),
+    );
+    let data = data.with_column(
+        op::rank(col("low"))
+            .over([col("date")])?
+            .alias("_alpha092_low_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 30.0)?
+            .over(security())?
+            .alias("_alpha092_adv30"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha092_adv30"))
+            .over([col("date")])?
+            .alias("_alpha092_adv30_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha092_low_rank"),
+            col("_alpha092_adv30_rank"),
+            7.58555,
+        )?
+        .over(security())?
+        .alias("_alpha092_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha092_correlation"), 6.94024)?
+            .over(security())?
+            .alias("_alpha092_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha092_correlation_decay"), 6.80584)?
+            .over(security())?
+            .alias("_alpha092_right"),
+    );
+    let expression = when(
+        col("_alpha092_left")
+            .is_not_null()
+            .and(col("_alpha092_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha092_left").lt(col("_alpha092_right")))
+            .then(col("_alpha092_left"))
+            .otherwise(col("_alpha092_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha092"))
+}
+
+/// Alpha101 — Alpha#93。
+///
+/// 公式：Ts_Rank(decay_linear(correlation(
+///           IndNeutralize(vwap, IndClass.industry), adv81, 17.4193),
+///           19.848), 7.54455)
+///       / rank(decay_linear(delta(
+///           ((close * 0.524434) + (vwap * (1 - 0.524434))), 2.77377), 16.2664))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、close、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；adv81 为成交量 81 日均值。
+/// 小数周期向下取整为 17、19、7、2、16 日；分子为时序名次，分母为截面排名。
+/// 至少需要 121 行数据，默认两个月预热不足；分母为零时结果为空。
+pub(super) fn alpha093(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "close", "volume", "industry_l1"]);
+    let data = data.with_column(
+        op::indneutralize(col("vwap"), &[col("date"), col("industry_l1")])?
+            .alias("_alpha093_neutralized_vwap"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 81.0)?
+            .over(security())?
+            .alias("_alpha093_adv81"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha093_neutralized_vwap"),
+            col("_alpha093_adv81"),
+            17.4193,
+        )?
+        .over(security())?
+        .alias("_alpha093_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha093_correlation"), 19.848)?
+            .over(security())?
+            .alias("_alpha093_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha093_correlation_decay"), 7.54455)?
+            .over(security())?
+            .alias("_alpha093_numerator"),
+    );
+    let data = data.with_column(
+        ((col("close") * lit(0.524434)) + (col("vwap") * (lit(1.0) - lit(0.524434))))
+            .alias("_alpha093_weighted_price"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha093_weighted_price"), 2.77377)?
+            .over(security())?
+            .alias("_alpha093_weighted_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha093_weighted_delta"), 16.2664)?
+            .over(security())?
+            .alias("_alpha093_weighted_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha093_weighted_decay"))
+            .over([col("date")])?
+            .alias("_alpha093_denominator"),
+    );
+    let expression = col("_alpha093_numerator") / col("_alpha093_denominator");
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha093"))
+}
+
+/// Alpha101 — Alpha#94。
+///
+/// 公式：(rank((vwap - ts_min(vwap, 11.5783)))
+///        ^ Ts_Rank(correlation(Ts_Rank(vwap, 19.6462),
+///                              Ts_Rank(adv60, 4.02992), 18.0926), 2.70756)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume。
+/// adv60 为成交量 60 日均值；小数周期向下取整为 11、19、4、18、2 日。
+/// 偏离最低价的截面排名为底数，时序名次为指数，组合后取负。
+/// 至少需要 81 行数据，默认两个月预热不足。
+pub(super) fn alpha094(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume"]);
+    let data = data.with_column(
+        op::ts_min(col("vwap"), 11.5783)?
+            .over(security())?
+            .alias("_alpha094_vwap_min"),
+    );
+    let data = data.with_column(
+        op::rank(col("vwap") - col("_alpha094_vwap_min"))
+            .over([col("date")])?
+            .alias("_alpha094_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("vwap"), 19.6462)?
+            .over(security())?
+            .alias("_alpha094_vwap_ts_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 60.0)?
+            .over(security())?
+            .alias("_alpha094_adv60"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha094_adv60"), 4.02992)?
+            .over(security())?
+            .alias("_alpha094_adv60_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha094_vwap_ts_rank"),
+            col("_alpha094_adv60_rank"),
+            18.0926,
+        )?
+        .over(security())?
+        .alias("_alpha094_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha094_correlation"), 2.70756)?
+            .over(security())?
+            .alias("_alpha094_correlation_rank"),
+    );
+    let expression = lit(-1.0) * col("_alpha094_vwap_rank").pow(col("_alpha094_correlation_rank"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha094"))
+}
+
+/// Alpha101 — Alpha#95。
+///
+/// 公式：(rank((open - ts_min(open, 12.4105)))
+///        < Ts_Rank((rank(correlation(
+///          sum(((high + low) / 2), 19.1351), sum(adv40, 19.1351), 12.8742))^5),
+///          11.7584))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、open、high、low、volume。
+/// adv40 为成交量 40 日均值；小数周期向下取整为 12、19、19、12、11 日。
+/// 条件成立返回 1，否则返回 0；至少需要 79 行数据。
+pub(super) fn alpha095(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["open", "high", "low", "volume"]);
+    let data = data.with_column(
+        op::ts_min(col("open"), 12.4105)?
+            .over(security())?
+            .alias("_alpha095_open_min"),
+    );
+    let data = data.with_column(
+        op::rank(col("open") - col("_alpha095_open_min"))
+            .over([col("date")])?
+            .alias("_alpha095_open_rank"),
+    );
+    let data = data.with_column(
+        op::sum((col("high") + col("low")) / lit(2.0), 19.1351)?
+            .over(security())?
+            .alias("_alpha095_mid_sum"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 40.0)?
+            .over(security())?
+            .alias("_alpha095_adv40"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha095_adv40"), 19.1351)?
+            .over(security())?
+            .alias("_alpha095_adv40_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha095_mid_sum"),
+            col("_alpha095_adv40_sum"),
+            12.8742,
+        )?
+        .over(security())?
+        .alias("_alpha095_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha095_correlation"))
+            .over([col("date")])?
+            .alias("_alpha095_correlation_rank"),
+    );
+    let data = data.with_column(
+        col("_alpha095_correlation_rank")
+            .pow(lit(5.0))
+            .alias("_alpha095_correlation_power"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha095_correlation_power"), 11.7584)?
+            .over(security())?
+            .alias("_alpha095_right"),
+    );
+    let condition = col("_alpha095_open_rank").lt(col("_alpha095_right"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha095"))
+}
+
+/// Alpha101 — Alpha#96。
+///
+/// 公式：(max(Ts_Rank(decay_linear(correlation(rank(vwap), rank(volume), 3.83878),
+///                                  4.16783), 8.38151),
+///             Ts_Rank(decay_linear(Ts_ArgMax(correlation(
+///               Ts_Rank(close, 7.45404), Ts_Rank(adv60, 4.13242), 3.65459),
+///               12.6556), 14.0365), 13.4143)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume、close。
+/// adv60 为成交量 60 日均值；小数周期向下取整为 3、4、8、7、4、3、12、14、13 日。
+/// 两项取逐行最大值后取负；至少需要 101 行数据，默认两个月预热不足。
+pub(super) fn alpha096(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume", "close"]);
+    let data = data.with_column(
+        op::rank(col("vwap"))
+            .over([col("date")])?
+            .alias("_alpha096_vwap_rank"),
+    );
+    let data = data.with_column(
+        op::rank(col("volume"))
+            .over([col("date")])?
+            .alias("_alpha096_volume_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha096_vwap_rank"),
+            col("_alpha096_volume_rank"),
+            3.83878,
+        )?
+        .over(security())?
+        .alias("_alpha096_volume_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha096_volume_correlation"), 4.16783)?
+            .over(security())?
+            .alias("_alpha096_volume_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha096_volume_decay"), 8.38151)?
+            .over(security())?
+            .alias("_alpha096_left"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("close"), 7.45404)?
+            .over(security())?
+            .alias("_alpha096_close_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 60.0)?
+            .over(security())?
+            .alias("_alpha096_adv60"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha096_adv60"), 4.13242)?
+            .over(security())?
+            .alias("_alpha096_adv60_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha096_close_rank"),
+            col("_alpha096_adv60_rank"),
+            3.65459,
+        )?
+        .over(security())?
+        .alias("_alpha096_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_argmax(col("_alpha096_correlation"), 12.6556)?
+            .over(security())?
+            .alias("_alpha096_correlation_argmax"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha096_correlation_argmax"), 14.0365)?
+            .over(security())?
+            .alias("_alpha096_argmax_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha096_argmax_decay"), 13.4143)?
+            .over(security())?
+            .alias("_alpha096_right"),
+    );
+    let expression = when(
+        col("_alpha096_left")
+            .is_not_null()
+            .and(col("_alpha096_right").is_not_null()),
+    )
+    .then(
+        when(col("_alpha096_left").gt(col("_alpha096_right")))
+            .then(col("_alpha096_left"))
+            .otherwise(col("_alpha096_right")),
+    )
+    .otherwise(lit(NULL));
+    let expression = lit(-1.0) * expression;
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha096"))
+}
+
+/// Alpha101 — Alpha#97。
+///
+/// 公式：(rank(decay_linear(delta(
+///           IndNeutralize(((low * 0.721001) + (vwap * (1 - 0.721001))),
+///                         IndClass.industry), 3.3705), 20.4523))
+///        - Ts_Rank(decay_linear(Ts_Rank(correlation(
+///            Ts_Rank(low, 7.87871), Ts_Rank(adv60, 17.255), 4.97547),
+///            18.5925), 15.7152), 6.71659)) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、low、vwap、volume、industry_l1。
+/// industry 使用一级行业 industry_l1；adv60 为成交量 60 日均值。
+/// 小数周期向下取整为 3、20、7、17、4、18、15、6 日；两项相减后取负。
+/// 至少需要 115 行数据，默认两个月预热不足。
+pub(super) fn alpha097(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["low", "vwap", "volume", "industry_l1"]);
+    let data = data.with_column(
+        ((col("low") * lit(0.721001)) + (col("vwap") * (lit(1.0) - lit(0.721001))))
+            .alias("_alpha097_weighted_price"),
+    );
+    let data = data.with_column(
+        op::indneutralize(
+            col("_alpha097_weighted_price"),
+            &[col("date"), col("industry_l1")],
+        )?
+        .alias("_alpha097_neutralized_price"),
+    );
+    let data = data.with_column(
+        op::delta(col("_alpha097_neutralized_price"), 3.3705)?
+            .over(security())?
+            .alias("_alpha097_price_delta"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha097_price_delta"), 20.4523)?
+            .over(security())?
+            .alias("_alpha097_price_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha097_price_decay"))
+            .over([col("date")])?
+            .alias("_alpha097_left"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("low"), 7.87871)?
+            .over(security())?
+            .alias("_alpha097_low_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 60.0)?
+            .over(security())?
+            .alias("_alpha097_adv60"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha097_adv60"), 17.255)?
+            .over(security())?
+            .alias("_alpha097_adv60_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha097_low_rank"),
+            col("_alpha097_adv60_rank"),
+            4.97547,
+        )?
+        .over(security())?
+        .alias("_alpha097_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha097_correlation"), 18.5925)?
+            .over(security())?
+            .alias("_alpha097_correlation_rank"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha097_correlation_rank"), 15.7152)?
+            .over(security())?
+            .alias("_alpha097_correlation_decay"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha097_correlation_decay"), 6.71659)?
+            .over(security())?
+            .alias("_alpha097_right"),
+    );
+    let expression = lit(-1.0) * (col("_alpha097_left") - col("_alpha097_right"));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha097"))
+}
+
+/// Alpha101 — Alpha#98。
+///
+/// 公式：(rank(decay_linear(correlation(vwap, sum(adv5, 26.4719), 4.58418), 7.18088))
+///        - rank(decay_linear(Ts_Rank(Ts_ArgMin(correlation(
+///            rank(open), rank(adv15), 20.8187), 8.62571), 6.95668), 8.07206)))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、vwap、volume、open。
+/// adv5、adv15 为成交量 5 日、15 日均值；小数周期向下取整为 26、4、7、20、8、6、8 日。
+/// 两项截面排名相减；至少需要 53 行数据。
+pub(super) fn alpha098(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["vwap", "volume", "open"]);
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 5.0)?
+            .over(security())?
+            .alias("_alpha098_adv5"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha098_adv5"), 26.4719)?
+            .over(security())?
+            .alias("_alpha098_adv5_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(col("vwap"), col("_alpha098_adv5_sum"), 4.58418)?
+            .over(security())?
+            .alias("_alpha098_left_correlation"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha098_left_correlation"), 7.18088)?
+            .over(security())?
+            .alias("_alpha098_left_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha098_left_decay"))
+            .over([col("date")])?
+            .alias("_alpha098_left"),
+    );
+    let data = data.with_column(
+        op::rank(col("open"))
+            .over([col("date")])?
+            .alias("_alpha098_open_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 15.0)?
+            .over(security())?
+            .alias("_alpha098_adv15"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha098_adv15"))
+            .over([col("date")])?
+            .alias("_alpha098_adv15_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(
+            col("_alpha098_open_rank"),
+            col("_alpha098_adv15_rank"),
+            20.8187,
+        )?
+        .over(security())?
+        .alias("_alpha098_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_argmin(col("_alpha098_correlation"), 8.62571)?
+            .over(security())?
+            .alias("_alpha098_correlation_argmin"),
+    );
+    let data = data.with_column(
+        op::ts_rank(col("_alpha098_correlation_argmin"), 6.95668)?
+            .over(security())?
+            .alias("_alpha098_argmin_rank"),
+    );
+    let data = data.with_column(
+        op::decay_linear(col("_alpha098_argmin_rank"), 8.07206)?
+            .over(security())?
+            .alias("_alpha098_right_decay"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha098_right_decay"))
+            .over([col("date")])?
+            .alias("_alpha098_right"),
+    );
+    let expression = col("_alpha098_left") - col("_alpha098_right");
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha098"))
+}
+
+/// Alpha101 — Alpha#99。
+///
+/// 公式：(rank(correlation(sum(((high + low) / 2), 19.8975),
+///                        sum(adv60, 19.8975), 8.8136))
+///        < rank(correlation(low, volume, 6.28259))) * -1
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、high、low、volume。
+/// adv60 为成交量 60 日均值；小数周期向下取整为 19、19、8、6 日。
+/// 条件成立返回 -1，否则返回 0；至少需要 85 行数据。
+pub(super) fn alpha099(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["high", "low", "volume"]);
+    let data = data.with_column(
+        op::sum((col("high") + col("low")) / lit(2.0), 19.8975)?
+            .over(security())?
+            .alias("_alpha099_mid_sum"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 60.0)?
+            .over(security())?
+            .alias("_alpha099_adv60"),
+    );
+    let data = data.with_column(
+        op::sum(col("_alpha099_adv60"), 19.8975)?
+            .over(security())?
+            .alias("_alpha099_adv60_sum"),
+    );
+    let data = data.with_column(
+        op::correlation(col("_alpha099_mid_sum"), col("_alpha099_adv60_sum"), 8.8136)?
+            .over(security())?
+            .alias("_alpha099_left_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha099_left_correlation"))
+            .over([col("date")])?
+            .alias("_alpha099_left"),
+    );
+    let data = data.with_column(
+        op::correlation(col("low"), col("volume"), 6.28259)?
+            .over(security())?
+            .alias("_alpha099_right_correlation"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha099_right_correlation"))
+            .over([col("date")])?
+            .alias("_alpha099_right"),
+    );
+    let condition = col("_alpha099_left").lt(col("_alpha099_right"));
+    let expression = when(condition.clone().is_not_null())
+        .then(when(condition).then(lit(-1.0)).otherwise(lit(0.0)))
+        .otherwise(lit(NULL));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha099"))
+}
+
+/// Alpha101 — Alpha#100。
+///
+/// 公式：0 - (1 * (((1.5 * scale(indneutralize(indneutralize(
+///           rank(((((close - low) - (high - close)) / (high - low)) * volume)),
+///           IndClass.subindustry), IndClass.subindustry)))
+///         - scale(indneutralize((correlation(close, rank(adv20), 5)
+///                                - rank(ts_argmin(close, 30))),
+///                               IndClass.subindustry)))
+///         * (volume / adv20)))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、close、low、high、volume、industry_l2。
+/// subindustry 使用二级行业 industry_l2；adv20 为成交量 20 日均值。
+/// 第一项为区间量价排名经两次行业中性化及截面缩放后乘 1.5；
+/// 第二项为相关与时序最小值排名之差经行业中性化及缩放；两项相减后乘以量比并取负。
+/// 至少需要 30 行数据；行业缺失或截面缩放无效时结果为空。
+pub(super) fn alpha100(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["close", "low", "high", "volume", "industry_l2"]);
+    let data = data.with_column(
+        ((((col("close") - col("low")) - (col("high") - col("close")))
+            / (col("high") - col("low")))
+            * col("volume"))
+        .alias("_alpha100_volume_weighted_range"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha100_volume_weighted_range"))
+            .over([col("date")])?
+            .alias("_alpha100_range_rank"),
+    );
+    let data = data.with_column(
+        op::indneutralize(
+            col("_alpha100_range_rank"),
+            &[col("date"), col("industry_l2")],
+        )?
+        .alias("_alpha100_neutralized_range_rank"),
+    );
+    let data = data.with_column(
+        op::indneutralize(
+            col("_alpha100_neutralized_range_rank"),
+            &[col("date"), col("industry_l2")],
+        )?
+        .alias("_alpha100_nested_neutralized_range_rank"),
+    );
+    let data = data.with_column(
+        op::scale(col("_alpha100_nested_neutralized_range_rank"), 1.0)?
+            .over([col("date")])?
+            .alias("_alpha100_scaled_range_rank"),
+    );
+    let data = data.with_column(
+        op::ts_mean(col("volume"), 20.0)?
+            .over(security())?
+            .alias("_alpha100_adv20"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha100_adv20"))
+            .over([col("date")])?
+            .alias("_alpha100_adv20_rank"),
+    );
+    let data = data.with_column(
+        op::correlation(col("close"), col("_alpha100_adv20_rank"), 5.0)?
+            .over(security())?
+            .alias("_alpha100_correlation"),
+    );
+    let data = data.with_column(
+        op::ts_argmin(col("close"), 30.0)?
+            .over(security())?
+            .alias("_alpha100_close_argmin"),
+    );
+    let data = data.with_column(
+        op::rank(col("_alpha100_close_argmin"))
+            .over([col("date")])?
+            .alias("_alpha100_argmin_rank"),
+    );
+    let data = data.with_column(
+        (col("_alpha100_correlation") - col("_alpha100_argmin_rank")).alias("_alpha100_difference"),
+    );
+    let data = data.with_column(
+        op::indneutralize(
+            col("_alpha100_difference"),
+            &[col("date"), col("industry_l2")],
+        )?
+        .alias("_alpha100_neutralized_difference"),
+    );
+    let data = data.with_column(
+        op::scale(col("_alpha100_neutralized_difference"), 1.0)?
+            .over([col("date")])?
+            .alias("_alpha100_scaled_difference"),
+    );
+    let expression =
+        (lit(1.5) * col("_alpha100_scaled_range_rank")) - col("_alpha100_scaled_difference");
+    let expression =
+        lit(0.0) - (lit(1.0) * (expression * (col("volume") / col("_alpha100_adv20"))));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha100"))
+}
+
+/// Alpha101 — Alpha#101。
+///
+/// 公式：((close - open) / ((high - low) + 0.001))
+/// 来源：<https://arxiv.org/pdf/1601.00991>，附录 A.1。
+///
+/// 输入列：date、symbol_id、market、instrument_type、open、high、low、close。
+/// 当日实体涨跌幅度除以振幅加 0.001，无时序窗口或截面排名；分母始终为正。
+pub(super) fn alpha101(data: LazyFrame) -> PolarsResult<LazyFrame> {
+    let data = prepare(data, &["open", "high", "low", "close"]);
+    let expression = (col("close") - col("open")) / ((col("high") - col("low")) + lit(0.001));
+    let expression = when(expression.clone().is_finite())
+        .then(expression)
+        .otherwise(lit(NULL));
+    Ok(finish(data, expression, "alpha101"))
+}
