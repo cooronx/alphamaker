@@ -70,6 +70,12 @@ struct PreparedPanel {
     neutralization: Option<neutralize::Context>,
 }
 
+struct StoredFactors {
+    connection: duckdb::Connection,
+    calculation_config: String,
+    signal_days: Vec<NaiveDate>,
+}
+
 /// 已完成数据加载和面板准备的一批因子。
 pub struct PreparedBatch {
     config: ResearchConfig,
@@ -78,6 +84,7 @@ pub struct PreparedBatch {
     prepared: PreparedPanel,
     source: SourceStats,
     benchmark: Vec<DailyQuote>,
+    store: Option<StoredFactors>,
 }
 
 impl PreparedBatch {
@@ -125,6 +132,7 @@ impl PreparedBatch {
             &self.prepared,
             &self.source,
             context,
+            self.store.as_ref(),
         )
     }
 }
@@ -196,8 +204,17 @@ pub async fn prepare_compute(
 pub async fn prepare_batch(config: &ResearchConfig, db: &DatabaseConfig) -> Result<PreparedBatch> {
     config.validate()?;
     let selection = config.resolve_selection()?;
-    let required_columns = selection.required_columns();
-    prepare_batch_with_columns(config, db, selection, &required_columns).await
+    prepare_inputs(config, db, selection, None).await
+}
+
+/// 读库回测只加载评估所需的行情与中性化控制列。
+pub async fn prepare_from_store(
+    config: &ResearchConfig,
+    db: &DatabaseConfig,
+) -> Result<PreparedBatch> {
+    config.validate()?;
+    let selection = config.resolve_selection()?;
+    prepare_inputs(config, db, selection, Some(db.factor_reader()?)).await
 }
 
 /// 导出标签无需因子输入的市值、行业等可选数据，也不运行因子公式。
@@ -212,27 +229,35 @@ pub async fn export_training_data(
         group: None,
         factors: Vec::new(),
     };
-    prepare_batch_with_columns(config, db, selection, &[])
+    prepare_inputs(config, db, selection, None)
         .await?
         .export_training_data(output_dir)
 }
 
-async fn prepare_batch_with_columns(
+async fn prepare_inputs(
     config: &ResearchConfig,
     db: &DatabaseConfig,
     selection: factors::ResolvedSelection,
-    required_columns: &[schema::PanelColumn],
+    reader: Option<duckdb::Connection>,
 ) -> Result<PreparedBatch> {
     let started = Instant::now();
     eprintln!("[backtest] Loading market data...");
-    let mut columns = required_columns.to_vec();
+    let mut columns = if reader.is_some() {
+        Vec::new()
+    } else {
+        selection.required_columns()
+    };
     let controls = neutralization_spec(config)?;
     columns.extend(controls.industry);
     if controls.market_cap {
         columns.push(schema::PanelColumn::MarketCap);
     }
     let request = loader::DataRequest {
-        start: config.warmup_start(),
+        start: if reader.is_some() {
+            config.start
+        } else {
+            config.warmup_start()
+        },
         end: config.label_data_end(),
         universe: &config.universe,
         columns: &columns,
@@ -241,14 +266,29 @@ async fn prepare_batch_with_columns(
     let loaded = loader::load(&request, db)
         .await
         .context("failed to load research data")?;
-    if let Some(spec) = selection.factors.iter().max_by_key(|s| s.warmup_days) {
-        spec.validate_warmup(
-            loaded
+    let store = if let Some(connection) = reader {
+        Some(StoredFactors {
+            connection,
+            calculation_config: super::FactorVersion::from_config(config, db)?.calculation_config,
+            signal_days: loaded
                 .calendar
                 .as_slice()
-                .partition_point(|d| *d < config.start),
-        )?;
-    }
+                .iter()
+                .copied()
+                .filter(|d| *d <= config.end)
+                .collect(),
+        })
+    } else {
+        if let Some(spec) = selection.factors.iter().max_by_key(|s| s.warmup_days) {
+            spec.validate_warmup(
+                loaded
+                    .calendar
+                    .as_slice()
+                    .partition_point(|d| *d < config.start),
+            )?;
+        }
+        None
+    };
     let source_rows = loaded.quotes.len();
     eprintln!(
         "[backtest] Loaded {source_rows} bars in {:.1}s; building panel...",
@@ -268,17 +308,6 @@ async fn prepare_batch_with_columns(
         frame.height(),
         started.elapsed().as_secs_f64()
     );
-    for spec in &selection.factors {
-        for &column in spec.required_columns {
-            schema::ensure_column(&frame, column).with_context(|| {
-                format!(
-                    "factor {} requires panel column {}",
-                    spec.name,
-                    column.name()
-                )
-            })?;
-        }
-    }
     let source = SourceStats {
         qdata: db.duckdb_qdata.as_ref().map(|q| q.adjustment),
         source_rows,
@@ -294,6 +323,7 @@ async fn prepare_batch_with_columns(
         prepared,
         source,
         benchmark: loaded.benchmark,
+        store,
     })
 }
 
@@ -310,7 +340,7 @@ pub fn run(
     let prepared = prepare_panel(config, panel, st_events)?;
     spec.validate_warmup(prepared.factors.warmup_days)?;
     let context = portfolio::prepare_context(config, panel, benchmark)?;
-    run_prepared(config, panel, spec, &prepared, source, &context)
+    run_prepared(config, panel, spec, &prepared, source, &context, None)
 }
 
 /// ST 屏蔽、股票池、收益标签和审计统计只依赖日期/股票池，所有因子共用。
@@ -420,7 +450,7 @@ fn prepare_panel(
     })
 }
 
-/// 在共享输入上计算一个因子；不加载数据，不写盘。
+/// 获取一个因子的原始值，统一执行中性化、指标与组合评估。
 fn run_prepared(
     config: &ResearchConfig,
     panel: &DataFrame,
@@ -428,10 +458,32 @@ fn run_prepared(
     prepared: &PreparedPanel,
     source: &SourceStats,
     portfolio_context: &portfolio::PortfolioContext<'_>,
+    store: Option<&StoredFactors>,
 ) -> Result<RunResult> {
     config.validate()?;
     let started = Instant::now();
-    let mut factor_frame = prepared.factors.compute(spec)?;
+    let (mut factor_frame, provenance) = if let Some(store) = store {
+        let (values, version) = factors::store::read_factor(
+            &store.connection,
+            spec.name,
+            config.start,
+            config.end,
+            &store.calculation_config,
+            &store.signal_days,
+        )?;
+        (
+            values,
+            format!(
+                "factor_source=store\nformula_version={}\ncode_version={}",
+                version.formula_version, version.code_version
+            ),
+        )
+    } else {
+        (
+            prepared.factors.compute(spec)?,
+            "factor_source=compute".to_owned(),
+        )
+    };
 
     // 入库保留中性化前的原始因子值；只有开启中性化时才多留一份。
     let neutralization_enabled =
@@ -489,12 +541,12 @@ fn run_prepared(
     } else {
         (Vec::new(), None)
     };
-    let audit = audit_text(
+    let mut audit = audit_text(
         config,
         spec.name,
         source,
         panel,
-        spec.required_columns,
+        if store.is_some() { None } else { Some(spec) },
         &input,
         &RunStats {
             excluded_count: prepared.excluded_count,
@@ -503,6 +555,7 @@ fn run_prepared(
             neutralization,
         },
     )?;
+    audit.push_str(&format!("\n{provenance}\n"));
     let FactorBacktestInput { factor_values, .. } = input;
     let factor_values = raw_factor_values.unwrap_or(factor_values);
     Ok(RunResult {
@@ -619,7 +672,7 @@ fn audit_text(
     factor_name: &str,
     source: &SourceStats,
     panel: &DataFrame,
-    factor_inputs: &[schema::PanelColumn],
+    computed: Option<&factors::FactorSpec>,
     input: &FactorBacktestInput,
     stats: &RunStats,
 ) -> PolarsResult<String> {
@@ -641,8 +694,8 @@ fn audit_text(
         format!("market_cap_singular_dates={}", stats.neutralization.market_cap_singular_dates),
         "neutralization_policy=after raw factor check, before IC and quantiles; per signal date cross-sectional OLS residual on finite eligible factors with enabled industry dummies and log(total market cap); controls fitted jointly with implicit intercept; missing control gives null; no winsorization or standardization; original universe retained for coverage; no portfolio industry or size constraints".to_owned(),
         format!("signal_period={}..{}", config.start, config.end),
-        format!("warmup_start={}", config.warmup_start()),
-        format!("required_warmup_trading_days={}", factors::lookup(factor_name).unwrap().warmup_days),
+        format!("warmup_start={}", if computed.is_some() {config.warmup_start()} else {config.start}),
+        format!("required_warmup_trading_days={}", computed.map_or(0,|s|s.warmup_days)),
         format!("label_data_end={}", config.label_data_end()),
         format!("source_rows={}", source.source_rows),
         format!("securities={}", source.securities),
@@ -660,7 +713,7 @@ fn audit_text(
         format!("st_policy={st_policy}"),
         format!(
             "factor_inputs={}",
-            factor_inputs
+            computed.map_or(&[][..],|s|s.required_columns)
                 .iter()
                 .map(|column| column.name())
                 .collect::<Vec<_>>()
@@ -1176,7 +1229,7 @@ mod tests {
         );
         for name in ["alpha001", "alpha003"] {
             let spec = factors::lookup(name).unwrap();
-            let result = run_prepared(&config, &panel, spec, &prepared, &source, &context)?;
+            let result = run_prepared(&config, &panel, spec, &prepared, &source, &context, None)?;
             assert!(
                 standalone
                     .compute(spec)?

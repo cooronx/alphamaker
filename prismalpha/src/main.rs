@@ -122,6 +122,9 @@ struct BacktestArgs {
     /// 是否启用市值中性化（截面回归 log 总市值）；可与行业中性化联合
     #[arg(long, value_parser = clap::value_parser!(bool))]
     market_cap_neutralization: Option<bool>,
+    /// 从 DuckDB 因子库读取原始值，跳过公式计算
+    #[arg(long, conflicts_with = "save")]
+    from_store: bool,
     /// 回测完成后把原始因子值写入 DuckDB 因子库（需要 [duckdb_factor]）
     #[arg(long)]
     save: bool,
@@ -278,7 +281,11 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         config.universe.exclude_st,
         config.universe.exclude_delisting
     );
-    let batch = research::prepare_batch(&config, &db).await?;
+    let batch = if args.from_store {
+        research::runner::prepare_from_store(&config, &db).await?
+    } else {
+        research::prepare_batch(&config, &db).await?
+    };
     let portfolio_context = batch.portfolio_context()?;
     if batch_layout {
         std::fs::create_dir_all(&output_dir).with_context(|| {
@@ -286,12 +293,14 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         })?;
     }
     let mut factor_connection = if args.save {
-        Some(db.factor_connection()?)
+        Some((
+            db.factor_connection()?,
+            research::FactorVersion::from_config(&config, &db)?,
+        ))
     } else {
         None
     };
 
-    let factor_version = research::FactorVersion::from_config(&config, &db)?;
     let mut summaries = Vec::new();
     let mut failures = Vec::new();
     for spec in batch.factors() {
@@ -314,14 +323,14 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         };
         let summary = result.overall.summary.clone();
         research::write(&mut result, &factor_dir)?;
-        if let Some(connection) = factor_connection.as_mut() {
+        if let Some((connection, factor_version)) = factor_connection.as_mut() {
             let stored = research::store_factor(
                 connection,
                 spec.name,
                 &result.factor_values,
                 config.start,
                 config.end,
-                &factor_version,
+                factor_version,
             )?;
             println!(
                 "Stored factor {} ({}) rows={} range={}..{}",
@@ -408,6 +417,7 @@ mod tests {
 
     #[test]
     fn factor_flag_accepts_repeated_and_comma_separated_values() {
+        assert!(Cli::try_parse_from(["prismalpha", "backtest", "--from-store", "--save"]).is_err());
         let cli = Cli::try_parse_from([
             "prismalpha",
             "backtest",
