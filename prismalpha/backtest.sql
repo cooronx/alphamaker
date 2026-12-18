@@ -75,3 +75,13 @@ CREATE TABLE IF NOT EXISTS factor_daily (
     benchmark_nav DOUBLE,
     PRIMARY KEY (profile_id, factor_id, horizon, dt)
 );
+
+-- 同一方案、同一起始交易日的因子与持有周期共享基准净值，建仓延迟由方案决定。
+CREATE TABLE IF NOT EXISTS benchmark_daily (
+    profile_id INTEGER REFERENCES backtest_profile(profile_id),
+    first_dt DATE,
+    benchmark VARCHAR,
+    dt DATE,
+    nav DOUBLE NOT NULL CHECK (isfinite(nav) AND nav > 0),
+    PRIMARY KEY (profile_id, first_dt, benchmark, dt)
+);

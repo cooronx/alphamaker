@@ -24,3 +24,9 @@ FROM target t JOIN backtest_profile p USING (profile_id)
 JOIN benchmarks b USING (benchmark)
 JOIN daily d ON d.dt=b.date
 JOIN signals s ON s.signal_date=d.dt AND s.horizon=d.horizon;
+
+INSERT INTO benchmark_daily
+SELECT profile_id, min(date) OVER (), benchmark, date, nav
+FROM benchmarks CROSS JOIN target
+ON CONFLICT DO UPDATE SET nav = excluded.nav
+WHERE benchmark_daily.nav <> excluded.nav;

@@ -109,7 +109,13 @@ pub async fn load(config: &DataRequest<'_>, db: &DatabaseConfig) -> Result<Loade
     }
     let benchmark = if let Some((code, from, to)) = config.benchmark {
         eprintln!("[data] Loading benchmark... ");
-        let mut benchmark_codes = vec![code, "000905.XSHG", "000852.XSHG"];
+        let mut benchmark_codes = vec![
+            code,
+            "000300.XSHG",
+            "000905.XSHG",
+            "000852.XSHG",
+            "000985.XSHG",
+        ];
         benchmark_codes.sort_unstable();
         benchmark_codes.dedup();
         let benchmark_ids = benchmark_codes
