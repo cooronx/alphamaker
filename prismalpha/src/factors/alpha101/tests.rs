@@ -1,6 +1,13 @@
-use polars::prelude::*;
-use prismalpha::factors;
-use prismalpha::factors::alpha101::{alpha001, alpha003, alpha006};
+use super::*;
+use crate::{data::UniversePolicy, factors};
+use chrono::NaiveDate;
+
+fn sorted(input: LazyFrame) -> LazyFrame {
+    input.sort(
+        ["symbol_id", "market", "instrument_type", "date"],
+        Default::default(),
+    )
+}
 
 #[test]
 fn alpha001_matches_hand_calculated_windows_and_cross_section() -> PolarsResult<()> {
@@ -35,8 +42,8 @@ fn alpha001_matches_hand_calculated_windows_and_cross_section() -> PolarsResult<
         "close" => closes, "returns" => returns
     )?
     .lazy()
-    .with_column(col("date").cast(DataType::Date))
-    .collect()?;
+    .with_column(col("date").cast(DataType::Date));
+    let input = sorted(input).collect()?;
     let output = alpha001(input.clone().lazy())?.collect()?;
     assert_eq!(output.height(), 100);
     assert_eq!(
@@ -159,8 +166,8 @@ fn alpha003_ranks_cross_sections_before_correlating_each_security() -> PolarsRes
         "instrument_type" => kinds, "open" => opens, "volume" => volumes
     )?
     .lazy()
-    .with_column(col("date").cast(DataType::Date))
-    .collect()?;
+    .with_column(col("date").cast(DataType::Date));
+    let input = sorted(input).collect()?;
     let output = alpha003(input.clone().lazy())?.collect()?;
     assert_eq!(output.height(), 44);
     assert_eq!(output.width(), 5);
@@ -233,7 +240,7 @@ fn alpha006_is_negative_of_each_security_correlation() -> PolarsResult<()> {
     )?
     .lazy()
     .with_column(col("date").cast(DataType::Date));
-    let output = alpha006(input)?.collect()?;
+    let output = alpha006(sorted(input))?.collect()?;
     let last = output
         .clone()
         .lazy()
@@ -255,7 +262,7 @@ fn alpha006_is_negative_of_each_security_correlation() -> PolarsResult<()> {
 }
 
 #[test]
-fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
+fn registered_alpha101_factors_run_on_standard_panel() -> anyhow::Result<()> {
     const DAYS: usize = 260;
     let securities = [
         ("000001", "SH", 1),
@@ -318,6 +325,14 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
 
     assert_eq!(factors::names().len(), 50);
     let input = input.with_column(lit("industry").alias("industry_l2"));
+    let policy = UniversePolicy {
+        exclude_st: false,
+        exclude_delisting: false,
+        ..Default::default()
+    };
+    let end = NaiveDate::from_epoch_days(DAYS as i32 - 1).unwrap();
+    let panel = factors::FactorPanel::prepare(&input.clone().collect()?, &[], &policy, end, end)?;
+    let input = sorted(input);
     for name in factors::names() {
         let spec = factors::lookup(name).unwrap();
         let mut required = vec![
@@ -333,15 +348,6 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
         );
         let selected = input.clone().select(required.clone());
         let output = (spec.compute)(selected.clone())?.collect()?;
-        let sorted = selected.clone().sort(
-            ["symbol_id", "market", "instrument_type", "date"],
-            Default::default(),
-        );
-        let presorted = (spec.compute_presorted)(sorted)?.collect()?;
-        assert!(
-            presorted.equals_missing(&output),
-            "{name} presorted entry changed factor values"
-        );
         // 只保留声明的预热历史，末日有效值覆盖应与完整历史相同。
         // 不比较排名数值：滚动相关系数的浮点尾差可能打破并列排名。
         // 截断后的首日 returns 为空，与真实面板构造口径一致。
@@ -361,6 +367,14 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
             .filter(last_day.clone())
             .collect()?;
         let full = output.clone().lazy().filter(last_day).collect()?;
+        let actual = panel.compute(spec)?;
+        assert!(
+            actual
+                .column("value")?
+                .as_materialized_series()
+                .equals_missing(full.column(name)?.as_materialized_series()),
+            "{name} panel result differs from sorted formula"
+        );
         for (a, b) in short
             .column(name)?
             .f64()?
@@ -406,7 +420,6 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
 
 #[test]
 fn new_alphas_match_known_values_and_branch_boundaries() -> PolarsResult<()> {
-    use prismalpha::factors::alpha101::*;
     let input = df!(
         "date" => (0..260).collect::<Vec<i32>>(),
         "symbol_id" => vec!["same"; 260], "market" => vec!["SH"; 260],
@@ -487,7 +500,6 @@ fn new_alphas_match_known_values_and_branch_boundaries() -> PolarsResult<()> {
 
 #[test]
 fn alpha048_matches_independent_level2_industry_residuals() -> PolarsResult<()> {
-    use prismalpha::factors::alpha101::alpha048;
     let mut dates = Vec::new();
     let mut markets = Vec::new();
     let mut kinds = Vec::new();
@@ -510,7 +522,7 @@ fn alpha048_matches_independent_level2_industry_residuals() -> PolarsResult<()> 
         "market" => markets, "instrument_type" => kinds,
         "industry_l2" => industries, "close" => prices)?
     .lazy();
-    let output = alpha048(input)?.collect()?;
+    let output = alpha048(sorted(input))?.collect()?;
     assert_eq!(
         output
             .clone()

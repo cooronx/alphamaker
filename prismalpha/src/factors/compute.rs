@@ -16,6 +16,7 @@ pub struct FactorPanel {
 }
 
 impl FactorPanel {
+    /// 按证券和日期排序一次，单因子与批量计算都复用此面板。
     pub fn prepare(
         panel: &DataFrame,
         st_events: &[StEvent],
@@ -24,7 +25,6 @@ impl FactorPanel {
         end: NaiveDate,
     ) -> Result<Self> {
         ensure!(start <= end, "invalid signal date range");
-        // Alpha 的滚动算子共享同一次排序，不再在每个因子内部重复排序。
         let sorted = panel
             .clone()
             .lazy()
@@ -57,6 +57,7 @@ impl FactorPanel {
         })
     }
 
+    /// 计算指定因子，返回信号区间内的 signal_date、symbol_id、market、value。
     pub fn compute(&self, spec: &FactorSpec) -> Result<DataFrame> {
         spec.validate_warmup(self.warmup_days)?;
         for &column in spec.required_columns {
@@ -75,7 +76,7 @@ impl FactorPanel {
             .clone()
             .lazy()
             .filter(col(schema::PanelColumn::Date.name()).lt_eq(lit(self.end)));
-        let factor_frame = (spec.compute_presorted)(factor_input)?
+        let factor_frame = (spec.compute)(factor_input)?
             .filter(during(
                 schema::PanelColumn::Date.name(),
                 self.start,

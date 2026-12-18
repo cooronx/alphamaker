@@ -391,7 +391,7 @@ mod tests {
     }
 
     #[test]
-    fn st_mask_preserves_calendar_labels_and_reentry_window() -> PolarsResult<()> {
+    fn st_mask_preserves_calendar_labels_and_reentry_window() -> anyhow::Result<()> {
         let days: Vec<_> = (1..=25).map(|d| date(2015, 1, d)).collect();
         let mut dates = Vec::new();
         let mut symbols = Vec::new();
@@ -448,13 +448,20 @@ mod tests {
             )
             .collect()?;
         assert_eq!(ranks.column("rank")?.f64()?.get(60), Some(0.5));
-        let factors = crate::factors::alpha101::alpha003(filtered.clone().lazy())?.collect()?;
-        let values = factors.column("alpha101.alpha003")?.f64()?;
-        assert!(values.get(9).is_some());
-        for i in 10..23 {
+        let panel = crate::factors::FactorPanel::prepare(
+            &original,
+            &events,
+            &crate::data::UniversePolicy::default(),
+            days[9],
+            days[24],
+        )?;
+        let factors = panel.compute(&crate::factors::ALPHA003)?;
+        let values = factors.column("value")?.f64()?;
+        assert!(values.get(0).is_some());
+        for i in 1..14 {
             assert_eq!(values.get(i), None);
         }
-        assert!(values.get(23).is_some());
+        assert!(values.get(14).is_some());
         let signal =
             during("signal_date", days[9], days[9]).and(col("symbol_id").eq(lit("000001")));
         let before = labels(&original, 1, 1, days[0], days[24])?

@@ -29,6 +29,8 @@ fn main() {
     let mut files = vec![];
     sources(Path::new("src"), &mut files);
     files.extend(["Cargo.toml", "Cargo.lock", "build.rs"].map(Into::into));
+    // 独立的单元测试文件不参与因子版本计算。
+    files.retain(|path| !path.ends_with("tests.rs"));
     files.sort();
     println!(
         "cargo:rustc-env=PRISMALPHA_BUILD_VERSION={}",
