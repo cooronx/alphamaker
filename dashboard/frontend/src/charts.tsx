@@ -131,12 +131,12 @@ function line(name: string, data: Value[], color: string, width = 1.7) {
 
 function Performance({ data }: { data: Detail }) {
   return (
-    <table className="performance" aria-label="最小和最大分位数组合表现">
+    <table className="performance" aria-label="Q1 和 Q10 组合表现">
       <thead>
         <tr>
           <th scope="col">组合指标</th>
-          <th scope="col">Q1 最小分位</th>
-          <th scope="col">Q10 最大分位</th>
+          <th scope="col">Q1</th>
+          <th scope="col">Q10</th>
         </tr>
       </thead>
       <tbody>
@@ -228,10 +228,7 @@ function Portfolio({ data }: { data: Detail }) {
           {large ? <Minimize2 /> : <Maximize2 />}
         </Button>
       </div>
-      <div className="comparison">
-        <Chart title={tabs[mode]} option={{ ...axes(dates, mode !== 0, true), series }} />
-        {!large && <Performance data={data} />}
-      </div>
+      <Chart title={tabs[mode]} option={{ ...axes(dates, mode !== 0, true), series }} />
     </section>
   )
 }
@@ -260,6 +257,9 @@ export function Charts({ data }: { data: Detail }) {
   let sum = 0
   return (
     <>
+      <section className="card px-4 py-2 sm:px-6">
+        <Performance data={data} />
+      </section>
       <Portfolio data={data} />
       <div className="pair">
         <section className="card">

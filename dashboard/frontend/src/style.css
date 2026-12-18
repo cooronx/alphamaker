@@ -336,18 +336,12 @@ strong {
   z-index: 10;
   box-shadow: 0 0 0 100vmax #101e3690;
 }
-.enlarged .comparison {
+.enlarged .plot {
   height: calc(100% - 70px);
 }
-.enlarged .plot {
-  height: 100%;
-}
-.comparison {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-}
 .performance {
-  margin: 10px 16px 16px;
+  width: 100%;
+  table-layout: fixed;
   font-size: 13px;
   text-align: right;
 }
@@ -362,6 +356,7 @@ strong {
 }
 .performance th:first-child {
   text-align: left;
+  width: 38%;
 }
 .performance thead th:nth-child(2) {
   color: #3766ce;
@@ -372,16 +367,8 @@ strong {
 .performance td {
   font-weight: 600;
 }
-@media (min-width: 1260px) {
-  .portfolio:not(.enlarged) .comparison {
-    grid-template-columns: minmax(0, 1fr) 338px;
-  }
-}
-@media (max-width: 420px) {
-  .performance {
-    margin-inline: 8px;
-    font-size: 12px;
-  }
+.performance tbody tr:last-child {
+  border-bottom: none;
 }
 .notice {
   padding: 50px 16px;
