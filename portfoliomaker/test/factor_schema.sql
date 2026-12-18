@@ -15,8 +15,7 @@ CREATE TABLE IF NOT EXISTS factor_data
     dt         DATE NOT NULL,
     symbol     VARCHAR NOT NULL,
     value      DOUBLE NOT NULL,
-    updated_at TIMESTAMP DEFAULT current_timestamp NOT NULL,
-    PRIMARY KEY (factor_id, dt, symbol)
+    updated_at TIMESTAMP DEFAULT current_timestamp NOT NULL
 );
 
 -- 因子当前计算口径；旧库原有数据没有此记录，必须完整重算后才能用于新训练。

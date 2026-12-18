@@ -207,6 +207,13 @@ pub fn store_factor(
         written,
         rows
     );
+    // 暂存表只含一个因子。先检查批内唯一性，再整体替换日期区间。
+    let duplicate: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM factor_data_stage GROUP BY dt, symbol HAVING count(*) > 1)",
+        [],
+        |row| row.get(0),
+    )?;
+    ensure!(!duplicate, "duplicate date and symbol for {factor_name}");
     transaction
         .execute(
             "DELETE FROM factor_data WHERE factor_id = ? AND dt BETWEEN ? AND ?",
@@ -216,7 +223,7 @@ pub fn store_factor(
     transaction
         .execute(
             "INSERT INTO factor_data (factor_id, dt, symbol, value)
-             SELECT factor_id, dt, symbol, value FROM factor_data_stage",
+             SELECT factor_id, dt, symbol, value FROM factor_data_stage ORDER BY dt, symbol",
             [],
         )
         .context("failed to merge factor_data staging rows")?;
@@ -403,7 +410,13 @@ mod tests {
                 ("000003.XSHE".into(), 3.0)
             ]
         );
-        // 写入重复键失败，删除与元信息扩展都必须回滚。
+        let index_count: i64 = connection.query_row(
+            "SELECT index_count FROM duckdb_tables() WHERE table_name='factor_data'",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(index_count, 0);
+        // 批内重复键必须使元信息变更回滚，保留原数据。
         let mut duplicate = frame(&[20_091; 3], &[Some(9.0); 3]);
         duplicate.with_column(Series::new("symbol_id".into(), ["000001"; 3]).into())?;
         duplicate.with_column(Series::new("market".into(), ["XSHE"; 3]).into())?;
