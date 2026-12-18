@@ -5,8 +5,6 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
-import lightgbm as lgb
-import numpy as np
 import pandas as pd
 
 from .artifacts import (
@@ -15,22 +13,11 @@ from .artifacts import (
 )
 from .config import MakerConfig, TrainingConfig
 from .data import KEYS, load_verified_dataset
-from .evaluate import baseline_directions, baseline_scores, daily_ic, ic_summary
-
-DEFAULT_LGBM_PARAMS: dict[str, Any] = {
-    "learning_rate": 0.03,
-    "num_leaves": 31,
-    "min_data_in_leaf": 200,
-    "feature_fraction": 0.8,
-    "bagging_fraction": 0.8,
-    "bagging_freq": 1,
-    "lambda_l2": 10.0,
-    "max_bin": 63,
-    "verbosity": -1,
-    "seed": 42,
-    "deterministic": True,
-    "force_col_wise": True,
-}
+from .evaluate import daily_ic, ic_summary
+from .model import (
+    baseline_directions, baseline_scores, build_lgbm_params, fit_model,
+    has_any_feature, score_model,
+)
 
 
 def purged_samples(
@@ -50,29 +37,7 @@ def purged_samples(
     groups = sample.groupby("signal_date").future_return
     sample["target"] = groups.rank(method="average", pct=True) - 0.5
     enough = groups.transform("count") >= 2
-    return sample.loc[enough & sample[list(features)].notna().any(axis=1)]
-
-
-def date_weights(frame: pd.DataFrame) -> pd.Series:
-    """每个信号日总权重相同，日内样本均分该日权重。"""
-    counts = frame.groupby("signal_date").signal_date.transform("size")
-    return len(frame) / frame.signal_date.nunique() / counts
-
-
-def has_any_feature(frame: pd.DataFrame, features: Sequence[str]) -> pd.Series:
-    """标记至少有一个有效因子值的样本。"""
-    return frame[list(features)].notna().any(axis=1)
-
-
-def build_lgbm_params(config: MakerConfig) -> dict[str, Any]:
-    """合并默认参数、配置覆盖和运行期强制参数；后者优先级最高。"""
-    return {
-        **DEFAULT_LGBM_PARAMS,
-        **config.lightgbm,
-        "objective": "regression",
-        "metric": "l2",
-        "num_threads": config.training.num_threads,
-    }
+    return sample.loc[enough & has_any_feature(sample, features)]
 
 
 @dataclass(frozen=True)
@@ -148,33 +113,8 @@ def _train_fold(
         f"valid={len(validation):,}, predict={len(prediction):,}",
         flush=True,
     )
-    model = lgb.train(
-        params,
-        lgb.Dataset(
-            training[features],
-            label=training["target"],
-            weight=date_weights(training),
-        ),
-        num_boost_round=options.num_boost_round,
-        valid_sets=[
-            lgb.Dataset(
-                validation[features],
-                label=validation["target"],
-                weight=date_weights(validation),
-            )
-        ],
-        callbacks=[lgb.early_stopping(options.early_stopping_rounds, verbose=False)],
-    )
-
-    usable = has_any_feature(prediction, features)
-    if set(prediction.loc[usable, "signal_date"]) != set(prediction.signal_date):
-        raise ValueError(f"an entire test date has no factor coverage: {fold_id}")
-    prediction["score"] = np.nan
-    prediction.loc[usable, "score"] = model.predict(
-        prediction.loc[usable, features],
-        num_threads=options.num_threads,
-    )
-
+    model = fit_model(training, validation, features, params, options)
+    prediction["score"] = score_model(model, prediction, features, options.num_threads)
     directions = baseline_directions(training, features)
     prediction["baseline_score"] = baseline_scores(prediction, directions)
     prediction["model_id"] = fold_id
@@ -187,10 +127,7 @@ def _train_fold(
             "split": model.feature_importance(importance_type="split"),
         }
     )
-    validation_scores = model.predict(
-        validation[features],
-        num_threads=options.num_threads,
-    )
+    validation_scores = score_model(model, validation, features, options.num_threads)
     record = {
         "model_id": fold_id,
         **save_model(model, output, fold_id),
@@ -307,17 +244,10 @@ def predict(config: MakerConfig, output: str | Path, date=None) -> int:
         raise ValueError("no model was fitted before this signal date")
     fold = available[-1]
 
-    sample = frame.loc[
-        (frame.signal_date == date) & has_any_feature(frame, run["features"])
-    ].copy()
-    if sample.empty:
-        raise ValueError("no usable features for requested date")
-
+    sample = frame.loc[frame.signal_date == date].copy()
     model = load_model(run_dir, fold, run["features"])
-    sample["score"] = model.predict(
-        sample[run["features"]],
-        num_threads=config.training.num_threads,
-    )
+    sample["score"] = score_model(model, sample, run["features"], config.training.num_threads)
+    sample = sample.dropna(subset="score")
     sample["model_id"] = fold["model_id"]
 
     output_path = Path(output)

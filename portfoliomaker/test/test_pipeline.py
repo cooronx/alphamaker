@@ -14,10 +14,11 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
-from portfolio_maker.artifacts import backtest_scores_path
+from portfolio_maker.artifacts import backtest_scores_path, load_model
 from portfolio_maker.config import DatasetConfig, MakerConfig, TrainingConfig
 from portfolio_maker.data import digest, factor_client, load_dataset, prepare, read_factor_values, read_manifest
 from portfolio_maker.evaluate import daily_ic
+from portfolio_maker.model import score_model
 from portfolio_maker.train import predict, purged_samples, train
 
 
@@ -143,6 +144,13 @@ def check(rust_bin=None):
         for fold in run["folds"]:
             assert fold["train_exit_max"] < fold["validation_start"]
             assert fold["validation_exit_max"] < fold["prediction_start"]
+        model = load_model(config.training.output_dir, run["folds"][-1], run["features"])
+        day = frame.tail(12).copy()
+        day.loc[day.index[0], run["features"]] = np.nan
+        scored = score_model(model, day, run["features"], 1)
+        assert scored.index.equals(day.index) and scored.isna().sum() == 1 and pd.isna(scored.iloc[0])
+        with TestCase().assertRaisesRegex(ValueError, "no usable features"):
+            score_model(model, day.head(1), run["features"], 1)
         prediction = root / "latest.csv"
         assert predict(config, prediction) == 12
         mismatched = replace(config, dataset=replace(config.dataset, factors=("alpha002", "alpha001")),

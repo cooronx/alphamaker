@@ -29,12 +29,3 @@ def ic_summary(daily):
             "rank_icir": number(mean / std) if std > 0 else None,
             "positive_fraction": number((values > 0).mean()) if len(values) else None,
             "valid_days": int(len(values))}
-
-
-def baseline_directions(train, features):
-    return {feature: -1 if daily_ic(train, feature).rank_ic.mean() < 0 else 1 for feature in features}
-
-
-def baseline_scores(frame, directions):
-    ranks = frame.groupby("signal_date")[list(directions)].rank(method="average", pct=True) - 0.5
-    return ranks.mul(pd.Series(directions)).mean(axis=1)
