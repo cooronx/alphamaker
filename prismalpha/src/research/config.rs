@@ -47,7 +47,7 @@ pub struct ResearchConfig {
     /// 是否收集并输出逐笔调仓明细；默认关闭，避免长期全市场回测生成超大文件。
     #[serde(default)]
     pub write_trades: bool,
-    /// 结果目录；缺省为 .data/backtests/{factor}_{start}_{end}。
+    /// 结果目录；缺省为 ../.data/prismalpha/backtests/{factor}_{start}_{end}。
     #[serde(default)]
     pub output_dir: Option<PathBuf>,
     /// 净值对比的价格指数，使用完整代码。
@@ -143,7 +143,7 @@ impl ResearchConfig {
                     .unwrap_or("all")
             };
             PathBuf::from(format!(
-                ".data/backtests/{label}_{}_{}{suffix}",
+                "../.data/prismalpha/backtests/{label}_{}_{}{suffix}",
                 self.start.format("%Y%m%d"),
                 self.end.format("%Y%m%d")
             ))
@@ -292,7 +292,7 @@ exclude_st = false
         assert_eq!(selection.factor_names(), ["alpha003"]);
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),
-            ".data/backtests/alpha003_20100101_20190430_industry_l2_neutral"
+            "../.data/prismalpha/backtests/alpha003_20100101_20190430_industry_l2_neutral"
         );
         config.validate()?;
         Ok(())
@@ -312,7 +312,7 @@ market_cap_neutralization = true
         let selection = config.resolve_selection()?;
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),
-            ".data/backtests/alpha003_20250101_20251231_market_cap_neutral"
+            "../.data/prismalpha/backtests/alpha003_20250101_20251231_market_cap_neutral"
         );
 
         let config = ResearchConfig::parse(
@@ -328,7 +328,7 @@ market_cap_neutralization = true
         let selection = config.resolve_selection()?;
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),
-            ".data/backtests/alpha003_20250101_20251231_industry_l2_market_cap_neutral"
+            "../.data/prismalpha/backtests/alpha003_20250101_20251231_industry_l2_market_cap_neutral"
         );
         Ok(())
     }
@@ -347,7 +347,7 @@ end = "2025-12-31"
         assert_eq!(selection.factor_names(), crate::factors::names().to_vec());
         assert_eq!(
             group.output_dir(&selection).to_string_lossy(),
-            ".data/backtests/alpha101_20250101_20251231"
+            "../.data/prismalpha/backtests/alpha101_20250101_20251231"
         );
 
         let explicit = ResearchConfig::parse(
@@ -364,7 +364,7 @@ end = "2025-12-31"
         assert_eq!(selection.factor_names(), ["alpha003", "alpha005"]);
         assert_eq!(
             explicit.output_dir(&selection).to_string_lossy(),
-            ".data/backtests/custom_alpha003_alpha005_20250101_20251231"
+            "../.data/prismalpha/backtests/custom_alpha003_alpha005_20250101_20251231"
         );
         explicit.validate()?;
         Ok(())
@@ -398,7 +398,7 @@ end = "2025-12-31"
         let selection = config.resolve_selection()?;
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),
-            ".data/backtests/alpha001_20250101_20251231"
+            "../.data/prismalpha/backtests/alpha001_20250101_20251231"
         );
         config.validate()?;
         Ok(())

@@ -28,7 +28,7 @@ market_cap_neutralization = true
 
 ```sh
 cargo run --release -- backtest --factor alpha001 --fee-rate 0.0001 \
-  --output-dir .data/backtests/alpha001_2024
+  --output-dir ../.data/prismalpha/backtests/alpha001_2024
 ```
 
 逐笔调仓明细默认不收集、不写盘。需要时用 `--write-trades true` 或 TOML 中
@@ -51,7 +51,7 @@ cargo run --release -- backtest --save
 
 ```toml
 [duckdb_factor]
-path = ".data/factordb.duckdb"
+path = "../.data/prismalpha/factordb.duckdb"
 ```
 
 `config.local.toml` 包含连接口令，继续由 Git 忽略。
@@ -97,11 +97,11 @@ cargo run --release -- backtest --factor alpha003,alpha005
 ```
 
 显式指定单个因子时，输出目录仍与旧版一致，例如
-`.data/backtests/alpha003_20240101_20241231/`，原有画图命令可直接使用。组或
+`../.data/prismalpha/backtests/alpha003_20240101_20241231/`，原有画图命令可直接使用。组或
 多因子运行把 `output_dir` 当作父目录，每个因子写入独立子目录：
 
 ```text
-.data/backtests/alpha101_20220101_20260926/
+../.data/prismalpha/backtests/alpha101_20220101_20260926/
   batch_summary.csv
   batch_audit.txt
   batch_failures.csv        # 仅在有因子失败时生成
@@ -168,7 +168,7 @@ python3 -m pip install numpy matplotlib
 对现有回测结果生成图片：
 
 ```sh
-python3 scripts/plot_backtest.py .data/backtests/alpha003_20100101_20190430
+python3 scripts/plot_backtest.py ../.data/prismalpha/backtests/alpha003_20100101_20190430
 ```
 
 默认写入输入目录的 `plots/h1/`、`plots/h5/`、`plots/h10/`，每个周期各生成下面 7 类图片，共 21 张 **PNG**，默认 200 DPI。重复执行会覆盖同名图片，CSV 保持不变。图内标题、图例、坐标轴与说明均使用中文，基准显示中文名称：沪深300、中证500、中证1000。新回测默认额外加载中证500（`000905.XSHG`）、中证1000（`000852.XSHG`），与配置的主基准一起写入 `benchmark_daily.csv`；汇总指标仍以配置的主基准计算。旧 CSV 仅有一个基准时仍可绘图，补齐两条指数需重新运行回测。脚本自动选择已安装的中文字体（如思源黑体、微软雅黑、苹方或 Droid Sans Fallback）；未找到字体时会提示安装，避免生成乱码。
@@ -190,8 +190,8 @@ python3 scripts/plot_backtest.py .data/backtests/alpha003_20100101_20190430
 只画五日周期、使用对数净值坐标，或指定输出目录：
 
 ```sh
-python3 scripts/plot_backtest.py .data/backtests/alpha003_20100101_20190430 \
-  --horizon 5 --log-nav --output-dir .data/plots/alpha003 --dpi 200
+python3 scripts/plot_backtest.py ../.data/prismalpha/backtests/alpha003_20100101_20190430 \
+  --horizon 5 --log-nav --output-dir ../.data/prismalpha/plots/alpha003 --dpi 200
 ```
 
 运行轻量计算检查（跨年复利、缺失值、滚动窗口和 CSV 读取）：

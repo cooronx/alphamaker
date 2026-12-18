@@ -17,10 +17,10 @@ start = "2025-01-01"
 end = "2025-12-31"
 
 [duckdb_qdata]
-path = "../qdata/.data/qdata.duckdb"
+path = "../.data/qdata/qdata.duckdb"
 
 [duckdb_factor]
-path = ".data/factors.duckdb"
+path = "../.data/prismalpha/factordb.duckdb"
 ```
 
 计算并保存因子，再用已保存的因子回测。
@@ -30,7 +30,7 @@ path = ".data/factors.duckdb"
 ./target/release/prismalpha backtest --factor alpha001 --from-store
 ```
 
-回测结果默认保存在 `.data/backtests/`。详见[因子指标](docs/factor_metrics.md)和[组合回测](docs/portfolio.md)。
+回测结果默认保存在 `../.data/prismalpha/backtests/`。详见[因子指标](docs/factor_metrics.md)和[组合回测](docs/portfolio.md)。
 
 ## 从旧版升级
 

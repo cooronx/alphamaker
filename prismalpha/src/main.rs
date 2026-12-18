@@ -98,7 +98,7 @@ struct ComputeArgs {
 struct BacktestArgs {
     #[command(flatten)]
     inputs: FactorArgs,
-    /// 结果目录；单因子缺省为 .data/backtests/{factor}_{start}_{end}，批量时作为父目录
+    /// 结果目录；单因子缺省为 ../.data/prismalpha/backtests/{factor}_{start}_{end}，批量时作为父目录
     #[arg(long)]
     output_dir: Option<PathBuf>,
     /// 信号日到建仓日的交易日数
@@ -270,6 +270,11 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
     }
     config.validate()?;
     let output_dir = config.output_dir(&selection);
+    let output_dir = if config.output_dir.is_none() {
+        args.inputs.config.with_file_name(output_dir)
+    } else {
+        output_dir
+    };
     let batch_layout = selection.uses_batch_layout();
     println!(
         "Running {} factor(s) [{}] over {}..{} (lag={}, exclude_st={}, exclude_delisting={})",

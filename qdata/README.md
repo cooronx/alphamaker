@@ -1,6 +1,6 @@
 # qdata
 
-将沪深 A 股和指数数据下载到本地 DuckDB，默认保存在 `.data/qdata.duckdb`。
+将沪深 A 股和指数数据下载到本地 DuckDB，默认保存在 `../.data/qdata/qdata.duckdb`。
 
 ## 快速开始
 

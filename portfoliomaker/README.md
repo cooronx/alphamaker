@@ -16,16 +16,16 @@ cp -n config.example.toml config.local.toml
 打开 `config.local.toml`，按实际数据调整[示例配置](config.example.toml)中的因子、日期和路径。默认使用 `alpha001` 至 `alpha020`，因子库位置由 `../prismalpha/config.local.toml` 指定。
 
 <details>
-<summary>还没有 .data/snapshot？先导出训练快照</summary>
+<summary>还没有 ../.data/portfoliomaker/snapshot？先导出训练快照</summary>
 
 快照需覆盖训练、验证和预测期。以下日期与示例配置配套，要求 PrismAlpha 使用 `label_lag=1`。
 
 ```sh
 cargo build --release --manifest-path ../prismalpha/Cargo.toml
-mkdir -p .data
+mkdir -p ../.data/portfoliomaker
 ../prismalpha/target/release/prismalpha export-training-data \
   --config ../prismalpha/config.local.toml --start 2022-01-01 --end 2026-09-26 \
-  --output-dir .data/snapshot
+  --output-dir ../.data/portfoliomaker/snapshot
 ```
 
 </details>
@@ -38,14 +38,14 @@ portfolio-maker train --config config.local.toml
 portfolio-maker backtest --config config.local.toml
 ```
 
-默认结果在 `.data/run_5d/`。用 `scores.csv` 查看样本外分数，`metrics.json` 查看 Rank IC，`backtest/` 查看扣费净值、回撤和换手。
+默认结果在 `../.data/portfoliomaker/run_5d/`。用 `scores.csv` 查看样本外分数，`metrics.json` 查看 Rank IC，`backtest/` 查看扣费净值、回撤和换手。
 
 **已有结果不会被覆盖。** 重训时换一个 `output_dir`，重新准备数据时换一个 `cache_dir`。
 
 ## 预测最新交易日
 
 ```sh
-portfolio-maker predict --config config.local.toml --output .data/latest_scores.csv
+portfolio-maker predict --config config.local.toml --output ../.data/portfoliomaker/latest_scores.csv
 ```
 
 默认给缓存中的最新交易日打分，可加 `--date YYYY-MM-DD`。预测使用当时可用的最近模型，无需未来收益标签，也不会自动重训。
@@ -57,8 +57,8 @@ portfolio-maker predict --config config.local.toml --output .data/latest_scores.
 
 ```sh
 portfolio-maker backtest --config config.local.toml \
-  --scores .data/run_5d/baseline_scores.csv --output-dir .data/run_5d/baseline_backtest
-python3 ../prismalpha/scripts/plot_backtest.py .data/run_5d/backtest --horizon 5
+  --scores ../.data/portfoliomaker/run_5d/baseline_scores.csv --output-dir ../.data/portfoliomaker/run_5d/baseline_backtest
+python3 ../prismalpha/scripts/plot_backtest.py ../.data/portfoliomaker/run_5d/backtest --horizon 5
 ```
 
 回测沿用快照的股票池和费用。可用 `--rust-bin` 指定 PrismAlpha 路径。
