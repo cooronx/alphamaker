@@ -3,43 +3,39 @@ from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
 
+import duckdb
 from fastapi import HTTPException
 from . import main
 
 
 class DashboardTest(TestCase):
-    def test_performance(self):
-        with TemporaryDirectory() as tmp:
-            folder = Path(tmp)
-            (folder / "portfolio_summary.csv").write_text(
-                "horizon,quantile,trading_days,total_return,annualized_return,max_drawdown,"
-                "sharpe,relative_return,benchmark_return,total_turnover\n"
-                "5,1,126,-0.01,-0.0199,0.3,-0.25,-0.1,0.1,6.3\n"
-                "5,10,126,0.1,0.21,0.2,,0,0.1,12.6\n"
-                "1,1,252,0,0,0,,0,0,0\n")
-            result = main.performance(folder, 5)
-            self.assertAlmostEqual(result["Q1"]["relative_return_annualized"], -0.19)
-            self.assertAlmostEqual(result["Q1"]["benchmark_return_annualized"], 0.21)
-            self.assertAlmostEqual(result["Q10"]["daily_turnover"], 0.1)
-            self.assertIsNone(result["Q10"]["sharpe"])
-
-    def test_single_and_batch(self):
-        with TemporaryDirectory() as tmp, patch.object(main, "DATA", Path(tmp)):
-            for path in ["alpha101.alpha003_2025", "batch/alpha101.alpha003"]:
-                folder = Path(tmp, path)
-                folder.mkdir(parents=True)
-                (folder / "summary.csv").write_text(
-                    "horizon,rank_ic_mean,rank_icir,rank_ic_positive_ratio,rank_ic_count\n5,0.1,,1,1\n")
-                (folder / "ic.csv").write_text("signal_date,horizon,rank_ic\na,1,2\na,5,0.1\nb,5,NaN\n")
-                (folder / "portfolio_daily.csv").write_text(
-                    "date,horizon,quantile,nav,drawdown,turnover\na,5,1,1,0,0\n")
-                (folder / "benchmark_daily.csv").write_text("date,benchmark,nav\na,index,1\n")
-                (folder / "quantile_summary.csv").write_text("horizon,quantile,mean_return\n5,1,0.1\n")
+    def test_profiles_and_curves(self):
+        with TemporaryDirectory() as tmp, patch.object(main, "DATA", Path(tmp) / "test.duckdb"):
+            self.assertEqual(main.runs(), [])
+            with duckdb.connect(main.DATA) as db:
+                db.execute((main.ROOT / "prismalpha/backtest.sql").read_text())
+                db.execute("""
+                    INSERT INTO backtest_profile
+                    SELECT i, 'test', 'none', false, 'index', '600', true, true, true, i/1000, 0, 1, 'raw', 10
+                    FROM range(1,3) t(i);
+                    INSERT INTO factor_summary (profile_id,factor_id,factor_name,horizon,start_date,end_date,rank_ic_count)
+                    SELECT profile_id, '00000000-0000-0000-0000-000000000001'::UUID, 'alpha101.alpha003', 5, DATE '2025-01-01',
+                           DATE '2025-06-30', 2 FROM backtest_profile;
+                    INSERT INTO portfolio_summary
+                    SELECT profile_id, factor_id, horizon, 10, 0.01, -0.01, -0.0199, 0.3, 0.1, -0.1,
+                           0.3, NULL, 12.6, 126 FROM factor_summary;
+                    INSERT INTO factor_daily
+                    SELECT profile_id, factor_id, horizon, start_date+i::INT, NULL,
+                           list_resize([1.00],10,profile_id - i/4), range(10), 1
+                    FROM factor_summary CROSS JOIN range(2) t(i);
+                """)
             self.assertEqual(len(main.runs()), 2)
-            for run in main.runs():
-                self.assertIsNone(run["factors"][0]["icir"])
-                data = main.detail(run["id"], "alpha101.alpha003", 5)
-                self.assertEqual(data["ic"], [["a", 0.1], ["b", None]])
-                self.assertEqual(data["groups"]["Q1"], [["a", 1, 0, 0]])
+            data = main.detail(1, "alpha101.alpha003", 5)
+            self.assertEqual(data["groups"]["Q10"][-1][1:], [0.75, -0.25, 9])
+            result = data["performance"]["Q10"]
+            self.assertAlmostEqual(result["relative_return_annualized"], -0.19)
+            self.assertAlmostEqual(result["benchmark_return_annualized"], 0.21)
+            self.assertAlmostEqual(result["daily_turnover"], 0.1)
+            self.assertIsNone(result["sharpe"])
             with self.assertRaises(HTTPException):
-                main.detail("../other", "alpha101.alpha003", 5)
+                main.detail(1, "alpha101.alpha003", 1)

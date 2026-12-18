@@ -1,119 +1,91 @@
-"""Read PrismAlpha's local CSV exports without opening the live databases."""
-import csv
-import math
+"""Read the latest factor results for each backtest profile."""
+import time
 from pathlib import Path
 
+import duckdb
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 ROOT = Path(__file__).resolve().parents[2]
-DATA = ROOT / ".data/prismalpha/backtests"
+DATA = ROOT / ".data/prismalpha/backtest.duckdb"
 app = FastAPI(title="AlphaMaker")
 app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=4)
 
 
-def number(value):
-    if not value:
-        return None
-    n = float(value)
-    return n if math.isfinite(n) else None
-
-
-def rows(path, horizon=None):
-    with path.open(encoding="utf-8-sig", newline="") as f:
-        for row in csv.DictReader(f):
-            if horizon is None or row["horizon"] == str(horizon):
-                yield row
-
-
-def folders(run):
-    if (run / "summary.csv").is_file():
-        yield run
-    else:
-        for file in sorted(run.glob("*/summary.csv")):
-            if not file.parent.name.isdigit() and not file.parent.is_symlink():
-                yield file.parent
-
-
-def audit(folder):
-    file = folder / "data_audit.txt"
-    if not file.exists():
-        return {}
-    return dict(line.split("=", 1) for line in file.read_text().splitlines() if "=" in line)
-
-
-def name(folder):
-    return audit(folder).get("factor", folder.name.split("_")[0]) if folder.parent == DATA else folder.name
+def connect():
+    # PrismAlpha holds the exclusive lock only while committing a factor.
+    for _ in range(40):
+        try:
+            return duckdb.connect(DATA, read_only=True)
+        except duckdb.IOException as exc:
+            if "lock" not in str(exc).lower():
+                raise HTTPException(503, "无法打开回测库") from exc
+            time.sleep(0.1)
+    raise HTTPException(503, "回测结果正在写入，请稍后刷新")
 
 
 @app.get("/api/runs")
 def runs():
-    result = []
-    for run in sorted(DATA.glob("*"), reverse=True):
-        if not run.is_dir() or run.is_symlink():
-            continue
-        factors = []
-        for folder in folders(run):
-            if not (folder / "portfolio_daily.csv").is_file():
-                continue
-            factor = name(folder)
-            for row in rows(folder / "summary.csv"):
-                factors.append(dict(factor=factor, horizon=int(row["horizon"]),
-                                    ic=number(row["rank_ic_mean"]), icir=number(row["rank_icir"]),
-                                    positive=number(row["rank_ic_positive_ratio"]),
-                                    days=int(row["rank_ic_count"])))
-        if factors:
-            result.append(dict(id=run.name, factors=factors))
-    return result
-
-
-def performance(folder, horizon):
-    path = folder / "portfolio_summary.csv"
-    result = {}
-    if not path.is_file():
-        return result
-    for row in rows(path, horizon):
-        if row["quantile"] not in ("1", "10"):
-            continue
-        days = int(row["trading_days"])
-        values = {key: number(row[key]) for key in
-                  ("total_return", "annualized_return", "max_drawdown", "sharpe")}
-        for key in ("relative_return", "benchmark_return"):
-            value = number(row[key])
-            values[key + "_annualized"] = (
-                (1 + value) ** (252 / days) - 1
-                if days > 0 and value is not None and value >= -1 else None
-            )
-        turnover = number(row["total_turnover"])
-        values["daily_turnover"] = turnover / days if days > 0 and turnover is not None else None
-        result["Q" + row["quantile"]] = values
-    return result
+    if not DATA.is_file():
+        return []
+    with connect() as db:
+        rows = db.execute("""
+            SELECT profile_id, industry_neutralization, market_cap_neutralization, benchmark,
+                   fee_rate, label_lag, factor_name, horizon, rank_ic_mean, rank_icir,
+                   rank_ic_positive_ratio, rank_ic_count, start_date, end_date, updated_at
+            FROM backtest_profile JOIN factor_summary USING (profile_id)
+            ORDER BY updated_at DESC, factor_name, horizon
+        """).fetchall()
+    profiles = {}
+    for pid, industry, cap, benchmark, fee, lag, factor, h, ic, icir, positive, days, start, end, updated in rows:
+        profile = profiles.setdefault(pid, dict(id=str(pid), industry=industry, marketCap=cap,
+                                                benchmark=benchmark, fee=fee, lag=lag, factors=[]))
+        profile["factors"].append(dict(factor=factor, horizon=h, ic=ic, icir=icir, positive=positive,
+                                       days=days, start=start, end=end, updated=updated))
+    return list(profiles.values())
 
 
 @app.get("/api/detail")
-def detail(run: str, factor: str, horizon: int):
-    if not run or Path(run).name != run or run == ".." or (DATA / run).is_symlink():
-        raise HTTPException(404, "回测不存在")
-    folder = next((p for p in folders(DATA / run) if name(p) == factor), None)
-    if folder is None:
-        raise HTTPException(404, "因子不存在")
-    try:
-        ic = [[r["signal_date"], number(r["rank_ic"])] for r in rows(folder / "ic.csv", horizon)]
-        if not ic:
-            raise HTTPException(404, "该周期没有数据")
-        groups = {}
-        for r in rows(folder / "portfolio_daily.csv", horizon):
-            groups.setdefault("Q" + r["quantile"], []).append(
-                [r["date"], number(r["nav"]), number(r["drawdown"]), number(r["turnover"])])
-        benchmark = list(rows(folder / "benchmark_daily.csv"))
-        returns = {"Q" + r["quantile"]: number(r["mean_return"])
-                   for r in rows(folder / "quantile_summary.csv", horizon)}
-        return dict(ic=ic, groups=groups, returns=returns, performance=performance(folder, horizon),
-                    benchmark=benchmark[0]["benchmark"] if benchmark else "",
-                    index=[[r["date"], number(r["nav"])] for r in benchmark])
-    except (OSError, ValueError, KeyError, csv.Error) as exc:
-        raise HTTPException(422, "回测文件缺失或格式有误") from exc
+def detail(run: int, factor: str, horizon: int):
+    with connect() as db:
+        meta = db.execute("""
+            SELECT factor_id, benchmark FROM factor_summary JOIN backtest_profile USING (profile_id)
+            WHERE profile_id=? AND factor_name=? AND horizon=?
+        """, [run, factor, horizon]).fetchone()
+        if not meta:
+            raise HTTPException(404, "没有匹配的回测结果")
+        factor_id, benchmark = meta
+        key = [run, factor_id, horizon]
+        summaries = db.execute("""
+            SELECT quantile, mean_return, total_return, annualized_return, max_drawdown, sharpe,
+                   pow(1 + relative_return, 252.0 / trading_days) - 1,
+                   pow(1 + benchmark_return, 252.0 / trading_days) - 1,
+                   total_turnover / trading_days
+            FROM portfolio_summary WHERE profile_id=? AND factor_id=? AND horizon=? ORDER BY quantile
+        """, key).fetchall()
+        daily = db.execute("""
+            SELECT dt::VARCHAR, rank_ic, nav, turnover, benchmark_nav FROM factor_daily
+            WHERE profile_id=? AND factor_id=? AND horizon=? ORDER BY dt
+        """, key).fetchall()
+
+    performance, returns, groups = {}, {}, {}
+    for q, mean, total, annual, drawdown, sharpe, relative, base, turnover in summaries:
+        name = f"Q{q}"
+        returns[name] = mean
+        if q in (1, 10):
+            performance[name] = dict(total_return=total, annualized_return=annual, max_drawdown=drawdown,
+                                     sharpe=sharpe, relative_return_annualized=relative,
+                                     benchmark_return_annualized=base, daily_turnover=turnover)
+        peak = 1.0
+        series = []
+        for dt, _, nav, trades, _ in daily:
+            value = nav[q-1]
+            peak = max(peak, value)
+            series.append([dt, value, value / peak - 1, trades[q-1]])
+        groups[name] = series
+    return dict(ic=[[r[0], r[1]] for r in daily], groups=groups, returns=returns,
+                performance=performance, benchmark=benchmark, index=[[r[0], r[4]] for r in daily])
 
 
 dist = ROOT / "dashboard/frontend/dist"

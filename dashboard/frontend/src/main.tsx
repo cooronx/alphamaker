@@ -24,8 +24,19 @@ type Factor = {
   icir: number | null
   positive: number | null
   days: number
+  start: string
+  end: string
+  updated: string
 }
-type Run = { id: string; factors: Factor[] }
+type Run = {
+  id: string
+  industry: string
+  marketCap: boolean
+  benchmark: string
+  fee: number
+  lag: number
+  factors: Factor[]
+}
 
 function useApi<T>(url: string, version: number): { value?: T; error?: string } {
   const [result, setResult] = useState<{ url: string; version: number; value?: T; error?: string }>()
@@ -45,21 +56,19 @@ function useApi<T>(url: string, version: number): { value?: T; error?: string } 
   return result?.url === url && result.version === version ? result : {}
 }
 
-function label(id: string) {
-  return id
-    .replace(/_(\d{8})_(\d{8})/, "")
-    .replace(/^alpha101(?=_|$)/, "Alpha101")
-    .replace("_industry_l2_neutral", " · 二级行业中性化")
-    .replace("_industry_l1_neutral", " · 一级行业中性化")
-    .replace("_joint_neutral", " · 联合中性化")
-    .replace("_raw_check", " · 原始校验")
-}
-
-function dateRange(id: string) {
-  return id
-    .match(/\d{8}/g)
-    ?.map((s) => s.slice(0, 4) + "." + s.slice(4, 6) + "." + s.slice(6))
-    .join(" – ")
+function label(run: Run) {
+  const industries: Record<string, string> = {
+    industry_l1: "一级行业",
+    industry_l2: "二级行业",
+    industry_l3: "三级行业",
+  }
+  const indices: Record<string, string> = {
+    "000300.XSHG": "沪深300",
+    "000905.XSHG": "中证500",
+    "000852.XSHG": "中证1000",
+  }
+  const controls = [industries[run.industry], run.marketCap && "市值"].filter(Boolean).join(" + ")
+  return `#${run.id} · ${controls ? controls + "中性化" : "原始因子"} · ${indices[run.benchmark] ?? run.benchmark}`
 }
 
 function Ranking({
@@ -163,7 +172,9 @@ function Research({ run, version }: { run: Run; version: number }) {
       <main>
         <section className="card summary">
           <div className="row">
-            <h1 className="truncate" title={row.factor}>{row.factor}</h1>
+            <h1 className="truncate" title={row.factor}>
+              {row.factor}
+            </h1>
             <span className="tag">单因子</span>
             <small className="ml-auto">持有周期</small>
             <div className="tabs">
@@ -182,6 +193,13 @@ function Research({ run, version }: { run: Run; version: number }) {
                 </Button>
               ))}
             </div>
+          </div>
+          <div className="date mt-2 flex flex-wrap">
+            <CalendarDays size={15} />
+            {row.start} – {row.end}
+            <span className="ml-auto">
+              更新于 {new Date(row.updated).toLocaleString("zh-CN", { hour12: false })}
+            </span>
           </div>
           <div className="metrics">
             {[
@@ -229,7 +247,7 @@ function App() {
           <span className="location">因子研究</span>
           <div className="source">
             <Database size={15} />
-            本地回测
+            DuckDB 回测库
           </div>
           <Button
             variant="ghost"
@@ -250,25 +268,21 @@ function App() {
               <div className="selector">
                 <Layers3 size={16} />
                 <select
-                  aria-label="回测批次"
-                  title={run.id}
+                  aria-label="回测方案"
+                  title={label(run)}
                   value={run.id}
                   onChange={(e) => setId(e.target.value)}
                 >
                   {runs!.map((r) => (
                     <option key={r.id} value={r.id}>
-                      {label(r.id)}{" "}
-                      {runs!.filter((x) => label(x.id) === label(r.id)).length > 1
-                        ? dateRange(r.id)
-                        : ""}
+                      {label(r)}
                     </option>
                   ))}
                 </select>
                 <ChevronDown size={16} />
               </div>
               <div className="date">
-                <CalendarDays size={16} />
-                {dateRange(run.id) || "自定义批次"}
+                手续费 {+(run.fee * 100).toFixed(5)}% · T+{run.lag} 建仓
               </div>
             </div>
             <Research run={run} version={version} />
@@ -276,7 +290,7 @@ function App() {
         ) : (
           <p className="notice" role="status">
             {error
-              ? "读取回测失败，请检查 FastAPI 服务和回测文件"
+              ? "读取回测失败，请检查 FastAPI 服务和回测库"
               : runs
                 ? "未找到回测，请先运行 PrismAlpha 回测"
                 : "正在加载因子…"}
