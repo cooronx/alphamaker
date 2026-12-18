@@ -61,7 +61,7 @@ def detail(run: int, factor: str, horizon: int):
             SELECT quantile, mean_return, total_return, annualized_return, max_drawdown, sharpe,
                    pow(1 + relative_return, 252.0 / trading_days) - 1,
                    pow(1 + benchmark_return, 252.0 / trading_days) - 1,
-                   total_turnover / trading_days
+                   total_turnover / trading_days, trading_days
             FROM portfolio_summary WHERE profile_id=? AND factor_id=? AND horizon=? ORDER BY quantile
         """, key).fetchall()
         daily = db.execute("""
@@ -69,14 +69,29 @@ def detail(run: int, factor: str, horizon: int):
             WHERE profile_id=? AND factor_id=? AND horizon=? ORDER BY dt
         """, key).fetchall()
 
+        curves = {benchmark: [r[4] for r in daily]}
+        if daily and db.execute("SELECT count(*) FROM duckdb_tables() WHERE table_name='benchmark_daily'").fetchone()[0]:
+            rows = db.execute("""
+                SELECT b.benchmark, list(b.nav ORDER BY b.dt)
+                FROM benchmark_daily b JOIN factor_daily f USING (profile_id, dt)
+                WHERE profile_id=? AND f.factor_id=? AND f.horizon=? AND b.first_dt=?
+                GROUP BY b.benchmark HAVING count(*)=?
+            """, [*key, daily[0][0], len(daily)]).fetchall()
+            curves.update(rows)
+
     performance, returns, groups = {}, {}, {}
-    for q, mean, total, annual, drawdown, sharpe, relative, base, turnover in summaries:
+    benchmarks = {code: dict(nav=nav, excess={}) for code, nav in curves.items()}
+    for q, mean, total, annual, drawdown, sharpe, relative, base, turnover, days in summaries:
         name = f"Q{q}"
         returns[name] = mean
         if q in (1, 10):
             performance[name] = dict(total_return=total, annualized_return=annual, max_drawdown=drawdown,
                                      sharpe=sharpe, relative_return_annualized=relative,
                                      benchmark_return_annualized=base, daily_turnover=turnover)
+            for code, series in benchmarks.items():
+                end = series["nav"][-1]
+                series["annual"] = end ** (252 / days) - 1
+                series["excess"][name] = ((1 + total) / end) ** (252 / days) - 1 if total is not None else None
         peak = 1.0
         series = []
         for dt, _, nav, trades, _ in daily:
@@ -85,7 +100,7 @@ def detail(run: int, factor: str, horizon: int):
             series.append([dt, value, value / peak - 1, trades[q-1]])
         groups[name] = series
     return dict(ic=[[r[0], r[1]] for r in daily], groups=groups, returns=returns,
-                performance=performance, benchmark=benchmark, index=[[r[0], r[4]] for r in daily])
+                performance=performance, benchmarks=benchmarks, benchmark=benchmark, index=[[r[0], r[4]] for r in daily])
 
 
 dist = ROOT / "dashboard/frontend/dist"

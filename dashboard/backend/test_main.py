@@ -26,12 +26,22 @@ class DashboardTest(TestCase):
                            0.3, NULL, 12.6, 126 FROM factor_summary;
                     INSERT INTO factor_daily
                     SELECT profile_id, factor_id, horizon, start_date+i::INT, NULL,
-                           list_resize([1.00],10,profile_id - i/4), range(10), 1
+                           list_resize([1.00],10,profile_id - i/4), range(10), 1+i/10
                     FROM factor_summary CROSS JOIN range(2) t(i);
+                    INSERT INTO benchmark_daily VALUES
+                    (1,'2025-01-01','other','2025-01-01',1),
+                    (1,'2025-01-01','other','2025-01-02',0.9),
+                    (1,'2025-01-01','partial','2025-01-01',1);
                 """)
             self.assertEqual(len(main.runs()), 2)
             data = main.detail(1, "alpha101.alpha003", 5)
             self.assertEqual(data["groups"]["Q10"][-1][1:], [0.75, -0.25, 9])
+            curves = data["benchmarks"]
+            self.assertEqual(set(curves), {"index", "other"})
+            self.assertEqual(curves["other"]["nav"], [1, 0.9])
+            self.assertAlmostEqual(curves["other"]["annual"], -0.19)
+            self.assertAlmostEqual(curves["other"]["excess"]["Q10"], 0.21)
+            self.assertEqual(set(main.detail(2, "alpha101.alpha003", 5)["benchmarks"]), {"index"})
             result = data["performance"]["Q10"]
             self.assertAlmostEqual(result["relative_return_annualized"], -0.19)
             self.assertAlmostEqual(result["benchmark_return_annualized"], 0.21)
