@@ -25,7 +25,7 @@ class DashboardTest(TestCase):
 
     def test_single_and_batch(self):
         with TemporaryDirectory() as tmp, patch.object(main, "DATA", Path(tmp)):
-            for path in ["alpha003_2025", "batch/alpha003"]:
+            for path in ["alpha101.alpha003_2025", "batch/alpha101.alpha003"]:
                 folder = Path(tmp, path)
                 folder.mkdir(parents=True)
                 (folder / "summary.csv").write_text(
@@ -38,8 +38,8 @@ class DashboardTest(TestCase):
             self.assertEqual(len(main.runs()), 2)
             for run in main.runs():
                 self.assertIsNone(run["factors"][0]["icir"])
-                data = main.detail(run["id"], "alpha003", 5)
+                data = main.detail(run["id"], "alpha101.alpha003", 5)
                 self.assertEqual(data["ic"], [["a", 0.1], ["b", None]])
                 self.assertEqual(data["groups"]["Q1"], [["a", 1, 0, 0]])
             with self.assertRaises(HTTPException):
-                main.detail("../other", "alpha003", 5)
+                main.detail("../other", "alpha101.alpha003", 5)

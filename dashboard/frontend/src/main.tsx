@@ -48,7 +48,7 @@ function useApi<T>(url: string, version: number): { value?: T; error?: string } 
 function label(id: string) {
   return id
     .replace(/_(\d{8})_(\d{8})/, "")
-    .replace("alpha101", "Alpha101")
+    .replace(/^alpha101(?=_|$)/, "Alpha101")
     .replace("_industry_l2_neutral", " · 二级行业中性化")
     .replace("_industry_l1_neutral", " · 一级行业中性化")
     .replace("_joint_neutral", " · 联合中性化")
@@ -94,7 +94,7 @@ function Ranking({
         <Input
           type="search"
           aria-label="搜索因子"
-          placeholder="搜索因子名称"
+          placeholder="搜索因子组或名称"
           value={query}
           onChange={(e) => setQuery(e.target.value)}
         />
@@ -125,9 +125,16 @@ function Ranking({
             aria-pressed={active === r.factor}
             onClick={() => select(r.factor)}
           >
-            <span>
-              <small>{r.rank}</small>
-              {r.factor}
+            <span className="flex items-center" title={r.factor}>
+              <small className="shrink-0">{r.rank}</small>
+              <span className="truncate">
+                {r.factor.slice(r.factor.indexOf(".") + 1)}
+                {r.factor.includes(".") && (
+                  <span className="block truncate text-xs font-normal text-slate-500">
+                    {r.factor.split(".")[0]}
+                  </span>
+                )}
+              </span>
             </span>
             <span className={(r.ic ?? 0) < 0 ? "negative" : "positive"}>{fmt(r.ic, true)}</span>
             <span>{fmt(r.icir)}</span>
@@ -156,7 +163,7 @@ function Research({ run, version }: { run: Run; version: number }) {
       <main>
         <section className="card summary">
           <div className="row">
-            <h1>{row.factor}</h1>
+            <h1 className="truncate" title={row.factor}>{row.factor}</h1>
             <span className="tag">单因子</span>
             <small className="ml-auto">持有周期</small>
             <div className="tabs">
