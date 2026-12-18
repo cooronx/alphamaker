@@ -7,11 +7,11 @@ use duckdb::{AccessMode, Config, Connection, Row};
 
 use crate::{
     data::LoadedData,
+    data::loader::DataRequest,
     domain::{
         AdjustmentEvent, DailyQuote, IndustryMembership, IndustryScheme, InstrumentType, MarketCap,
         SecurityId, StEvent, TradingCalendar, TradingLimits,
     },
-    research::ResearchConfig,
 };
 
 fn stock(row: &Row<'_>) -> Result<SecurityId> {
@@ -20,7 +20,7 @@ fn stock(row: &Row<'_>) -> Result<SecurityId> {
 
 pub fn load(
     source: &QdataConfig,
-    config: &ResearchConfig,
+    config: &DataRequest<'_>,
     needs_cap: bool,
     needs_industry: bool,
 ) -> Result<LoadedData> {
@@ -28,8 +28,8 @@ pub fn load(
         &source.path,
         Config::default().access_mode(AccessMode::ReadOnly)?,
     )?;
-    let start = config.warmup_start();
-    let end = config.label_data_end();
+    let start = config.start;
+    let end = config.end;
     let days = |market: &str| -> Result<Vec<NaiveDate>> {
         let mut stmt = db.prepare(
             "SELECT calendar_date FROM trade_calendar
@@ -90,9 +90,9 @@ pub fn load(
     let mut rows = stmt.query(duckdb::params![
         start,
         end,
-        config.benchmark,
-        config.start,
-        config.end
+        config.benchmark.map(|b| b.0),
+        config.benchmark.map(|b| b.1),
+        config.benchmark.map(|b| b.2)
     ])?;
     while let Some(r) = rows.next()? {
         let is_stock = r.get::<_, String>(12)? == "stock";
@@ -116,7 +116,7 @@ pub fn load(
             }
             id
         } else {
-            SecurityId::parse_with_type(&config.benchmark, InstrumentType::Index)?
+            SecurityId::parse_with_type(&r.get::<_, String>(0)?, InstrumentType::Index)?
         };
         let bar = DailyQuote {
             security,
@@ -143,9 +143,8 @@ pub fn load(
         }
     }
     ensure!(
-        !quotes.is_empty() && !benchmark.is_empty(),
-        "missing qdata stocks or benchmark {}",
-        config.benchmark
+        !quotes.is_empty() && (config.benchmark.is_none() || !benchmark.is_empty()),
+        "missing qdata stocks or requested benchmark"
     );
     let mut adjustments = Vec::new();
     let (table, column) = match source.adjustment {
@@ -298,6 +297,20 @@ mod tests {
     use super::*;
     use crate::{data::panel, sources::DatabaseConfig};
 
+    use crate::research::ResearchConfig;
+    fn request(config: &ResearchConfig) -> DataRequest<'_> {
+        DataRequest {
+            start: config.warmup_start(),
+            end: config.label_data_end(),
+            universe: &config.universe,
+            benchmark: Some((&config.benchmark, config.start, config.end)),
+            columns: &[
+                crate::data::schema::PanelColumn::MarketCap,
+                crate::data::schema::PanelColumn::IndustryL2,
+            ],
+        }
+    }
+
     #[tokio::test(flavor = "multi_thread")]
     async fn standalone_qdata_respects_intervals_and_execution_limits() -> Result<()> {
         let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
@@ -325,10 +338,8 @@ mod tests {
         INSERT INTO daily_market_cap VALUES ('stock:000001.XSHE','2025-01-02',100,'test',now());")?;
         drop(db);
         let data = crate::data::load(
-            &ResearchConfig::load(&path)?,
+            &request(&ResearchConfig::load(&path)?),
             &DatabaseConfig::load(&path)?,
-            &[],
-            None,
         )
         .await?;
         assert_eq!(data.benchmark.len(), 2);
@@ -357,7 +368,7 @@ mod tests {
         let mut policy = ResearchConfig::load(&path)?;
         policy.universe.exclude_delisting = true;
         let src = raw.duckdb_qdata.as_ref().unwrap();
-        assert!(load(src, &policy, false, false).is_err());
+        assert!(load(src, &request(&policy), false, false).is_err());
         let db = Connection::open(dir.join("test.duckdb"))?;
         db.execute_batch("UPDATE security_status SET is_delisting=false;
             INSERT INTO security_status(security_id,effective_date,valid_to,name,is_delisting,source)
@@ -368,7 +379,7 @@ mod tests {
         {
             policy.universe.exclude_st = exclude_st;
             policy.universe.exclude_delisting = exclude_delisting;
-            let history = load(src, &policy, false, false)?.st_events;
+            let history = load(src, &request(&policy), false, false)?.st_events;
             let filtered = panel::apply_risk_mask(panel.clone(), &history, &policy.universe)?;
             let open = filtered.column("open")?.f64()?;
             assert_eq!(open.get(0).is_none(), exclude_st);
@@ -391,10 +402,15 @@ mod tests {
             ('stock:000001.XSHE','2025-01-03',2.4,'ftshare',now());",
         )?;
         drop(db);
-        let original = load(raw.duckdb_qdata.as_ref().unwrap(), &config, false, false)?;
+        let original = load(
+            raw.duckdb_qdata.as_ref().unwrap(),
+            &request(&config),
+            false,
+            false,
+        )?;
         assert_eq!(original.adjustments[1].cumulative_factor, 2.4);
         let source = reference.duckdb_qdata.as_ref().unwrap();
-        let err = load(source, &config, false, false).err().unwrap();
+        let err = load(source, &request(&config), false, false).err().unwrap();
         assert!(
             err.to_string()
                 .contains("missing qdata reference_factor for 000001.XSHE on 2025-01-03")
@@ -402,7 +418,7 @@ mod tests {
         let db = Connection::open(dir.join("test.duckdb"))?;
         db.execute_batch("UPDATE daily_bar SET pre_close=8 WHERE trade_date='2025-01-03'")?;
         drop(db);
-        let rebuilt = load(source, &config, false, false)?;
+        let rebuilt = load(source, &request(&config), false, false)?;
         assert_eq!(rebuilt.adjustments[1].cumulative_factor, 2.0 * 11.0 / 8.0);
         let db = Connection::open(dir.join("test.duckdb"))?;
         db.execute_batch("UPDATE security SET symbol='302123.XSHE',code='302123' WHERE instrument_type='stock';
@@ -410,7 +426,7 @@ mod tests {
             ('stock:000001.XSHE','stock','000001.XSHE','2000-01-01','2025-01-03','ftshare_timeline'),
             ('stock:000001.XSHE','stock','302123.XSHE','2025-01-03',NULL,'ftshare_timeline');")?;
         drop(db);
-        let switched = load(src, &config, true, true)?;
+        let switched = load(src, &request(&config), true, true)?;
         assert_eq!(switched.quotes[0].security, switched.quotes[1].security);
         let (frame, stats) = panel::build(
             switched.calendar.as_slice(),
@@ -425,7 +441,7 @@ mod tests {
         assert_eq!(frame.column("can_sell")?.bool()?.get(1), Some(true));
         assert_eq!(frame.column("adjusted_close")?.f64()?.get(1), Some(13.2));
         policy.universe.prefixes.push("302".into());
-        let both = load(src, &policy, false, false)?;
+        let both = load(src, &request(&policy), false, false)?;
         assert!(both.quotes.iter().all(|q| !q.outside_universe));
         std::fs::remove_dir_all(dir)?;
         Ok(())

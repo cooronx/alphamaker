@@ -61,8 +61,7 @@ struct RunStats {
 
 /// 一批因子共享的输入；构建一次后每个因子只重算因子值与组合。
 struct PreparedPanel {
-    masked: DataFrame,
-    warmup_days: usize,
+    factors: factors::FactorPanel,
     universe: DataFrame,
     forward_returns: DataFrame,
     st_exclusions: DataFrame,
@@ -143,41 +142,7 @@ fn single_spec(config: &ResearchConfig) -> Result<&'static factors::FactorSpec> 
 /// 从数据库加载并完成一次单因子运行；结果留在内存，由调用方决定是否 write。
 pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<RunResult> {
     let spec = single_spec(config)?;
-    let started = Instant::now();
-    eprintln!("[backtest] Loading market data for {}...", spec.name);
-    let loaded = loader::load(config, db, spec.required_columns, Some(spec))
-        .await
-        .context("failed to load research data")?;
-    let source_rows = loaded.quotes.len();
-    eprintln!(
-        "[backtest] Loaded {source_rows} bars in {:.1}s; building panel...",
-        started.elapsed().as_secs_f64()
-    );
-    let started = Instant::now();
-    let (frame, stats) = panel::build(
-        loaded.calendar.as_slice(),
-        loaded.quotes,
-        loaded.adjustments,
-        loaded.market_caps,
-        loaded.industries,
-    )
-    .context("failed to build research panel")?;
-    eprintln!(
-        "[backtest] Built {} panel rows in {:.1}s",
-        frame.height(),
-        started.elapsed().as_secs_f64()
-    );
-    let source = SourceStats {
-        qdata: db.duckdb_qdata.as_ref().map(|q| q.adjustment),
-        source_rows,
-        securities: stats.securities,
-        off_calendar: stats.off_calendar,
-        securities_without_events: stats.securities_without_events,
-    };
-    let prepared = prepare_panel(config, &frame, &loaded.st_events)?;
-    let context = portfolio::prepare_context(config, &frame, &loaded.benchmark)?;
-    run_prepared(config, &frame, spec, &prepared, &source, &context)
-        .with_context(|| format!("failed to run factor {}", spec.name))
+    prepare_batch(config, db).await?.run(spec)
 }
 
 /// 为一批因子加载一次数据，并准备共享面板、股票池和收益标签。
@@ -222,18 +187,30 @@ async fn prepare_batch_with_columns(
 ) -> Result<PreparedBatch> {
     let started = Instant::now();
     eprintln!("[backtest] Loading market data...");
-    let loaded = loader::load(
-        config,
-        db,
-        required_columns,
-        selection
-            .factors
-            .iter()
-            .copied()
-            .max_by_key(|spec| spec.warmup_days),
-    )
-    .await
-    .context("failed to load research data")?;
+    let mut columns = required_columns.to_vec();
+    let controls = neutralization_spec(config)?;
+    columns.extend(controls.industry);
+    if controls.market_cap {
+        columns.push(schema::PanelColumn::MarketCap);
+    }
+    let request = loader::DataRequest {
+        start: config.warmup_start(),
+        end: config.label_data_end(),
+        universe: &config.universe,
+        columns: &columns,
+        benchmark: Some((&config.benchmark, config.start, config.end)),
+    };
+    let loaded = loader::load(&request, db)
+        .await
+        .context("failed to load research data")?;
+    if let Some(spec) = selection.factors.iter().max_by_key(|s| s.warmup_days) {
+        spec.validate_warmup(
+            loaded
+                .calendar
+                .as_slice()
+                .partition_point(|d| *d < config.start),
+        )?;
+    }
     let source_rows = loaded.quotes.len();
     eprintln!(
         "[backtest] Loaded {source_rows} bars in {:.1}s; building panel...",
@@ -293,7 +270,7 @@ pub fn run(
     config.validate()?;
     let spec = single_spec(config)?;
     let prepared = prepare_panel(config, panel, st_events)?;
-    spec.validate_warmup(prepared.warmup_days)?;
+    spec.validate_warmup(prepared.factors.warmup_days)?;
     let context = portfolio::prepare_context(config, panel, benchmark)?;
     run_prepared(config, panel, spec, &prepared, source, &context)
 }
@@ -306,20 +283,14 @@ fn prepare_panel(
 ) -> Result<PreparedPanel> {
     let started = Instant::now();
     eprintln!("[backtest] Sorting panel and applying universe/ST policy...");
-    // Alpha 的滚动算子共享同一次排序，不再在每个因子内部重复排序。
-    let sorted = panel
-        .clone()
-        .lazy()
-        .sort(
-            ["symbol_id", "market", "instrument_type", "date"],
-            Default::default(),
-        )
-        .collect()?;
-    let masked = if config.universe.exclude_st || config.universe.exclude_delisting {
-        panel::apply_risk_mask(sorted, st_events, &config.universe)?
-    } else {
-        panel::mark_unexcluded(sorted)?
-    };
+    let factors = factors::FactorPanel::prepare(
+        panel,
+        st_events,
+        &config.universe,
+        config.start,
+        config.end,
+    )?;
+    let masked = &factors.masked;
     let universe = masked
         .clone()
         .lazy()
@@ -338,7 +309,7 @@ fn prepare_panel(
         PREDICTION_HORIZONS
             .into_iter()
             .map(|horizon| {
-                labels::labels(&masked, horizon, config.label_lag, config.start, config.end)
+                labels::labels(masked, horizon, config.label_lag, config.start, config.end)
                     .map(|frame| frame.lazy())
             })
             .collect::<PolarsResult<Vec<_>>>()?,
@@ -388,7 +359,7 @@ fn prepare_panel(
     let neutralization =
         if config.industry_neutralization.is_some() || config.market_cap_neutralization {
             Some(neutralize::Context::prepare(
-                &masked,
+                masked,
                 neutralization_spec(config)?,
                 config.start,
                 config.end,
@@ -400,19 +371,8 @@ fn prepare_panel(
         "[backtest] Shared panel inputs ready in {:.1}s",
         started.elapsed().as_secs_f64()
     );
-    let warmup_days = masked
-        .clone()
-        .lazy()
-        .filter(col("date").lt(lit(config.start)))
-        .select([col("date").n_unique()])
-        .collect()?
-        .column("date")?
-        .u32()?
-        .get(0)
-        .unwrap_or(0) as usize;
     Ok(PreparedPanel {
-        warmup_days,
-        masked,
+        factors,
         universe,
         forward_returns,
         st_exclusions,
@@ -432,40 +392,8 @@ fn run_prepared(
     portfolio_context: &portfolio::PortfolioContext<'_>,
 ) -> Result<RunResult> {
     config.validate()?;
-    spec.validate_warmup(prepared.warmup_days)?;
-    for &column in spec.required_columns {
-        schema::ensure_column(panel, column).with_context(|| {
-            format!(
-                "factor {} requires panel column {}",
-                spec.name,
-                column.name()
-            )
-        })?;
-    }
     let started = Instant::now();
-    eprintln!("[backtest] Computing {}...", spec.name);
-    // 标签尾部只用于计算未来收益，不参与任何因子滚动或截面计算。
-    let factor_input = prepared
-        .masked
-        .clone()
-        .lazy()
-        .filter(col(schema::PanelColumn::Date.name()).lt_eq(lit(config.end)));
-    let mut factor_frame = (spec.compute_presorted)(factor_input)?
-        .filter(during(
-            schema::PanelColumn::Date.name(),
-            config.start,
-            config.end,
-        ))
-        .select([
-            col(schema::PanelColumn::Date.name()).alias("signal_date"),
-            col(schema::PanelColumn::SymbolId.name()),
-            col(schema::PanelColumn::Market.name()),
-            col(spec.name).alias("value"),
-        ])
-        .collect()?;
-    if let Some(check) = spec.check {
-        check(&factor_frame)?;
-    }
+    let mut factor_frame = prepared.factors.compute(spec)?;
 
     // 入库保留中性化前的原始因子值；只有开启中性化时才多留一份。
     let neutralization_enabled =
@@ -1113,7 +1041,7 @@ mod tests {
             toml::from_str("factor='alpha019'\nstart='2025-09-08'\nend='2025-09-09'")?;
         let frame = sample_panel(3, 270);
         let prepared = prepare_panel(&config, &frame, &[])?;
-        assert_eq!(prepared.warmup_days, 250);
+        assert_eq!(prepared.factors.warmup_days, 250);
         for name in factors::names() {
             let spec = factors::lookup(name).unwrap();
             assert!(spec.validate_warmup(spec.warmup_days).is_ok());
@@ -1121,10 +1049,10 @@ mod tests {
                 assert!(spec.validate_warmup(spec.warmup_days - 1).is_err());
             }
         }
-        factors::ALPHA019.validate_warmup(prepared.warmup_days)?;
+        factors::ALPHA019.validate_warmup(prepared.factors.warmup_days)?;
         config.start -= chrono::Duration::days(1);
         let prepared = prepare_panel(&config, &frame, &[])?;
-        assert_eq!(prepared.warmup_days, 249);
+        assert_eq!(prepared.factors.warmup_days, 249);
         let source = SourceStats {
             qdata: None,
             source_rows: frame.height(),
@@ -1188,9 +1116,33 @@ mod tests {
             .collect();
         let prepared = prepare_panel(&config, &panel, &[])?;
         let context = portfolio::prepare_context(&config, &panel, &benchmark)?;
+        let history = panel
+            .clone()
+            .lazy()
+            .filter(col("date").lt_eq(lit(config.end)))
+            .collect()?;
+        let standalone = factors::FactorPanel::prepare(
+            &history,
+            &[],
+            &config.universe,
+            config.start,
+            config.end,
+        )?;
+        assert!(
+            prepare_panel(&config, &history, &[])
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("incomplete forward calendar")
+        );
         for name in ["alpha001", "alpha003"] {
             let spec = factors::lookup(name).unwrap();
             let result = run_prepared(&config, &panel, spec, &prepared, &source, &context)?;
+            assert!(
+                standalone
+                    .compute(spec)?
+                    .equals_missing(&result.factor_values)
+            );
             assert!(result.audit.contains(&format!("factor={name}")));
             assert_eq!(result.overall.summary.height(), 3);
         }

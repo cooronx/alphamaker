@@ -3,6 +3,8 @@
 //! 因子数量少时用 match 保持接口最小；扩展到插件式注册前先证明有第二个实现。
 
 pub mod alpha101;
+mod compute;
+pub use compute::FactorPanel;
 
 use std::collections::HashSet;
 

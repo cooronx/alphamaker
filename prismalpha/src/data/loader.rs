@@ -1,10 +1,10 @@
 use anyhow::{Context, Result, ensure};
 
+use super::UniversePolicy;
 use crate::domain::{
     AdjustmentEvent, DailyQuote, IndustryMembership, InstrumentType, Market, MarketCap, SecurityId,
     StEvent, TradingCalendar,
 };
-use crate::research::config::ResearchConfig;
 use crate::sources::{
     config::DatabaseConfig,
     cquote::{query_index_daily, query_stock_daily, query_stock_symbols},
@@ -13,6 +13,7 @@ use crate::sources::{
         query_stock_st_history, query_trading_days,
     },
 };
+use chrono::NaiveDate;
 
 use super::schema::PanelColumn;
 
@@ -27,46 +28,32 @@ pub struct LoadedData {
     pub industries: Vec<IndustryMembership>,
 }
 
-/// 通过数据源适配器加载日历、复权事件、ST 历史和日线。
-/// `required_columns` 决定是否加载可选的市值/行业数据。
-pub async fn load(
-    config: &ResearchConfig,
-    db: &DatabaseConfig,
-    required_columns: &[PanelColumn],
-    warmup_factor: Option<&crate::factors::FactorSpec>,
-) -> Result<LoadedData> {
-    config.validate()?;
-    let needs_market_cap =
-        config.market_cap_neutralization || required_columns.contains(&PanelColumn::MarketCap);
-    let needs_industry = config.industry_neutralization.is_some()
-        || required_columns.iter().any(|column| {
-            matches!(
-                column,
-                PanelColumn::IndustryL1 | PanelColumn::IndustryL2 | PanelColumn::IndustryL3
-            )
-        });
-    let validate_warmup = |calendar: &TradingCalendar| -> Result<()> {
-        if let Some(spec) = warmup_factor {
-            spec.validate_warmup(
-                calendar
-                    .as_slice()
-                    .partition_point(|day| *day < config.start),
-            )?;
-        }
-        Ok(())
-    };
+/// 实际取数区间与所需字段。仅组合评估需要信号区间的基准行情。
+pub struct DataRequest<'a> {
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+    pub universe: &'a UniversePolicy,
+    pub benchmark: Option<(&'a str, NaiveDate, NaiveDate)>,
+    pub columns: &'a [PanelColumn],
+}
+
+pub async fn load(config: &DataRequest<'_>, db: &DatabaseConfig) -> Result<LoadedData> {
+    let (start, end) = (config.start, config.end);
+    ensure!(start <= end, "invalid market data range");
+    let needs_market_cap = config.columns.contains(&PanelColumn::MarketCap);
+    let needs_industry = config.columns.iter().any(|column| {
+        matches!(
+            column,
+            PanelColumn::IndustryL1 | PanelColumn::IndustryL2 | PanelColumn::IndustryL3
+        )
+    });
     if let Some(qdata) = &db.duckdb_qdata {
         ensure!(
-            config.industry_neutralization.as_deref() != Some("industry_l3")
-                && !required_columns.contains(&PanelColumn::IndustryL3),
+            !config.columns.contains(&PanelColumn::IndustryL3),
             "qdata only supports industry_l1 and industry_l2"
         );
-        let data = crate::sources::qdata::load(qdata, config, needs_market_cap, needs_industry)?;
-        validate_warmup(&data.calendar)?;
-        return Ok(data);
+        return crate::sources::qdata::load(qdata, config, needs_market_cap, needs_industry);
     }
-    let start = config.warmup_start();
-    let end = config.label_data_end();
     eprintln!("[data] Loading trading calendars...");
     let mut conn = mysql::Conn::new(db.gildata_opts()).context("failed to connect to Gildata")?;
     let shanghai = query_trading_days(&mut conn, Market::Shanghai, start, end)?;
@@ -76,7 +63,7 @@ pub async fn load(
         "Shanghai/Shenzhen calendars disagree or are empty"
     );
     let calendar = TradingCalendar::new(shanghai)?;
-    validate_warmup(&calendar)?;
+
     eprintln!("[data] Loading adjustment events...");
     let adjustments = query_adjusting_factors(&mut conn, end)?;
     eprintln!("[data] Loading ST history...");
@@ -120,22 +107,27 @@ pub async fn load(
             quotes.len()
         );
     }
-    eprintln!("[data] Loading benchmark... ");
-    let mut benchmark_codes = vec![config.benchmark.as_str(), "000905.XSHG", "000852.XSHG"];
-    benchmark_codes.sort_unstable();
-    benchmark_codes.dedup();
-    let benchmark_ids = benchmark_codes
-        .iter()
-        .map(|code| SecurityId::parse_with_type(code, InstrumentType::Index))
-        .collect::<Result<Vec<_>>>()?;
-    let benchmark = query_index_daily(&client, &benchmark_ids, config.start, config.end).await?;
-    for security in &benchmark_ids {
-        ensure!(
-            benchmark.iter().any(|bar| &bar.security == security),
-            "missing benchmark data for {}",
-            security.full_code()
-        );
-    }
+    let benchmark = if let Some((code, from, to)) = config.benchmark {
+        eprintln!("[data] Loading benchmark... ");
+        let mut benchmark_codes = vec![code, "000905.XSHG", "000852.XSHG"];
+        benchmark_codes.sort_unstable();
+        benchmark_codes.dedup();
+        let benchmark_ids = benchmark_codes
+            .iter()
+            .map(|code| SecurityId::parse_with_type(code, InstrumentType::Index))
+            .collect::<Result<Vec<_>>>()?;
+        let benchmark = query_index_daily(&client, &benchmark_ids, from, to).await?;
+        for security in &benchmark_ids {
+            ensure!(
+                benchmark.iter().any(|bar| &bar.security == security),
+                "missing benchmark data for {}",
+                security.full_code()
+            );
+        }
+        benchmark
+    } else {
+        Vec::new()
+    };
     Ok(LoadedData {
         calendar,
         quotes,

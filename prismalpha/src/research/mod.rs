@@ -17,11 +17,4 @@ pub use runner::{
 };
 pub use store::{FactorVersion, StoreStats, store_factor};
 
-use chrono::NaiveDate;
-use polars::prelude::*;
-
-pub(crate) fn during(column: &str, start: NaiveDate, end: NaiveDate) -> Expr {
-    col(column)
-        .gt_eq(lit(start))
-        .and(col(column).lt_eq(lit(end)))
-}
+pub(crate) use crate::data::during;
