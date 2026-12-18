@@ -243,6 +243,9 @@ def load_dataset(directory: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
 
 
 def load_verified_dataset(config: DatasetConfig) -> tuple[pd.DataFrame, dict[str, Any]]:
+    config.validate()
     frame, manifest = load_dataset(config.cache_dir)
+    if manifest["features"] != list(config.factors):
+        raise ValueError("configured factors/order differ from prepared dataset")
     verify_snapshot(config.snapshot_dir, manifest["snapshot_hashes"])
     return frame, manifest

@@ -5,6 +5,7 @@ from dataclasses import replace
 from datetime import timedelta
 import json
 import subprocess
+from unittest import TestCase
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import duckdb
@@ -143,6 +144,13 @@ def check(rust_bin=None):
             assert fold["validation_exit_max"] < fold["prediction_start"]
         prediction = root / "latest.csv"
         assert predict(config, prediction) == 12
+        mismatched = replace(config, dataset=replace(config.dataset, factors=("alpha002", "alpha001")),
+                             training=replace(config.training, output_dir=root / "wrong_run"))
+        with TestCase().assertRaisesRegex(ValueError, "configured factors/order"):
+            train(mismatched)
+        with TestCase().assertRaisesRegex(ValueError, "configured factors/order"):
+            predict(replace(mismatched, training=config.training), root / "wrong.csv")
+        assert not mismatched.training.output_dir.exists() and not (root / "wrong.csv").exists()
         # 新快照与同名、同 ID 因子允许使用原模型，但三个版本字段必须全部一致。
         alternate = replace(config, dataset=replace(config.dataset, cache_dir=root / "new_cache"))
         prepare(alternate, client=source)

@@ -313,7 +313,6 @@ def _build_run_manifest(
 
 def train(config: MakerConfig) -> dict[str, Any]:
     """滚动训练并写出模型、分数、指标和完整 manifest。"""
-    config.dataset.validate()
     options = config.training
     options.validate()
     output = options.output_dir
@@ -322,8 +321,6 @@ def train(config: MakerConfig) -> dict[str, Any]:
 
     frame, manifest = load_verified_dataset(config.dataset)
     features = manifest["features"]
-    if features != list(config.dataset.factors):
-        raise ValueError("configured factors/order differ from prepared dataset")
 
     start = pd.Timestamp(options.test_start)
     end = pd.Timestamp(options.test_end)
@@ -362,7 +359,6 @@ def train(config: MakerConfig) -> dict[str, Any]:
 
 def predict(config: MakerConfig, output: str | Path, date=None) -> int:
     """用指定日期之前最近一折模型给缓存中的股票打分。"""
-    config.dataset.validate()
     run_dir = config.training.output_dir
     run = read_manifest(run_dir)
     frame, dataset = load_verified_dataset(config.dataset)
