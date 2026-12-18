@@ -10,7 +10,7 @@ fn incremental_compute_and_stored_backtest_match_direct_run() -> Result<()> {
         r#"
 start="2025-01-12"
 end="2025-01-20"
-factor="alpha033"
+factor="alpha101.alpha033"
 [universe]
 exclude_st=false
 exclude_delisting=false
@@ -47,8 +47,18 @@ path="factor.duckdb"
         Ok(())
     };
     // 因子生产阶段没有基准，也没有信号截止日之后的日历。
-    let short = run(&["compute", "--factor", "alpha033,alpha019", "--save"]).unwrap_err();
-    assert!(short.to_string().contains("alpha019 requires 250 warmup"));
+    let short = run(&[
+        "compute",
+        "--factor",
+        "alpha101.alpha033,alpha101.alpha019",
+        "--save",
+    ])
+    .unwrap_err();
+    assert!(
+        short
+            .to_string()
+            .contains("alpha101.alpha019 requires 250 warmup")
+    );
     assert!(!root.join("factor.duckdb").exists());
     run(&["compute", "--end", "2025-01-15", "--save"])?;
     run(&[
@@ -59,7 +69,7 @@ path="factor.duckdb"
         "--output-dir",
         "signals",
     ])?;
-    assert!(root.join("signals/alpha033.parquet").exists());
+    assert!(root.join("signals/alpha101.alpha033.parquet").exists());
     let db = duckdb::Connection::open(root.join("market.duckdb"))?;
     db.execute_batch("
         INSERT INTO security(security_id,symbol,code,market,instrument_type,source)

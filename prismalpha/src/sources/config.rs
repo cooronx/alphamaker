@@ -245,7 +245,8 @@ pass = 'private'
         assert_eq!(config.ckdb_cquote.http_port, 8123);
         assert!(config.factor_connection().is_err());
         let research: crate::research::ResearchConfig =
-            toml::from_str("factor='alpha003'\nstart='2025-01-01'\nend='2025-01-31'").unwrap();
+            toml::from_str("factor='alpha101.alpha003'\nstart='2025-01-01'\nend='2025-01-31'")
+                .unwrap();
         let first = crate::research::FactorVersion::from_config(&research, &config).unwrap();
         assert_eq!(first.code_version.len(), 64);
         assert_eq!(first.formula_version.len(), 64);

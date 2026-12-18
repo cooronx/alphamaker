@@ -23,11 +23,13 @@ path = "../.data/qdata/qdata.duckdb"
 path = "../.data/prismalpha/factordb.duckdb"
 ```
 
+因子名统一使用 `group.name`，例如 `alpha101.alpha001`。组名和因子名只能包含小写字母、数字和下划线。使用 `--group alpha101` 选择整组，配置文件中的 `factor` 和 `factors` 也使用全名。
+
 计算并保存因子，再用已保存的因子回测。
 
 ```sh
-./target/release/prismalpha compute --factor alpha001 --save
-./target/release/prismalpha backtest --factor alpha001 --from-store
+./target/release/prismalpha compute --factor alpha101.alpha001 --save
+./target/release/prismalpha backtest --factor alpha101.alpha001 --from-store
 ```
 
 回测结果默认保存在 `../.data/prismalpha/backtests/`。详见[因子指标](docs/factor_metrics.md)和[组合回测](docs/portfolio.md)。

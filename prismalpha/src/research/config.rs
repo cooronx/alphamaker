@@ -261,7 +261,7 @@ mod tests {
     fn toml_defaults_and_overrides() -> Result<()> {
         let config = ResearchConfig::parse(
             r#"
-factor = "alpha003"
+factor = "alpha101.alpha003"
 start = "2010-01-01"
 end = "2019-04-30"
 yearly = true
@@ -289,10 +289,10 @@ exclude_st = false
         assert!(config.yearly);
         assert!(config.write_trades);
         let selection = config.resolve_selection()?;
-        assert_eq!(selection.factor_names(), ["alpha003"]);
+        assert_eq!(selection.factor_names(), ["alpha101.alpha003"]);
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),
-            "../.data/prismalpha/backtests/alpha003_20100101_20190430_industry_l2_neutral"
+            "../.data/prismalpha/backtests/alpha101.alpha003_20100101_20190430_industry_l2_neutral"
         );
         config.validate()?;
         Ok(())
@@ -302,7 +302,7 @@ exclude_st = false
     fn market_cap_neutralization_parses_and_names_output() -> Result<()> {
         let config = ResearchConfig::parse(
             r#"
-factor = "alpha003"
+factor = "alpha101.alpha003"
 start = "2025-01-01"
 end = "2025-12-31"
 market_cap_neutralization = true
@@ -312,12 +312,12 @@ market_cap_neutralization = true
         let selection = config.resolve_selection()?;
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),
-            "../.data/prismalpha/backtests/alpha003_20250101_20251231_market_cap_neutral"
+            "../.data/prismalpha/backtests/alpha101.alpha003_20250101_20251231_market_cap_neutral"
         );
 
         let config = ResearchConfig::parse(
             r#"
-factor = "alpha003"
+factor = "alpha101.alpha003"
 start = "2025-01-01"
 end = "2025-12-31"
 industry_neutralization = "industry_l2"
@@ -328,7 +328,7 @@ market_cap_neutralization = true
         let selection = config.resolve_selection()?;
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),
-            "../.data/prismalpha/backtests/alpha003_20250101_20251231_industry_l2_market_cap_neutral"
+            "../.data/prismalpha/backtests/alpha101.alpha003_20250101_20251231_industry_l2_market_cap_neutral"
         );
         Ok(())
     }
@@ -344,7 +344,7 @@ end = "2025-12-31"
         )?;
         let selection = group.resolve_selection()?;
         assert_eq!(selection.group.as_deref(), Some("alpha101"));
-        assert_eq!(selection.factor_names(), crate::factors::names().to_vec());
+        assert_eq!(selection.factor_names(), crate::factors::names());
         assert_eq!(
             group.output_dir(&selection).to_string_lossy(),
             "../.data/prismalpha/backtests/alpha101_20250101_20251231"
@@ -353,18 +353,24 @@ end = "2025-12-31"
         let explicit = ResearchConfig::parse(
             r#"
 factor_group = "alpha101"
-factors = ["alpha003", "alpha005"]
+factors = ["alpha101.alpha003", "alpha101.alpha005"]
 start = "2025-01-01"
 end = "2025-12-31"
 "#,
         )?;
         let selection = explicit.resolve_selection()?;
         assert!(selection.group.is_none());
-        assert_eq!(selection.label, "custom_alpha003_alpha005");
-        assert_eq!(selection.factor_names(), ["alpha003", "alpha005"]);
+        assert_eq!(
+            selection.label,
+            "custom_alpha101.alpha003_alpha101.alpha005"
+        );
+        assert_eq!(
+            selection.factor_names(),
+            ["alpha101.alpha003", "alpha101.alpha005"]
+        );
         assert_eq!(
             explicit.output_dir(&selection).to_string_lossy(),
-            "../.data/prismalpha/backtests/custom_alpha003_alpha005_20250101_20251231"
+            "../.data/prismalpha/backtests/custom_alpha101.alpha003_alpha101.alpha005_20250101_20251231"
         );
         explicit.validate()?;
         Ok(())
@@ -374,7 +380,7 @@ end = "2025-12-31"
     fn minimal_config_uses_defaults() -> Result<()> {
         let config = ResearchConfig::parse(
             r#"
-factor = "alpha001"
+factor = "alpha101.alpha001"
 start = "2025-01-01"
 end = "2025-12-31"
 "#,
@@ -398,7 +404,7 @@ end = "2025-12-31"
         let selection = config.resolve_selection()?;
         assert_eq!(
             config.output_dir(&selection).to_string_lossy(),
-            "../.data/prismalpha/backtests/alpha001_20250101_20251231"
+            "../.data/prismalpha/backtests/alpha101.alpha001_20250101_20251231"
         );
         config.validate()?;
         Ok(())
@@ -407,7 +413,7 @@ end = "2025-12-31"
     #[test]
     fn invalid_industry_neutralization_is_rejected() -> Result<()> {
         let config = ResearchConfig::parse(
-            "factor='alpha001'\nstart='2025-01-01'\nend='2025-01-31'\nindustry_neutralization='industry_l4'",
+            "factor='alpha101.alpha001'\nstart='2025-01-01'\nend='2025-01-31'\nindustry_neutralization='industry_l4'",
         )?;
         assert!(
             config
@@ -425,7 +431,7 @@ end = "2025-12-31"
             ResearchConfig::parse("start = \"2025-01-01\"\nend = \"2025-12-31\"\n").unwrap();
         assert_eq!(
             no_selector.resolve_selection().unwrap().factor_names(),
-            crate::factors::names().to_vec()
+            crate::factors::names()
         );
         assert!(no_selector.validate().is_ok());
 
@@ -441,7 +447,7 @@ end = "2025-12-31"
         assert!(unknown_group.resolve_selection().is_err());
 
         let mut config = ResearchConfig::parse(
-            "factor = \"alpha003\"\nstart = \"2019-04-30\"\nend = \"2010-01-01\"\n",
+            "factor = \"alpha101.alpha003\"\nstart = \"2019-04-30\"\nend = \"2010-01-01\"\n",
         )
         .unwrap();
         assert!(config.validate().is_err());
@@ -457,8 +463,8 @@ end = "2025-12-31"
         );
         assert!(config.validate().is_ok());
 
-        config.factor = Some("alpha001".into());
-        config.factors = vec!["alpha003".into()];
+        config.factor = Some("alpha101.alpha001".into());
+        config.factors = vec!["alpha101.alpha003".into()];
         assert!(config.validate().is_err());
         assert!(config.resolve_selection().is_err());
 
@@ -489,8 +495,8 @@ end = "2025-12-31"
     #[test]
     fn unified_config_parse_errors_do_not_disclose_passwords() {
         for text in [
-            "factor='alpha003'\nstart='2024-01-01'\nend='2024-12-31'\n[db_gildata]\npass='private-secret",
-            "factor='alpha003'\nstart='2024-01-01'\nend='2024-12-31'\nfee_rate='private-secret'",
+            "factor='alpha101.alpha003'\nstart='2024-01-01'\nend='2024-12-31'\n[db_gildata]\npass='private-secret",
+            "factor='alpha101.alpha003'\nstart='2024-01-01'\nend='2024-12-31'\nfee_rate='private-secret'",
         ] {
             let error = ResearchConfig::parse(text).unwrap_err();
             for rendered in [

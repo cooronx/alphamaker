@@ -70,7 +70,7 @@ fn prepare(data: LazyFrame, columns: &[&str]) -> LazyFrame {
 /// 只保留标识列和因子列，保持所有因子输出结构一致。
 fn finish(data: LazyFrame, expression: Expr, name: &'static str) -> LazyFrame {
     let mut selection = identity();
-    selection.push(expression.alias(name));
+    selection.push(expression.alias(format!("alpha101.{name}")));
     data.select(selection)
 }
 

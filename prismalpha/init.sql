@@ -2,7 +2,7 @@
 CREATE TABLE IF NOT EXISTS factor_meta
 (
     factor_id   UUID DEFAULT uuid() PRIMARY KEY,
-    factor_name VARCHAR NOT NULL UNIQUE,
+    factor_name VARCHAR NOT NULL UNIQUE CHECK (regexp_full_match(factor_name, '[a-z0-9_]+[.][a-z0-9_]+')),
     start_date  DATE NOT NULL,
     end_date    DATE NOT NULL,
     updated_at  TIMESTAMP DEFAULT current_timestamp NOT NULL

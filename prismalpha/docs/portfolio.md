@@ -9,7 +9,7 @@ cargo run --release -- backtest
 也可以用 `--config /path/to/config.toml` 指定另一份完整配置。回测字段放在文件顶层，即第一个 `[db_gildata]` / `[ckdb_cquote]` 表之前：
 
 ```toml
-factor = "alpha003"
+factor = "alpha101.alpha003"
 start = "2024-01-01"
 end = "2024-12-31"
 benchmark = "000300.XSHG"
@@ -27,8 +27,8 @@ market_cap_neutralization = true
 本地配置已设置 `fee_rate = 0.0001`，表示买卖各收万分之一；省略该字段时手续费默认为零，卖出印花税仍收取。所有回测日期统一按卖出成交金额另收万分之五（`0.0005`）印花税，不按历史日期切换，也无需新增 TOML 配置。当前配置下买入总费率为 `0.0001`，卖出为 `0.0006`。基准默认沪深 300 价格指数。命令行参数仍可覆盖文件中的回测参数，例如：
 
 ```sh
-cargo run --release -- backtest --factor alpha001 --fee-rate 0.0001 \
-  --output-dir ../.data/prismalpha/backtests/alpha001_2024
+cargo run --release -- backtest --factor alpha101.alpha001 --fee-rate 0.0001 \
+  --output-dir ../.data/prismalpha/backtests/alpha101.alpha001_2024
 ```
 
 逐笔调仓明细默认不收集、不写盘。需要时用 `--write-trades true` 或 TOML 中
@@ -71,7 +71,7 @@ path = "../.data/prismalpha/factordb.duckdb"
 factor_group = "alpha101"
 
 # 可选：显式列出因子；非空时覆盖 factor_group 的默认全选
-factors = ["alpha003", "alpha005"]
+factors = ["alpha101.alpha003", "alpha101.alpha005"]
 
 start = "2022-01-01"
 end = "2026-09-26"
@@ -82,7 +82,7 @@ end = "2026-09-26"
 - 不写 `factor_group`、也不写 `factors`：运行全部已注册因子。
 - 只写 `factor_group`：运行该组全部因子。
 - 写 `factors`：只运行列出的因子，`factor_group` 只作为默认集合，不限制列表成员。
-- 旧字段 `factor = "alpha003"` 仍可用，等价于单元素 `factors`；不能与 `factors` 同时出现。
+- 旧字段 `factor = "alpha101.alpha003"` 仍可用，等价于单元素 `factors`；不能与 `factors` 同时出现。
 
 命令行可覆盖配置：
 
@@ -92,12 +92,12 @@ cargo run --release -- backtest --group alpha101
 
 # 只运行组内两个因子；--factor 可重复，也可用逗号分隔
 cargo run --release -- backtest --group alpha101 \
-  --factor alpha003 --factor alpha005
-cargo run --release -- backtest --factor alpha003,alpha005
+  --factor alpha101.alpha003 --factor alpha101.alpha005
+cargo run --release -- backtest --factor alpha101.alpha003,alpha101.alpha005
 ```
 
 显式指定单个因子时，输出目录仍与旧版一致，例如
-`../.data/prismalpha/backtests/alpha003_20240101_20241231/`，原有画图命令可直接使用。组或
+`../.data/prismalpha/backtests/alpha101.alpha003_20240101_20241231/`，原有画图命令可直接使用。组或
 多因子运行把 `output_dir` 当作父目录，每个因子写入独立子目录：
 
 ```text
@@ -105,12 +105,12 @@ cargo run --release -- backtest --factor alpha003,alpha005
   batch_summary.csv
   batch_audit.txt
   batch_failures.csv        # 仅在有因子失败时生成
-  alpha001/
+  alpha101.alpha001/
     summary.csv
     ic.csv
     quantile_returns.csv
     ...
-  alpha003/
+  alpha101.alpha003/
     ...
 ```
 
@@ -168,7 +168,7 @@ python3 -m pip install numpy matplotlib
 对现有回测结果生成图片：
 
 ```sh
-python3 scripts/plot_backtest.py ../.data/prismalpha/backtests/alpha003_20100101_20190430
+python3 scripts/plot_backtest.py ../.data/prismalpha/backtests/alpha101.alpha003_20100101_20190430
 ```
 
 默认写入输入目录的 `plots/h1/`、`plots/h5/`、`plots/h10/`，每个周期各生成下面 7 类图片，共 21 张 **PNG**，默认 200 DPI。重复执行会覆盖同名图片，CSV 保持不变。图内标题、图例、坐标轴与说明均使用中文，基准显示中文名称：沪深300、中证500、中证1000。新回测默认额外加载中证500（`000905.XSHG`）、中证1000（`000852.XSHG`），与配置的主基准一起写入 `benchmark_daily.csv`；汇总指标仍以配置的主基准计算。旧 CSV 仅有一个基准时仍可绘图，补齐两条指数需重新运行回测。脚本自动选择已安装的中文字体（如思源黑体、微软雅黑、苹方或 Droid Sans Fallback）；未找到字体时会提示安装，避免生成乱码。
@@ -190,8 +190,8 @@ python3 scripts/plot_backtest.py ../.data/prismalpha/backtests/alpha003_20100101
 只画五日周期、使用对数净值坐标，或指定输出目录：
 
 ```sh
-python3 scripts/plot_backtest.py ../.data/prismalpha/backtests/alpha003_20100101_20190430 \
-  --horizon 5 --log-nav --output-dir ../.data/prismalpha/plots/alpha003 --dpi 200
+python3 scripts/plot_backtest.py ../.data/prismalpha/backtests/alpha101.alpha003_20100101_20190430 \
+  --horizon 5 --log-nav --output-dir ../.data/prismalpha/plots/alpha101.alpha003 --dpi 200
 ```
 
 运行轻量计算检查（跨年复利、缺失值、滚动窗口和 CSV 读取）：
@@ -224,8 +224,8 @@ cargo test --release sources::gildata::risk::tests --lib -- --ignored --nocaptur
 
 `warmup_months` 默认仍为 2，但运行前会按实际交易日历检查所选因子的窗口需求。
 不足时直接报错并提示调大配置，在数据库行情批量加载前停止；批量运行按最长需求检查。
-例如 `alpha019`、`alpha039` 需要信号日前 250 个交易日，`alpha024` 需要 199 个，
-`alpha032` 需要 234 个，`alpha048` 需要 251 个。需求包含嵌套窗口、滞后及首日收益为空的影响。
+例如 `alpha101.alpha019`、`alpha101.alpha039` 需要信号日前 250 个交易日，`alpha101.alpha024` 需要 199 个，
+`alpha101.alpha032` 需要 234 个，`alpha101.alpha048` 需要 251 个。需求包含嵌套窗口、滞后及首日收益为空的影响。
 新股和停牌造成的个股历史不足仍保留为空值；预热检查只保证市场日历长度，不填补缺失行情。
 
 ### 因子计算版本

@@ -372,23 +372,23 @@ mod tests {
         for i in [0, 2] {
             store_factor(
                 &mut db,
-                "test",
+                "custom.test",
                 &values.slice(i as i64, 1),
                 days[i],
                 days[i],
                 &version(),
             )?;
         }
-        assert!(read_factor(&db, "test", start, end, "policy=1", &days).is_err());
+        assert!(read_factor(&db, "custom.test", start, end, "policy=1", &days).is_err());
         store_factor(
             &mut db,
-            "test",
+            "custom.test",
             &values.slice(1, 1),
             middle,
             middle,
             &version(),
         )?;
-        let (raw, v) = read_factor(&db, "test", start, end, "policy=1", &days)?;
+        let (raw, v) = read_factor(&db, "custom.test", start, end, "policy=1", &days)?;
         assert_eq!(v, version());
         assert_eq!(raw.height(), 2);
         assert_eq!(
@@ -396,14 +396,14 @@ mod tests {
             2.
         );
         assert_eq!(
-            read_factor(&db, "test", middle, middle, "policy=1", &[middle])?
+            read_factor(&db, "custom.test", middle, middle, "policy=1", &[middle])?
                 .0
                 .height(),
             0
         );
-        assert!(read_factor(&db, "test", start, end, "policy=2", &days).is_err());
+        assert!(read_factor(&db, "custom.test", start, end, "policy=2", &days).is_err());
         db.execute("DELETE FROM factor_data WHERE dt=?", params![end])?;
-        assert!(read_factor(&db, "test", start, end, "policy=1", &days).is_err());
+        assert!(read_factor(&db, "custom.test", start, end, "policy=1", &days).is_err());
         Ok(())
     }
 
@@ -419,7 +419,14 @@ mod tests {
             &[Some(1.0), Some(2.0), Some(3.0)],
         );
         let initial = version();
-        let first = store_factor(&mut connection, "test", &values, start, end, &initial)?;
+        let first = store_factor(
+            &mut connection,
+            "custom.test",
+            &values,
+            start,
+            end,
+            &initial,
+        )?;
         for next in [
             FactorVersion {
                 formula_version: "formula-v2".into(),
@@ -436,7 +443,7 @@ mod tests {
         ] {
             let error = store_factor(
                 &mut connection,
-                "test",
+                "custom.test",
                 &values.slice(1, 1),
                 middle,
                 middle,
@@ -454,9 +461,17 @@ mod tests {
                 |row| row.get(0),
             )?;
             assert_eq!(saved, initial.formula_version);
-            let replaced = store_factor(&mut connection, "test", &values, start, end, &next)?;
+            let replaced =
+                store_factor(&mut connection, "custom.test", &values, start, end, &next)?;
             assert_eq!(replaced.factor_id, first.factor_id);
-            store_factor(&mut connection, "test", &values, start, end, &initial)?;
+            store_factor(
+                &mut connection,
+                "custom.test",
+                &values,
+                start,
+                end,
+                &initial,
+            )?;
         }
         // 旧库初始化只建表，不给旧值补上当前源码版本。
         connection.execute_batch("DROP TABLE factor_version")?;
@@ -464,7 +479,7 @@ mod tests {
         assert!(
             store_factor(
                 &mut connection,
-                "test",
+                "custom.test",
                 &values.slice(1, 1),
                 middle,
                 middle,
@@ -481,7 +496,14 @@ mod tests {
             |row| row.get(0),
         )?;
         assert_eq!(old, 2.0);
-        store_factor(&mut connection, "test", &values, start, end, &initial)?;
+        store_factor(
+            &mut connection,
+            "custom.test",
+            &values,
+            start,
+            end,
+            &initial,
+        )?;
         Ok(())
     }
 
@@ -496,8 +518,22 @@ mod tests {
             &[20_090, 20_091, 20_092],
             &[Some(1.0), Some(2.0), Some(3.0)],
         );
-        let first = store_factor(&mut connection, "test", &original, start, end, &version())?;
-        let other = store_factor(&mut connection, "other", &original, start, end, &version())?;
+        let first = store_factor(
+            &mut connection,
+            "custom.test",
+            &original,
+            start,
+            end,
+            &version(),
+        )?;
+        let other = store_factor(
+            &mut connection,
+            "custom.other",
+            &original,
+            start,
+            end,
+            &version(),
+        )?;
         let count = |connection: &Connection, id: Uuid| -> Result<i64> {
             Ok(connection.query_row(
                 "SELECT count(*) FROM factor_data WHERE factor_id = ?",
@@ -509,7 +545,7 @@ mod tests {
         let replacement = frame(&[20_091; 3], &[Some(0.0), None, Some(f64::NAN)]).slice(0, 1);
         store_factor(
             &mut connection,
-            "test",
+            "custom.test",
             &replacement,
             middle,
             middle,
@@ -542,7 +578,7 @@ mod tests {
         assert!(
             store_factor(
                 &mut connection,
-                "test",
+                "custom.test",
                 &duplicate,
                 start,
                 end + chrono::Duration::days(1),
@@ -576,7 +612,7 @@ mod tests {
         let missing = frame(&[20_091; 3], &[None, Some(f64::NAN), Some(f64::INFINITY)]);
         let result = store_factor(
             &mut connection,
-            "test",
+            "custom.test",
             &missing,
             middle,
             middle,
@@ -588,7 +624,7 @@ mod tests {
         assert!(
             store_factor(
                 &mut connection,
-                "test",
+                "custom.test",
                 &original,
                 middle,
                 middle,
@@ -599,7 +635,7 @@ mod tests {
         assert_eq!(count(&connection, first.factor_id)?, 2);
         store_factor(
             &mut connection,
-            "test",
+            "custom.test",
             &original.clear(),
             start,
             end,
@@ -615,7 +651,7 @@ mod tests {
         let mut connection = Connection::open_in_memory()?;
         connection.execute_batch(include_str!("../../init.sql"))?;
         connection.execute_batch(include_str!("../../init.sql"))?;
-        let name = "prismalpha_store_test";
+        let name = "custom.prismalpha_store_test";
         let dates = [20_090, 20_091, 20_092];
         let first = store_factor(
             &mut connection,

@@ -45,7 +45,13 @@ fn alpha001_matches_hand_calculated_windows_and_cross_section() -> PolarsResult<
             .iter()
             .map(|name| name.as_str())
             .collect::<Vec<_>>(),
-        ["date", "symbol_id", "market", "instrument_type", "alpha001"]
+        [
+            "date",
+            "symbol_id",
+            "market",
+            "instrument_type",
+            "alpha101.alpha001"
+        ]
     );
     let day = |n| col("date").cast(DataType::Int32).eq(lit(n));
     let last = output
@@ -57,7 +63,7 @@ fn alpha001_matches_hand_calculated_windows_and_cross_section() -> PolarsResult<
     // 最后五日：SH/1 价格递增，argmax=5；SZ 波动率全零，argmax=1；
     // SH/2 价格峰值在第3位；BJ 波动率第4位达到峰值，第5位下降，取4。
     // 按 BJ、SH/1、SH/2、SZ 排序，截面秩为 3、4、2、1，再除以4并减0.5。
-    let actual = last.column("alpha001")?.f64()?;
+    let actual = last.column("alpha101.alpha001")?.f64()?;
     for (row, expected) in [0.25, 0.5, 0.0, -0.25].into_iter().enumerate() {
         assert!(
             (actual.get(row).unwrap() - expected).abs() < 1e-10,
@@ -74,7 +80,10 @@ fn alpha001_matches_hand_calculated_windows_and_cross_section() -> PolarsResult<
                     .and(col("date").cast(DataType::Int32).lt(lit(first_valid_day))),
             )
             .collect()?;
-        assert_eq!(warmup.column("alpha001")?.null_count(), warmup.height());
+        assert_eq!(
+            warmup.column("alpha101.alpha001")?.null_count(),
+            warmup.height()
+        );
     }
     // 缺失/非法收益不能落入 close 分支，更不能参与当日截面排名。
     for invalid in [None, Some(f64::NAN), Some(f64::INFINITY)] {
@@ -92,7 +101,7 @@ fn alpha001_matches_hand_calculated_windows_and_cross_section() -> PolarsResult<
             .filter(day(24))
             .sort(["market", "instrument_type"], Default::default())
             .collect()?;
-        let values = last.column("alpha001")?.f64()?;
+        let values = last.column("alpha101.alpha001")?.f64()?;
         assert_eq!(values.get(1), None);
         for (row, expected) in [(0, 0.5), (2, 1.0 / 6.0), (3, -1.0 / 6.0)] {
             assert!((values.get(row).unwrap() - expected).abs() < 1e-10);
@@ -161,7 +170,7 @@ fn alpha003_ranks_cross_sections_before_correlating_each_security() -> PolarsRes
         .lazy()
         .filter(day.clone().lt(lit(9)))
         .collect()?;
-    assert_eq!(warmup.column("alpha003")?.null_count(), 36);
+    assert_eq!(warmup.column("alpha101.alpha003")?.null_count(), 36);
     let last = output
         .clone()
         .lazy()
@@ -169,9 +178,11 @@ fn alpha003_ranks_cross_sections_before_correlating_each_security() -> PolarsRes
         .sort(["market", "instrument_type"], Default::default())
         .collect()?;
     // BJ 排名恒定；SH/1 和 SH/2 的排名同向变化；SZ 的排名反向变化。
-    assert_eq!(last.column("alpha003")?.f64()?.get(0), None);
+    assert_eq!(last.column("alpha101.alpha003")?.f64()?.get(0), None);
     for (row, expected) in [(1, -1.0), (2, -1.0), (3, 1.0)] {
-        assert!((last.column("alpha003")?.f64()?.get(row).unwrap() - expected).abs() < 1e-10);
+        assert!(
+            (last.column("alpha101.alpha003")?.f64()?.get(row).unwrap() - expected).abs() < 1e-10
+        );
     }
     for field in ["open", "volume"] {
         for invalid in [None, Some(f64::NAN), Some(f64::INFINITY)] {
@@ -193,8 +204,10 @@ fn alpha003_ranks_cross_sections_before_correlating_each_security() -> PolarsRes
                         .and(col("instrument_type").eq(lit(1))),
                 )
                 .collect()?;
-            assert_eq!(result.column("alpha003")?.f64()?.get(9), None);
-            assert!((result.column("alpha003")?.f64()?.get(10).unwrap() + 1.0).abs() < 1e-10);
+            assert_eq!(result.column("alpha101.alpha003")?.f64()?.get(9), None);
+            assert!(
+                (result.column("alpha101.alpha003")?.f64()?.get(10).unwrap() + 1.0).abs() < 1e-10
+            );
         }
     }
     let prefix = alpha003(input.lazy().filter(day.clone().lt(lit(10))))?.collect()?;
@@ -227,14 +240,17 @@ fn alpha006_is_negative_of_each_security_correlation() -> PolarsResult<()> {
         .filter(col("date").cast(DataType::Int32).eq(lit(9)))
         .sort(["symbol_id"], Default::default())
         .collect()?;
-    let values = last.column("alpha006")?.f64()?;
+    let values = last.column("alpha101.alpha006")?.f64()?;
     assert!((values.get(0).unwrap() + 1.0).abs() < 1e-12);
     assert!((values.get(1).unwrap() - 1.0).abs() < 1e-12);
     let warmup = output
         .lazy()
         .filter(col("date").cast(DataType::Int32).lt(lit(9)))
         .collect()?;
-    assert_eq!(warmup.column("alpha006")?.null_count(), warmup.height());
+    assert_eq!(
+        warmup.column("alpha101.alpha006")?.null_count(),
+        warmup.height()
+    );
     Ok(())
 }
 
@@ -302,7 +318,7 @@ fn registered_alpha101_factors_run_on_standard_panel() -> PolarsResult<()> {
 
     assert_eq!(factors::names().len(), 50);
     let input = input.with_column(lit("industry").alias("industry_l2"));
-    for &name in factors::names() {
+    for name in factors::names() {
         let spec = factors::lookup(name).unwrap();
         let mut required = vec![
             col("date"),
@@ -401,12 +417,12 @@ fn new_alphas_match_known_values_and_branch_boundaries() -> PolarsResult<()> {
     )?
     .lazy();
     for (name, expected) in [
-        ("alpha021", -1.0),
-        ("alpha023", -2.0),
-        ("alpha024", -3.0),
-        ("alpha030", 0.0),
-        ("alpha046", -1.0),
-        ("alpha049", -1.0),
+        ("alpha101.alpha021", -1.0),
+        ("alpha101.alpha023", -2.0),
+        ("alpha101.alpha024", -3.0),
+        ("alpha101.alpha030", 0.0),
+        ("alpha101.alpha046", -1.0),
+        ("alpha101.alpha049", -1.0),
     ] {
         let output = (factors::lookup(name).unwrap().compute)(input.clone())?.collect()?;
         let actual = output.column(name)?.f64()?.get(259).unwrap();
@@ -431,7 +447,10 @@ fn new_alphas_match_known_values_and_branch_boundaries() -> PolarsResult<()> {
                 .otherwise(lit(100.0))
                 .alias("close"),
         );
-        for (name, expected) in [("alpha046", expected46), ("alpha049", expected49)] {
+        for (name, expected) in [
+            ("alpha101.alpha046", expected46),
+            ("alpha101.alpha049", expected49),
+        ] {
             let output = (factors::lookup(name).unwrap().compute)(changed.clone())?.collect()?;
             assert_eq!(
                 output.column(name)?.f64()?.get(259),
@@ -444,20 +463,23 @@ fn new_alphas_match_known_values_and_branch_boundaries() -> PolarsResult<()> {
         .clone()
         .with_columns([lit(100.0).alias("close"), lit(0.0).alias("volume")]);
     let output = alpha021(zero_volume)?.collect()?;
-    assert_eq!(output.column("alpha021")?.null_count(), 260);
+    assert_eq!(output.column("alpha101.alpha021")?.null_count(), 260);
     let zero_price = input.clone().with_column(lit(0.0).alias("close"));
     let output = alpha024(zero_price)?.collect()?;
-    assert_eq!(output.column("alpha024")?.null_count(), 260);
+    assert_eq!(output.column("alpha101.alpha024")?.null_count(), 260);
     // 二级行业缺失时不参与行业中性化。
     let output =
         alpha048(input.with_column(lit(NULL).cast(DataType::String).alias("industry_l2")))?
             .collect()?;
-    assert_eq!(output.column("alpha048")?.null_count(), 260);
+    assert_eq!(output.column("alpha101.alpha048")?.null_count(), 260);
     let zeros = df!("date" => [0], "symbol_id" => ["x"], "market" => ["SH"],
         "instrument_type" => [1u32], "open" => [0.0], "close" => [0.0])?
     .lazy();
     assert_eq!(
-        alpha033(zeros)?.collect()?.column("alpha033")?.null_count(),
+        alpha033(zeros)?
+            .collect()?
+            .column("alpha101.alpha033")?
+            .null_count(),
         1
     );
     Ok(())
@@ -495,7 +517,7 @@ fn alpha048_matches_independent_level2_industry_residuals() -> PolarsResult<()> 
             .lazy()
             .filter(col("date").lt(lit(251)))
             .collect()?
-            .column("alpha048")?
+            .column("alpha101.alpha048")?
             .null_count(),
         251 * 4
     );
@@ -513,10 +535,10 @@ fn alpha048_matches_independent_level2_industry_residuals() -> PolarsResult<()> 
             .map(|day| ((price(i, day) - price(i, day - 1)) / price(i, day - 1)).powi(2))
             .sum();
         let expected = (raw(i) - avg) / denominator;
-        let actual = last.column("alpha048")?.f64()?.get(i).unwrap();
+        let actual = last.column("alpha101.alpha048")?.f64()?.get(i).unwrap();
         assert!((actual - expected).abs() < 1e-10, "{actual} != {expected}");
     }
-    assert_eq!(last.column("alpha048")?.f64()?.get(2), Some(0.0));
-    assert_eq!(last.column("alpha048")?.f64()?.get(3), None);
+    assert_eq!(last.column("alpha101.alpha048")?.f64()?.get(2), Some(0.0));
+    assert_eq!(last.column("alpha101.alpha048")?.f64()?.get(3), None);
     Ok(())
 }

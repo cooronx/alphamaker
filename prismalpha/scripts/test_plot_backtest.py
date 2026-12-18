@@ -82,7 +82,7 @@ def test_legend_leaves_room_for_header():
     plot_backtest.configure_style()
     for count in (11, 13):
         fig, (ax,) = plot_backtest.canvas("各分组净值与基准对比",
-            "因子：alpha003  |  2022-01-04 至 2026-09-24  |  调仓周期：5 个交易日\n"
+            "因子：alpha101.alpha003  |  2022-01-04 至 2026-09-24  |  调仓周期：5 个交易日\n"
             "基准：沪深300、中证500、中证1000（价格指数）  |  手续费：买卖各 0.01%  |  印花税：卖出 0.05%")
         for i in range(count):
             ax.plot([0, 1], [1, 1.1], label=f"第{i + 1}组" if i < 10 else ["沪深300", "中证500", "中证1000"][i - 10])

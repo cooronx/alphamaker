@@ -1,6 +1,6 @@
 //! 因子模块：因子实现与查找表。
 //! 因子查找表把名字映射到计算函数、所需面板列与可选校验。
-//! 因子数量少时用 match 保持接口最小；扩展到插件式注册前先证明有第二个实现。
+//! 注册名统一使用 group.name，因子组从注册名推导。
 
 pub mod alpha101;
 mod compute;
@@ -31,6 +31,13 @@ pub struct FactorSpec {
 }
 
 impl FactorSpec {
+    pub fn group(&self) -> &'static str {
+        self.name
+            .split_once('.')
+            .expect("registered factor must be group.name")
+            .0
+    }
+
     pub fn validate_warmup(&self, available: usize) -> Result<()> {
         ensure!(
             available >= self.warmup_days,
@@ -43,26 +50,15 @@ impl FactorSpec {
     }
 }
 
-/// 代码内维护的因子集合；配置只负责选择组名，不重复定义成员。
-pub struct FactorGroup {
-    pub name: &'static str,
-    pub factors: &'static [&'static str],
-}
-
-const FACTOR_NAMES: &[&str] = &[
-    "alpha001", "alpha002", "alpha003", "alpha004", "alpha005", "alpha006", "alpha007", "alpha008",
-    "alpha009", "alpha010", "alpha011", "alpha012", "alpha013", "alpha014", "alpha015", "alpha016",
-    "alpha017", "alpha018", "alpha019", "alpha020", "alpha021", "alpha022", "alpha023", "alpha024",
-    "alpha025", "alpha026", "alpha027", "alpha028", "alpha029", "alpha030", "alpha031", "alpha032",
-    "alpha033", "alpha034", "alpha035", "alpha036", "alpha037", "alpha038", "alpha039", "alpha040",
-    "alpha041", "alpha042", "alpha043", "alpha044", "alpha045", "alpha046", "alpha047", "alpha048",
-    "alpha049", "alpha050",
+const FACTORS: &[&FactorSpec] = &[
+    &ALPHA001, &ALPHA002, &ALPHA003, &ALPHA004, &ALPHA005, &ALPHA006, &ALPHA007, &ALPHA008,
+    &ALPHA009, &ALPHA010, &ALPHA011, &ALPHA012, &ALPHA013, &ALPHA014, &ALPHA015, &ALPHA016,
+    &ALPHA017, &ALPHA018, &ALPHA019, &ALPHA020, &ALPHA021, &ALPHA022, &ALPHA023, &ALPHA024,
+    &ALPHA025, &ALPHA026, &ALPHA027, &ALPHA028, &ALPHA029, &ALPHA030, &ALPHA031, &ALPHA032,
+    &ALPHA033, &ALPHA034, &ALPHA035, &ALPHA036, &ALPHA037, &ALPHA038, &ALPHA039, &ALPHA040,
+    &ALPHA041, &ALPHA042, &ALPHA043, &ALPHA044, &ALPHA045, &ALPHA046, &ALPHA047, &ALPHA048,
+    &ALPHA049, &ALPHA050,
 ];
-
-pub const GROUPS: &[FactorGroup] = &[FactorGroup {
-    name: "alpha101",
-    factors: FACTOR_NAMES,
-}];
 
 /// 已解析的因子选择；批处理按这里的顺序执行。
 pub struct ResolvedSelection {
@@ -118,53 +114,41 @@ pub fn resolve(group: Option<&str>, factors: &[String]) -> Result<ResolvedSelect
             })?;
             specs.push(spec);
         }
+        let names = specs.iter().map(|spec| spec.name).collect::<Vec<_>>();
+        let mut label = format!("custom_{}", names.join("_"));
+        // 为日期和中性化后缀留出空间，避免超过单个目录名的 255 字节限制。
+        if label.len() > 190 {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hash = DefaultHasher::new();
+            names.hash(&mut hash);
+            label = format!("custom_{}_{:016x}", names.len(), hash.finish());
+        }
         return Ok(ResolvedSelection {
             group: None,
-            label: format!(
-                "custom_{}",
-                specs
-                    .iter()
-                    .map(|spec| spec.name)
-                    .collect::<Vec<_>>()
-                    .join("_")
-            ),
+            label,
             factors: specs,
         });
     }
     if let Some(group) = group {
         let group = group.trim();
         ensure!(!group.is_empty(), "factor_group must not be empty");
-        let entry = GROUPS
+        let specs: Vec<_> = FACTORS
             .iter()
-            .find(|entry| entry.name == group)
-            .with_context(|| {
-                format!(
-                    "unknown factor_group: {group} (available: {})",
-                    group_names().join(", ")
-                )
-            })?;
-        let mut seen = HashSet::new();
-        let mut specs = Vec::new();
-        for name in entry.factors {
-            if !seen.insert(*name) {
-                continue;
-            }
-            let spec = lookup(name).with_context(|| {
-                format!("factor_group {group} references unknown factor: {name}")
-            })?;
-            specs.push(spec);
-        }
-        ensure!(!specs.is_empty(), "factor_group {group} is empty");
+            .copied()
+            .filter(|spec| spec.group() == group)
+            .collect();
+        ensure!(
+            !specs.is_empty(),
+            "unknown factor_group: {group} (available: {})",
+            group_names().join(", ")
+        );
         return Ok(ResolvedSelection {
             group: Some(group.to_owned()),
             label: group.to_owned(),
             factors: specs,
         });
     }
-    let specs = FACTOR_NAMES
-        .iter()
-        .map(|name| lookup(name).expect("registered factor must resolve"))
-        .collect::<Vec<_>>();
+    let specs = FACTORS.to_vec();
     ensure!(!specs.is_empty(), "no factors are registered");
     Ok(ResolvedSelection {
         group: None,
@@ -174,11 +158,17 @@ pub fn resolve(group: Option<&str>, factors: &[String]) -> Result<ResolvedSelect
 }
 
 pub fn group_names() -> Vec<&'static str> {
-    GROUPS.iter().map(|group| group.name).collect()
+    let mut groups = Vec::new();
+    for spec in FACTORS {
+        if !groups.contains(&spec.group()) {
+            groups.push(spec.group());
+        }
+    }
+    groups
 }
 
 pub const ALPHA001: FactorSpec = FactorSpec {
-    name: "alpha001",
+    name: "alpha101.alpha001",
     warmup_days: 24,
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha001,
@@ -187,7 +177,7 @@ pub const ALPHA001: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA002: FactorSpec = FactorSpec {
-    name: "alpha002",
+    name: "alpha101.alpha002",
     warmup_days: 7,
     required_columns: &[PanelColumn::Open, PanelColumn::Close, PanelColumn::Volume],
     compute: alpha002,
@@ -196,7 +186,7 @@ pub const ALPHA002: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA003: FactorSpec = FactorSpec {
-    name: "alpha003",
+    name: "alpha101.alpha003",
     warmup_days: 9,
     required_columns: &[PanelColumn::Open, PanelColumn::Volume],
     compute: alpha003,
@@ -205,7 +195,7 @@ pub const ALPHA003: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA004: FactorSpec = FactorSpec {
-    name: "alpha004",
+    name: "alpha101.alpha004",
     warmup_days: 8,
     required_columns: &[PanelColumn::Low],
     compute: alpha004,
@@ -214,7 +204,7 @@ pub const ALPHA004: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA005: FactorSpec = FactorSpec {
-    name: "alpha005",
+    name: "alpha101.alpha005",
     warmup_days: 9,
     required_columns: &[PanelColumn::Open, PanelColumn::Close, PanelColumn::Vwap],
     compute: alpha005,
@@ -223,7 +213,7 @@ pub const ALPHA005: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA006: FactorSpec = FactorSpec {
-    name: "alpha006",
+    name: "alpha101.alpha006",
     warmup_days: 9,
     required_columns: &[PanelColumn::Open, PanelColumn::Volume],
     compute: alpha006,
@@ -232,7 +222,7 @@ pub const ALPHA006: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA007: FactorSpec = FactorSpec {
-    name: "alpha007",
+    name: "alpha101.alpha007",
     warmup_days: 66,
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha007,
@@ -241,7 +231,7 @@ pub const ALPHA007: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA008: FactorSpec = FactorSpec {
-    name: "alpha008",
+    name: "alpha101.alpha008",
     warmup_days: 15,
     required_columns: &[PanelColumn::Open, PanelColumn::Returns],
     compute: alpha008,
@@ -250,7 +240,7 @@ pub const ALPHA008: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA009: FactorSpec = FactorSpec {
-    name: "alpha009",
+    name: "alpha101.alpha009",
     warmup_days: 5,
     required_columns: &[PanelColumn::Close],
     compute: alpha009,
@@ -259,7 +249,7 @@ pub const ALPHA009: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA010: FactorSpec = FactorSpec {
-    name: "alpha010",
+    name: "alpha101.alpha010",
     warmup_days: 4,
     required_columns: &[PanelColumn::Close],
     compute: alpha010,
@@ -268,7 +258,7 @@ pub const ALPHA010: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA011: FactorSpec = FactorSpec {
-    name: "alpha011",
+    name: "alpha101.alpha011",
     warmup_days: 3,
     required_columns: &[PanelColumn::Vwap, PanelColumn::Close, PanelColumn::Volume],
     compute: alpha011,
@@ -277,7 +267,7 @@ pub const ALPHA011: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA012: FactorSpec = FactorSpec {
-    name: "alpha012",
+    name: "alpha101.alpha012",
     warmup_days: 1,
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha012,
@@ -286,7 +276,7 @@ pub const ALPHA012: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA013: FactorSpec = FactorSpec {
-    name: "alpha013",
+    name: "alpha101.alpha013",
     warmup_days: 4,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha013,
@@ -295,7 +285,7 @@ pub const ALPHA013: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA014: FactorSpec = FactorSpec {
-    name: "alpha014",
+    name: "alpha101.alpha014",
     warmup_days: 9,
     required_columns: &[PanelColumn::Returns, PanelColumn::Open, PanelColumn::Volume],
     compute: alpha014,
@@ -304,7 +294,7 @@ pub const ALPHA014: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA015: FactorSpec = FactorSpec {
-    name: "alpha015",
+    name: "alpha101.alpha015",
     warmup_days: 4,
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha015,
@@ -313,7 +303,7 @@ pub const ALPHA015: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA016: FactorSpec = FactorSpec {
-    name: "alpha016",
+    name: "alpha101.alpha016",
     warmup_days: 4,
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha016,
@@ -322,7 +312,7 @@ pub const ALPHA016: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA017: FactorSpec = FactorSpec {
-    name: "alpha017",
+    name: "alpha101.alpha017",
     warmup_days: 23,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha017,
@@ -331,7 +321,7 @@ pub const ALPHA017: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA018: FactorSpec = FactorSpec {
-    name: "alpha018",
+    name: "alpha101.alpha018",
     warmup_days: 9,
     required_columns: &[PanelColumn::Close, PanelColumn::Open],
     compute: alpha018,
@@ -340,7 +330,7 @@ pub const ALPHA018: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA019: FactorSpec = FactorSpec {
-    name: "alpha019",
+    name: "alpha101.alpha019",
     warmup_days: 250,
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha019,
@@ -349,7 +339,7 @@ pub const ALPHA019: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA020: FactorSpec = FactorSpec {
-    name: "alpha020",
+    name: "alpha101.alpha020",
     warmup_days: 1,
     required_columns: &[
         PanelColumn::Open,
@@ -363,7 +353,7 @@ pub const ALPHA020: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA021: FactorSpec = FactorSpec {
-    name: "alpha021",
+    name: "alpha101.alpha021",
     warmup_days: 19,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha021,
@@ -372,7 +362,7 @@ pub const ALPHA021: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA022: FactorSpec = FactorSpec {
-    name: "alpha022",
+    name: "alpha101.alpha022",
     warmup_days: 19,
     required_columns: &[PanelColumn::High, PanelColumn::Volume, PanelColumn::Close],
     compute: alpha022,
@@ -381,7 +371,7 @@ pub const ALPHA022: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA023: FactorSpec = FactorSpec {
-    name: "alpha023",
+    name: "alpha101.alpha023",
     warmup_days: 19,
     required_columns: &[PanelColumn::High],
     compute: alpha023,
@@ -390,7 +380,7 @@ pub const ALPHA023: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA024: FactorSpec = FactorSpec {
-    name: "alpha024",
+    name: "alpha101.alpha024",
     warmup_days: 199,
     required_columns: &[PanelColumn::Close],
     compute: alpha024,
@@ -399,7 +389,7 @@ pub const ALPHA024: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA025: FactorSpec = FactorSpec {
-    name: "alpha025",
+    name: "alpha101.alpha025",
     warmup_days: 19,
     required_columns: &[
         PanelColumn::Returns,
@@ -414,7 +404,7 @@ pub const ALPHA025: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA026: FactorSpec = FactorSpec {
-    name: "alpha026",
+    name: "alpha101.alpha026",
     warmup_days: 10,
     required_columns: &[PanelColumn::Volume, PanelColumn::High],
     compute: alpha026,
@@ -423,7 +413,7 @@ pub const ALPHA026: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA027: FactorSpec = FactorSpec {
-    name: "alpha027",
+    name: "alpha101.alpha027",
     warmup_days: 6,
     required_columns: &[PanelColumn::Volume, PanelColumn::Vwap],
     compute: alpha027,
@@ -432,7 +422,7 @@ pub const ALPHA027: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA028: FactorSpec = FactorSpec {
-    name: "alpha028",
+    name: "alpha101.alpha028",
     warmup_days: 23,
     required_columns: &[
         PanelColumn::Volume,
@@ -446,7 +436,7 @@ pub const ALPHA028: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA029: FactorSpec = FactorSpec {
-    name: "alpha029",
+    name: "alpha101.alpha029",
     warmup_days: 11,
     required_columns: &[PanelColumn::Close, PanelColumn::Returns],
     compute: alpha029,
@@ -455,7 +445,7 @@ pub const ALPHA029: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA030: FactorSpec = FactorSpec {
-    name: "alpha030",
+    name: "alpha101.alpha030",
     warmup_days: 19,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha030,
@@ -464,7 +454,7 @@ pub const ALPHA030: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA031: FactorSpec = FactorSpec {
-    name: "alpha031",
+    name: "alpha101.alpha031",
     warmup_days: 30,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume, PanelColumn::Low],
     compute: alpha031,
@@ -473,7 +463,7 @@ pub const ALPHA031: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA032: FactorSpec = FactorSpec {
-    name: "alpha032",
+    name: "alpha101.alpha032",
     warmup_days: 234,
     required_columns: &[PanelColumn::Close, PanelColumn::Vwap],
     compute: alpha032,
@@ -482,7 +472,7 @@ pub const ALPHA032: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA033: FactorSpec = FactorSpec {
-    name: "alpha033",
+    name: "alpha101.alpha033",
     warmup_days: 0,
     required_columns: &[PanelColumn::Open, PanelColumn::Close],
     compute: alpha033,
@@ -491,7 +481,7 @@ pub const ALPHA033: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA034: FactorSpec = FactorSpec {
-    name: "alpha034",
+    name: "alpha101.alpha034",
     warmup_days: 5,
     required_columns: &[PanelColumn::Returns, PanelColumn::Close],
     compute: alpha034,
@@ -500,7 +490,7 @@ pub const ALPHA034: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA035: FactorSpec = FactorSpec {
-    name: "alpha035",
+    name: "alpha101.alpha035",
     warmup_days: 32,
     required_columns: &[
         PanelColumn::Volume,
@@ -515,7 +505,7 @@ pub const ALPHA035: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA036: FactorSpec = FactorSpec {
-    name: "alpha036",
+    name: "alpha101.alpha036",
     warmup_days: 199,
     required_columns: &[
         PanelColumn::Close,
@@ -530,7 +520,7 @@ pub const ALPHA036: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA037: FactorSpec = FactorSpec {
-    name: "alpha037",
+    name: "alpha101.alpha037",
     warmup_days: 200,
     required_columns: &[PanelColumn::Open, PanelColumn::Close],
     compute: alpha037,
@@ -539,7 +529,7 @@ pub const ALPHA037: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA038: FactorSpec = FactorSpec {
-    name: "alpha038",
+    name: "alpha101.alpha038",
     warmup_days: 9,
     required_columns: &[PanelColumn::Close, PanelColumn::Open],
     compute: alpha038,
@@ -548,7 +538,7 @@ pub const ALPHA038: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA039: FactorSpec = FactorSpec {
-    name: "alpha039",
+    name: "alpha101.alpha039",
     warmup_days: 250,
     required_columns: &[
         PanelColumn::Close,
@@ -561,7 +551,7 @@ pub const ALPHA039: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA040: FactorSpec = FactorSpec {
-    name: "alpha040",
+    name: "alpha101.alpha040",
     warmup_days: 9,
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha040,
@@ -570,7 +560,7 @@ pub const ALPHA040: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA041: FactorSpec = FactorSpec {
-    name: "alpha041",
+    name: "alpha101.alpha041",
     warmup_days: 0,
     required_columns: &[PanelColumn::High, PanelColumn::Low, PanelColumn::Vwap],
     compute: alpha041,
@@ -579,7 +569,7 @@ pub const ALPHA041: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA042: FactorSpec = FactorSpec {
-    name: "alpha042",
+    name: "alpha101.alpha042",
     warmup_days: 0,
     required_columns: &[PanelColumn::Vwap, PanelColumn::Close],
     compute: alpha042,
@@ -588,7 +578,7 @@ pub const ALPHA042: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA043: FactorSpec = FactorSpec {
-    name: "alpha043",
+    name: "alpha101.alpha043",
     warmup_days: 38,
     required_columns: &[PanelColumn::Volume, PanelColumn::Close],
     compute: alpha043,
@@ -597,7 +587,7 @@ pub const ALPHA043: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA044: FactorSpec = FactorSpec {
-    name: "alpha044",
+    name: "alpha101.alpha044",
     warmup_days: 4,
     required_columns: &[PanelColumn::High, PanelColumn::Volume],
     compute: alpha044,
@@ -606,7 +596,7 @@ pub const ALPHA044: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA045: FactorSpec = FactorSpec {
-    name: "alpha045",
+    name: "alpha101.alpha045",
     warmup_days: 24,
     required_columns: &[PanelColumn::Close, PanelColumn::Volume],
     compute: alpha045,
@@ -615,7 +605,7 @@ pub const ALPHA045: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA046: FactorSpec = FactorSpec {
-    name: "alpha046",
+    name: "alpha101.alpha046",
     warmup_days: 20,
     required_columns: &[PanelColumn::Close],
     compute: alpha046,
@@ -624,7 +614,7 @@ pub const ALPHA046: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA047: FactorSpec = FactorSpec {
-    name: "alpha047",
+    name: "alpha101.alpha047",
     warmup_days: 19,
     required_columns: &[
         PanelColumn::Close,
@@ -638,7 +628,7 @@ pub const ALPHA047: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA048: FactorSpec = FactorSpec {
-    name: "alpha048",
+    name: "alpha101.alpha048",
     warmup_days: 251,
     required_columns: &[PanelColumn::Close, PanelColumn::IndustryL2],
     compute: alpha048,
@@ -647,7 +637,7 @@ pub const ALPHA048: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA049: FactorSpec = FactorSpec {
-    name: "alpha049",
+    name: "alpha101.alpha049",
     warmup_days: 20,
     required_columns: &[PanelColumn::Close],
     compute: alpha049,
@@ -656,7 +646,7 @@ pub const ALPHA049: FactorSpec = FactorSpec {
 };
 
 pub const ALPHA050: FactorSpec = FactorSpec {
-    name: "alpha050",
+    name: "alpha101.alpha050",
     warmup_days: 8,
     required_columns: &[PanelColumn::Volume, PanelColumn::Vwap],
     compute: alpha050,
@@ -665,63 +655,11 @@ pub const ALPHA050: FactorSpec = FactorSpec {
 };
 
 pub fn lookup(name: &str) -> Option<&'static FactorSpec> {
-    match name {
-        "alpha001" => Some(&ALPHA001),
-        "alpha002" => Some(&ALPHA002),
-        "alpha003" => Some(&ALPHA003),
-        "alpha004" => Some(&ALPHA004),
-        "alpha005" => Some(&ALPHA005),
-        "alpha006" => Some(&ALPHA006),
-        "alpha007" => Some(&ALPHA007),
-        "alpha008" => Some(&ALPHA008),
-        "alpha009" => Some(&ALPHA009),
-        "alpha010" => Some(&ALPHA010),
-        "alpha011" => Some(&ALPHA011),
-        "alpha012" => Some(&ALPHA012),
-        "alpha013" => Some(&ALPHA013),
-        "alpha014" => Some(&ALPHA014),
-        "alpha015" => Some(&ALPHA015),
-        "alpha016" => Some(&ALPHA016),
-        "alpha017" => Some(&ALPHA017),
-        "alpha018" => Some(&ALPHA018),
-        "alpha019" => Some(&ALPHA019),
-        "alpha020" => Some(&ALPHA020),
-        "alpha021" => Some(&ALPHA021),
-        "alpha022" => Some(&ALPHA022),
-        "alpha023" => Some(&ALPHA023),
-        "alpha024" => Some(&ALPHA024),
-        "alpha025" => Some(&ALPHA025),
-        "alpha026" => Some(&ALPHA026),
-        "alpha027" => Some(&ALPHA027),
-        "alpha028" => Some(&ALPHA028),
-        "alpha029" => Some(&ALPHA029),
-        "alpha030" => Some(&ALPHA030),
-        "alpha031" => Some(&ALPHA031),
-        "alpha032" => Some(&ALPHA032),
-        "alpha033" => Some(&ALPHA033),
-        "alpha034" => Some(&ALPHA034),
-        "alpha035" => Some(&ALPHA035),
-        "alpha036" => Some(&ALPHA036),
-        "alpha037" => Some(&ALPHA037),
-        "alpha038" => Some(&ALPHA038),
-        "alpha039" => Some(&ALPHA039),
-        "alpha040" => Some(&ALPHA040),
-        "alpha041" => Some(&ALPHA041),
-        "alpha042" => Some(&ALPHA042),
-        "alpha043" => Some(&ALPHA043),
-        "alpha044" => Some(&ALPHA044),
-        "alpha045" => Some(&ALPHA045),
-        "alpha046" => Some(&ALPHA046),
-        "alpha047" => Some(&ALPHA047),
-        "alpha048" => Some(&ALPHA048),
-        "alpha049" => Some(&ALPHA049),
-        "alpha050" => Some(&ALPHA050),
-        _ => None,
-    }
+    FACTORS.iter().copied().find(|spec| spec.name == name)
 }
 
-pub fn names() -> &'static [&'static str] {
-    FACTOR_NAMES
+pub fn names() -> Vec<&'static str> {
+    FACTORS.iter().map(|spec| spec.name).collect()
 }
 
 /// 相关系数因子必须落在 [-1, 1]；越界说明算子或输入有误，拒绝出报告。
@@ -747,7 +685,7 @@ mod tests {
     #[test]
     fn lookup_covers_registered_factors() {
         for name in names() {
-            assert_eq!(lookup(name).unwrap().name, *name);
+            assert_eq!(lookup(name).unwrap().name, name);
         }
         assert!(lookup("alpha999").is_none());
     }
@@ -764,20 +702,17 @@ mod tests {
     }
 
     #[test]
-    fn groups_cover_every_registered_factor() {
-        let mut covered = HashSet::new();
-        for group in GROUPS {
-            assert!(!group.name.is_empty());
-            assert!(!group.factors.is_empty(), "group {} is empty", group.name);
-            let mut seen = HashSet::new();
-            for name in group.factors {
-                assert!(lookup(name).is_some(), "unknown factor in group: {name}");
-                assert!(seen.insert(*name), "duplicate factor in group: {name}");
-                covered.insert(*name);
-            }
-        }
-        for name in names() {
-            assert!(covered.contains(name), "factor {name} belongs to no group");
+    fn registered_names_are_unique_and_qualified() {
+        let mut seen = HashSet::new();
+        for spec in FACTORS {
+            assert!(seen.insert(spec.name), "duplicate factor {}", spec.name);
+            assert_eq!(spec.name.split('.').count(), 2);
+            assert!(spec.name.split('.').all(|part| {
+                !part.is_empty()
+                    && part
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            }));
         }
     }
 
@@ -785,26 +720,32 @@ mod tests {
     fn selection_prefers_explicit_factors_over_group() {
         let all = resolve(None, &[]).unwrap();
         assert_eq!(all.label, "all");
-        assert_eq!(all.factor_names(), names().to_vec());
+        assert_eq!(all.factor_names(), names());
         assert!(all.uses_batch_layout());
+
+        let explicit_all = names().into_iter().map(String::from).collect::<Vec<_>>();
+        assert!(resolve(None, &explicit_all).unwrap().label.len() <= 190);
 
         let group = resolve(Some("alpha101"), &[]).unwrap();
         assert_eq!(group.label, "alpha101");
         assert_eq!(group.group.as_deref(), Some("alpha101"));
-        assert_eq!(group.factor_names(), names().to_vec());
+        assert_eq!(group.factor_names(), names());
 
         let explicit = resolve(
             Some("alpha101"),
             &[
-                "alpha003".to_owned(),
-                " alpha003 ".to_owned(),
-                "alpha005".to_owned(),
+                "alpha101.alpha003".to_owned(),
+                " alpha101.alpha003 ".to_owned(),
+                "alpha101.alpha005".to_owned(),
             ],
         )
         .unwrap();
-        assert_eq!(explicit.label, "custom_alpha003_alpha005");
+        assert_eq!(explicit.label, "custom_alpha101.alpha003_alpha101.alpha005");
         assert!(explicit.group.is_none());
-        assert_eq!(explicit.factor_names(), ["alpha003", "alpha005"]);
+        assert_eq!(
+            explicit.factor_names(),
+            ["alpha101.alpha003", "alpha101.alpha005"]
+        );
     }
 
     #[test]
@@ -812,6 +753,8 @@ mod tests {
         for result in [
             resolve(Some("alpha999"), &[]),
             resolve(None, &["alpha999".to_owned()]),
+            resolve(None, &["alpha001".to_owned()]),
+            resolve(None, &["alpha191.alpha001".to_owned()]),
             resolve(None, &["".to_owned()]),
             resolve(Some("  "), &[]),
         ] {

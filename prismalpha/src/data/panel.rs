@@ -449,7 +449,7 @@ mod tests {
             .collect()?;
         assert_eq!(ranks.column("rank")?.f64()?.get(60), Some(0.5));
         let factors = crate::factors::alpha101::alpha003(filtered.clone().lazy())?.collect()?;
-        let values = factors.column("alpha003")?.f64()?;
+        let values = factors.column("alpha101.alpha003")?.f64()?;
         assert!(values.get(9).is_some());
         for i in 10..23 {
             assert_eq!(values.get(i), None);

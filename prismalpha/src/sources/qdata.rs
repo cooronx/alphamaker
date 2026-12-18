@@ -369,7 +369,7 @@ mod tests {
         compute.benchmark = "unavailable".into();
         compute.label_lag = 0;
         compute.fee_rate = -1.0;
-        compute.factor = Some("alpha033".into());
+        compute.factor = Some("alpha101.alpha033".into());
         let selection = compute.resolve_selection()?;
         let inputs = crate::research::runner::prepare_compute(&compute, &raw, &selection).await?;
         let values = inputs.compute(selection.factors[0])?;

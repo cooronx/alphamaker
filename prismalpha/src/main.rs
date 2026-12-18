@@ -62,7 +62,7 @@ struct FactorArgs {
     /// 因子组名，例如 alpha101；未指定具体因子时运行组内全部因子
     #[arg(long, visible_alias = "factor-group")]
     group: Option<String>,
-    /// 因子名，例如 alpha001；可重复或用逗号分隔，指定后覆盖 group 的默认全选
+    /// 因子名，例如 alpha101.alpha001；可重复或用逗号分隔，指定后覆盖 group 的默认全选
     #[arg(long, value_delimiter = ',')]
     factor: Vec<String>,
     /// 信号区间起点，含当天
@@ -429,15 +429,22 @@ mod tests {
             "--group",
             "alpha101",
             "--factor",
-            "alpha001,alpha003",
+            "alpha101.alpha001,alpha101.alpha003",
             "--factor",
-            "alpha005",
+            "alpha101.alpha005",
         ])
         .unwrap();
         match cli.command {
             Command::Backtest(args) => {
                 assert_eq!(args.inputs.group.as_deref(), Some("alpha101"));
-                assert_eq!(args.inputs.factor, ["alpha001", "alpha003", "alpha005"]);
+                assert_eq!(
+                    args.inputs.factor,
+                    [
+                        "alpha101.alpha001",
+                        "alpha101.alpha003",
+                        "alpha101.alpha005"
+                    ]
+                );
             }
             _ => panic!("expected backtest"),
         }

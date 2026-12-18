@@ -758,7 +758,7 @@ pub fn write_batch_summary(
         .map(|(factor, summary)| {
             summary.clone().lazy().with_columns([
                 lit(factor.as_str()).alias("factor"),
-                lit(group).alias("factor_group"),
+                lit(factor.split_once('.').map_or(group, |(group, _)| group)).alias("factor_group"),
             ])
         })
         .collect::<Vec<_>>();
@@ -901,7 +901,7 @@ mod tests {
         let days = 40;
         let panel = sample_panel(3, days);
         let config = ResearchConfig {
-            factor: Some("alpha003".into()),
+            factor: Some("alpha101.alpha003".into()),
             factors: Vec::new(),
             factor_group: None,
             start: date(2025, 1, 12),
@@ -957,7 +957,7 @@ mod tests {
         assert_eq!(result.yearly[0].year, 2025);
         assert!(result.yearly_summary.is_some());
         assert!(result.st_exclusions.height() > 0);
-        assert!(result.audit.contains("factor=alpha003"));
+        assert!(result.audit.contains("factor=alpha101.alpha003"));
         assert!(result.audit.contains("label_lag=1"));
         assert!(
             result
@@ -1126,7 +1126,7 @@ mod tests {
     #[test]
     fn warmup_counts_unique_dates_before_start_and_rejects_short_history() -> Result<()> {
         let mut config: ResearchConfig =
-            toml::from_str("factor='alpha019'\nstart='2025-09-08'\nend='2025-09-09'")?;
+            toml::from_str("factor='alpha101.alpha019'\nstart='2025-09-08'\nend='2025-09-09'")?;
         let frame = sample_panel(3, 270);
         let prepared = prepare_panel(&config, &frame, &[])?;
         assert_eq!(prepared.factors.warmup_days, 250);
@@ -1152,7 +1152,7 @@ mod tests {
         assert!(
             error
                 .to_string()
-                .contains("alpha019 requires 250 warmup trading days")
+                .contains("alpha101.alpha019 requires 250 warmup trading days")
         );
         assert!(error.to_string().contains("got 249"));
         Ok(())
@@ -1223,7 +1223,7 @@ mod tests {
                 .to_string()
                 .contains("incomplete forward calendar")
         );
-        for name in ["alpha001", "alpha003"] {
+        for name in ["alpha101.alpha001", "alpha101.alpha003"] {
             let spec = factors::lookup(name).unwrap();
             let result = run_prepared(&config, &panel, spec, &prepared, &source, &context, None)?;
             assert!(
@@ -1253,21 +1253,21 @@ mod tests {
         fs::create_dir_all(&dir)?;
         let summary_path = dir.join("batch_summary.csv");
         write_batch_summary(
-            &[("alpha001".to_owned(), summary)],
+            &[("alpha101.alpha001".to_owned(), summary)],
             Some("alpha101"),
             &summary_path,
         )?;
         let text = fs::read_to_string(&summary_path)?;
-        assert!(text.contains("alpha001"));
+        assert!(text.contains("alpha101.alpha001"));
         assert!(text.contains("alpha101"));
 
         let failures_path = dir.join("batch_failures.csv");
         write_batch_failures(
-            &[("alpha002".to_owned(), "boom".to_owned())],
+            &[("alpha101.alpha002".to_owned(), "boom".to_owned())],
             &failures_path,
         )?;
         let text = fs::read_to_string(&failures_path)?;
-        assert!(text.contains("alpha002"));
+        assert!(text.contains("alpha101.alpha002"));
         assert!(text.contains("boom"));
         fs::remove_dir_all(dir)?;
         Ok(())
