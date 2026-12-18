@@ -17,7 +17,7 @@ pub struct DatabaseConfig {
     #[serde(default)]
     ckdb_cquote: CkdbConfig,
     pub(crate) duckdb_qdata: Option<QdataConfig>,
-    /// DuckDB 因子库；仅 `backtest --save` 需要，普通回测可以省略。
+    /// DuckDB 因子库；读库回测和保存原始因子时使用。
     #[serde(default)]
     duckdb_factor: Option<DuckdbConfig>,
 }
@@ -134,6 +134,17 @@ impl DatabaseConfig {
     }
 
     /// 打开 DuckDB 因子库并按根目录 `init.sql` 初始化表结构。
+    pub fn factor_reader(&self) -> Result<Connection> {
+        let config = self
+            .duckdb_factor
+            .as_ref()
+            .context("missing [duckdb_factor] config required by --from-store")?;
+        Ok(Connection::open_with_flags(
+            &config.path,
+            duckdb::Config::default().access_mode(duckdb::AccessMode::ReadOnly)?,
+        )?)
+    }
+
     pub fn factor_connection(&self) -> Result<Connection> {
         let config = self
             .duckdb_factor

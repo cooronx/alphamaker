@@ -4,11 +4,13 @@
 //! 并累计维护数据日期范围。`factor_data.symbol` 使用带市场后缀的规范完整代码，
 //! 例如 `000001.XSHE`。重算区间内的旧值整体替换，区间外保持不变。
 
+use crate::domain::{InstrumentType, SecurityId};
 use anyhow::{Context, Result, ensure};
 use chrono::NaiveDate;
 use duckdb::{Connection, OptionalExt, params};
 use polars::prelude::DataFrame;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -25,6 +27,93 @@ pub struct FactorVersion {
     pub formula_version: String,
     pub calculation_config: String,
     pub code_version: String,
+}
+
+/// 读取已生产的稀疏信号。允许评估历史公式版本，股票池和数据源口径必须一致。
+pub fn read_factor(
+    conn: &Connection,
+    name: &str,
+    start: NaiveDate,
+    end: NaiveDate,
+    calculation_config: &str,
+    signal_days: &[NaiveDate],
+) -> Result<(DataFrame, FactorVersion)> {
+    ensure!(start <= end, "invalid factor range");
+    let (id, version) = conn
+        .query_row(
+            "SELECT factor_id,formula_version,calculation_config,code_version
+         FROM factor_meta JOIN factor_version USING(factor_id)
+         WHERE factor_name=? AND start_date<=? AND end_date>=?",
+            params![name, start, end],
+            |row| {
+                Ok((
+                    row.get::<_, Uuid>(0)?,
+                    FactorVersion {
+                        formula_version: row.get(1)?,
+                        calculation_config: row.get(2)?,
+                        code_version: row.get(3)?,
+                    },
+                ))
+            },
+        )
+        .optional()?
+        .with_context(|| format!("missing versioned factor {name} for {start}..{end}"))?;
+    ensure!(
+        version.calculation_config == calculation_config
+            && !version.formula_version.is_empty()
+            && !version.code_version.is_empty(),
+        "incompatible factor configuration for {name}"
+    );
+    let mut counts = BTreeMap::new();
+    let (mut days, mut symbols, mut markets, mut values) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let mut stmt = conn.prepare(
+        "SELECT dt,symbol,value FROM factor_data WHERE factor_id=? AND dt BETWEEN ? AND ?",
+    )?;
+    let mut rows = stmt.query(params![id, start, end])?;
+    while let Some(row) = rows.next()? {
+        let date: NaiveDate = row.get(0)?;
+        let symbol = SecurityId::parse_with_type(&row.get::<_, String>(1)?, InstrumentType::Stock)?;
+        let value: f64 = row.get(2)?;
+        ensure!(
+            value.is_finite(),
+            "non-finite stored value for {name} on {date}"
+        );
+        days.push(date);
+        symbols.push(symbol.code);
+        markets.push(symbol.market.code());
+        values.push(value);
+        *counts.entry(date).or_insert(0_i64) += 1;
+    }
+    // 版本化旧库没有逐日记录，只能确认有有限值的交易日。
+    let tracked: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM duckdb_tables() WHERE table_name='factor_day')",
+        [],
+        |r| r.get(0),
+    )?;
+    if tracked {
+        let mut stmt = conn.prepare(
+            "SELECT dt,value_count FROM factor_day WHERE factor_id=? AND dt BETWEEN ? AND ?",
+        )?;
+        let mut rows = stmt.query(params![id, start, end])?;
+        while let Some(row) = rows.next()? {
+            let date: NaiveDate = row.get(0)?;
+            ensure!(
+                *counts.entry(date).or_default() == row.get::<_, i64>(1)?,
+                "incomplete stored values for {name} on {date}"
+            );
+        }
+    }
+    for date in signal_days {
+        ensure!(
+            counts.contains_key(date),
+            "missing stored factor {name} on {date}"
+        );
+    }
+    Ok((
+        polars::df!("signal_date"=>days,"symbol_id"=>symbols,"market"=>markets,"value"=>values)?,
+        version,
+    ))
 }
 
 /// 在一个事务中写入一个因子的元信息和全部有限因子值。
@@ -54,7 +143,8 @@ pub fn store_factor(
         .all(|value| !value.trim().is_empty()),
         "factor version fields must not be empty"
     );
-    let rows = factor_rows(factor_values, start, end)?;
+    let counts = factor_rows(factor_values, start, end)?;
+    let rows: usize = counts.values().sum();
 
     let transaction = connection
         .transaction()
@@ -190,6 +280,22 @@ pub fn store_factor(
             [],
         )
         .context("failed to merge factor_data staging rows")?;
+    transaction.execute(
+        "DELETE FROM factor_day WHERE factor_id=? AND dt BETWEEN ? AND ?",
+        params![factor_id, start, end],
+    )?;
+    {
+        let mut appender = transaction.appender("factor_day")?;
+        for (date, count) in counts {
+            appender.append_row(params![
+                factor_id,
+                date,
+                count as i64,
+                env!("PRISMALPHA_BUILD_VERSION")
+            ])?;
+        }
+        appender.flush()?;
+    }
     transaction
         .execute_batch("DROP TABLE factor_data_stage")
         .context("failed to drop factor_data staging table")?;
@@ -205,20 +311,23 @@ pub fn store_factor(
     })
 }
 
-fn factor_rows(frame: &DataFrame, start: NaiveDate, end: NaiveDate) -> Result<usize> {
+fn factor_rows(
+    frame: &DataFrame,
+    start: NaiveDate,
+    end: NaiveDate,
+) -> Result<BTreeMap<NaiveDate, usize>> {
     let dates = frame.column("signal_date")?.date()?;
     let values = frame.column("value")?.f64()?;
-    for date in dates.as_date_iter() {
+    let mut counts = BTreeMap::new();
+    for (date, value) in dates.as_date_iter().zip(values.iter()) {
         let date = date.context("factor value row is missing signal_date")?;
         ensure!(
             date >= start && date <= end,
             "factor value date {date} outside replacement range {start}..{end}"
         );
+        *counts.entry(date).or_default() += usize::from(value.is_some_and(f64::is_finite));
     }
-    Ok(values
-        .iter()
-        .filter(|value| value.is_some_and(f64::is_finite))
-        .count())
+    Ok(counts)
 }
 
 #[cfg(test)]
@@ -249,6 +358,53 @@ mod tests {
             ],
         )
         .unwrap()
+    }
+
+    #[test]
+    fn read_distinguishes_missing_dates_from_empty_cross_sections() -> Result<()> {
+        let mut db = Connection::open_in_memory()?;
+        db.execute_batch(include_str!("../../init.sql"))?;
+        let start = NaiveDate::from_ymd_opt(2025, 1, 2).unwrap();
+        let middle = start.succ_opt().unwrap();
+        let end = middle.succ_opt().unwrap();
+        let values = frame(&[20090, 20091, 20092], &[Some(0.), None, Some(2.)]);
+        let days = [start, middle, end];
+        for i in [0, 2] {
+            store_factor(
+                &mut db,
+                "test",
+                &values.slice(i as i64, 1),
+                days[i],
+                days[i],
+                &version(),
+            )?;
+        }
+        assert!(read_factor(&db, "test", start, end, "policy=1", &days).is_err());
+        store_factor(
+            &mut db,
+            "test",
+            &values.slice(1, 1),
+            middle,
+            middle,
+            &version(),
+        )?;
+        let (raw, v) = read_factor(&db, "test", start, end, "policy=1", &days)?;
+        assert_eq!(v, version());
+        assert_eq!(raw.height(), 2);
+        assert_eq!(
+            raw.column("value")?.f64()?.into_no_null_iter().sum::<f64>(),
+            2.
+        );
+        assert_eq!(
+            read_factor(&db, "test", middle, middle, "policy=1", &[middle])?
+                .0
+                .height(),
+            0
+        );
+        assert!(read_factor(&db, "test", start, end, "policy=2", &days).is_err());
+        db.execute("DELETE FROM factor_data WHERE dt=?", params![end])?;
+        assert!(read_factor(&db, "test", start, end, "policy=1", &days).is_err());
+        Ok(())
     }
 
     #[test]

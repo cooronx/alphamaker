@@ -26,3 +26,13 @@ CREATE TABLE IF NOT EXISTS factor_version
     calculation_config VARCHAR NOT NULL,
     code_version VARCHAR NOT NULL
 );
+
+-- 区分未计算日期与全空截面，并记录每次写入所用的完整构建。
+CREATE TABLE IF NOT EXISTS factor_day
+(
+    factor_id UUID NOT NULL,
+    dt DATE NOT NULL,
+    value_count BIGINT NOT NULL,
+    build_version VARCHAR NOT NULL,
+    PRIMARY KEY (factor_id, dt)
+);
