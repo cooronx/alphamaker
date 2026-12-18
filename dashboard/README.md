@@ -7,10 +7,12 @@ python3 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
 npm --prefix frontend ci
 npm --prefix frontend run build
-.venv/bin/python -m uvicorn backend.main:app
+.venv/bin/python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000
 ```
 
-打开 [因子看板](http://127.0.0.1:8000)。构建后只需运行最后一条命令。开发时可另开终端执行 `npm --prefix frontend run dev`，通过 Vite 显示的地址预览，API 请求代理到本机 8000 端口。
+本机打开 [因子看板](http://127.0.0.1:8000)。局域网内其他电脑访问 `http://服务器局域网IP:8000`。面板没有登录验证，仅在可信网络使用。
+
+构建后只需运行最后一条命令。开发时可另开终端执行 `npm --prefix frontend run dev`，通过 Vite 显示的地址预览，API 请求代理到本机 8000 端口。
 
 ## 查看回测
 
