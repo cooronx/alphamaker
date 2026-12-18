@@ -29,13 +29,28 @@
 //! 未提供某个期限的收益时仍输出该期限，收益/相关性为空，覆盖数量为零。
 
 mod input;
+pub mod labels;
 mod metrics;
 mod output;
+pub mod portfolio;
 mod validation;
 
 pub use input::FactorBacktestInput;
+use metrics::assign_quantiles;
 pub use metrics::run;
-pub(crate) use metrics::{assign_quantiles, run_with_assigned};
 pub use output::FactorBacktestOutput;
 
 pub const PREDICTION_HORIZONS: [u32; 3] = [1, 5, 10];
+
+/// 指标和组合共用一次输入校验及每日截面分组。horizons 只控制组合调仓周期。
+pub fn evaluate(
+    input: &FactorBacktestInput,
+    context: &portfolio::PortfolioContext<'_>,
+    horizons: &[u32],
+) -> anyhow::Result<(FactorBacktestOutput, portfolio::PortfolioOutput)> {
+    input.validate()?;
+    let assigned = assign_quantiles(input)?;
+    let metrics = metrics::run_with_assigned(input, assigned.clone())?;
+    let portfolio = portfolio::run_with_assigned(context, input, horizons, assigned)?;
+    Ok((metrics, portfolio))
+}

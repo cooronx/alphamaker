@@ -176,7 +176,7 @@
 
 - [因子评价计算](../src/backtest/metrics.rs)：Rank IC、回归 t 值、分组收益、单调性及覆盖数量。
 - [输出字段定义](../src/backtest/output.rs)：各张因子统计表的字段含义。
-- [未来收益标签](../src/research/labels.rs)：开盘到开盘的复权收益口径。
+- [未来收益标签](../src/backtest/labels.rs)：开盘到开盘的复权收益口径。
 - [研究运行入口](../src/research/runner.rs)：可选行业/市值中性化和文件输出。
-- [组合统计计算](../src/research/portfolio.rs)：收益、波动、Sharpe、回撤和费用。
+- [组合统计计算](../src/backtest/portfolio.rs)：收益、波动、Sharpe、回撤和费用。
 - [绘图脚本](../scripts/plot_backtest.py)：滚动 IC 均值和覆盖率。

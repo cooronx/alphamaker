@@ -9,12 +9,42 @@ use chrono::NaiveDate;
 use polars::prelude::{DataFrame, df};
 use rayon::prelude::*;
 
-use super::{ResearchConfig, config::SELL_STAMP_TAX_RATE};
 use crate::{
     backtest::{FactorBacktestInput, PREDICTION_HORIZONS, assign_quantiles},
     data::schema::PanelColumn,
     domain::{DailyQuote, InstrumentType, SecurityId},
 };
+
+/// 所有回测日期统一使用的卖出印花税率，不按历史日期切换。
+pub const SELL_STAMP_TAX_RATE: f64 = 0.0005;
+
+/// 组合执行参数与因子选择、预热和中性化无关。
+pub struct PortfolioConfig {
+    pub start: NaiveDate,
+    pub end: NaiveDate,
+    pub label_lag: u32,
+    pub benchmark: String,
+    pub fee_rate: f64,
+    pub write_trades: bool,
+}
+
+impl PortfolioConfig {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(self.start <= self.end, "start must not be after end");
+        ensure!(
+            self.fee_rate.is_finite()
+                && self.fee_rate >= 0.0
+                && self.fee_rate + SELL_STAMP_TAX_RATE < 1.0,
+            "fee_rate must be finite and nonnegative; fee_rate + sell stamp tax must be below 1"
+        );
+        ensure!(
+            SecurityId::parse_with_type(&self.benchmark, InstrumentType::Index).is_ok(),
+            "benchmark must be a full index code, e.g. 000300.XSHG"
+        );
+        ensure!(self.label_lag >= 1, "label lag must be positive");
+        Ok(())
+    }
+}
 
 /// 可直接供 Python 绘制净值、回撤、基准对比，并追溯调仓。
 pub struct PortfolioOutput {
@@ -26,6 +56,7 @@ pub struct PortfolioOutput {
 
 /// 与因子无关的组合行情、交易日和基准输出；整批因子只构建一次。
 pub struct PortfolioContext<'a> {
+    config: PortfolioConfig,
     quotes: BTreeMap<NaiveDate, BTreeMap<Security<'a>, Quote>>,
     dates: Vec<NaiveDate>,
     primary_benchmark_nav_end: f64,
@@ -90,7 +121,7 @@ struct Rebalance<'a> {
 /// 空组持有现金；买单失败留现金，卖单失败保留持仓；未成交订单不跨日重试。
 /// 停牌/缺价的持仓按最后已知复权价估值，并通过 stale_price_count 披露。
 pub fn run(
-    config: &ResearchConfig,
+    config: impl Into<PortfolioConfig>,
     prices: &DataFrame,
     input: &FactorBacktestInput,
     benchmark: &[DailyQuote],
@@ -100,25 +131,25 @@ pub fn run(
 
 /// 外部模型可以只模拟其选定的调仓周期，沿用同一成交与费用逻辑。
 pub fn run_horizons(
-    config: &ResearchConfig,
+    config: impl Into<PortfolioConfig>,
     prices: &DataFrame,
     input: &FactorBacktestInput,
     benchmark: &[DailyQuote],
     horizons: &[u32],
 ) -> Result<PortfolioOutput> {
-    config.validate()?;
     input.validate()?;
     let context = prepare_context(config, prices, benchmark)?;
     let assigned = assign_quantiles(input)?;
-    run_with_assigned(config, &context, input, horizons, assigned)
+    run_with_assigned(&context, input, horizons, assigned)
 }
 
 /// 预先构建与因子无关的组合上下文。
 pub fn prepare_context<'a>(
-    config: &ResearchConfig,
+    config: impl Into<PortfolioConfig>,
     prices: &'a DataFrame,
     benchmark: &[DailyQuote],
 ) -> Result<PortfolioContext<'a>> {
+    let config = config.into();
     config.validate()?;
     let mut quotes = BTreeMap::<NaiveDate, BTreeMap<Security<'_>, Quote>>::new();
     let symbols = prices.column(PanelColumn::SymbolId.name())?.str()?;
@@ -172,7 +203,7 @@ pub fn prepare_context<'a>(
         dates.len() > config.label_lag as usize,
         "portfolio period must contain more than lag trading days"
     );
-    let primary_benchmark_nav = benchmark_nav(config, &config.benchmark, &dates, benchmark)?;
+    let primary_benchmark_nav = benchmark_nav(&config, &config.benchmark, &dates, benchmark)?;
     let primary_benchmark_nav_end = *primary_benchmark_nav.last().unwrap();
 
     let mut benchmark_codes = vec![config.benchmark.clone()];
@@ -191,7 +222,7 @@ pub fn prepare_context<'a>(
         let nav = if code == config.benchmark {
             primary_benchmark_nav.clone()
         } else {
-            benchmark_nav(config, &code, &dates, benchmark)?
+            benchmark_nav(&config, &code, &dates, benchmark)?
         };
         let returns: Vec<_> = nav
             .iter()
@@ -202,6 +233,7 @@ pub fn prepare_context<'a>(
             "benchmark" => vec![code.as_str(); nav.len()], "daily_return" => returns, "nav" => nav)?)?;
     }
     Ok(PortfolioContext {
+        config,
         quotes,
         dates,
         primary_benchmark_nav_end,
@@ -210,8 +242,7 @@ pub fn prepare_context<'a>(
 }
 
 /// 使用共享行情上下文和已计算的分组执行组合模拟。
-pub(crate) fn run_with_assigned(
-    config: &ResearchConfig,
+pub(super) fn run_with_assigned(
     context: &PortfolioContext<'_>,
     input: &FactorBacktestInput,
     horizons: &[u32],
@@ -221,6 +252,7 @@ pub(crate) fn run_with_assigned(
         !horizons.is_empty() && horizons.iter().all(|h| *h > 0),
         "rebalance horizons must be nonempty and positive"
     );
+    let config = &context.config;
     let quotes = &context.quotes;
     let dates = &context.dates;
     let primary_benchmark_nav_end = context.primary_benchmark_nav_end;
@@ -350,7 +382,7 @@ pub(crate) fn run_with_assigned(
 
 /// 模拟一个 (horizon, quantile) 组合；各任务互不共享可变状态，可并行运行。
 fn simulate_series<'a>(
-    config: &ResearchConfig,
+    config: &PortfolioConfig,
     dates: &[NaiveDate],
     quotes: &BTreeMap<NaiveDate, BTreeMap<Security<'a>, Quote>>,
     groups: &BTreeMap<(NaiveDate, u32), BTreeSet<Security<'a>>>,
@@ -572,7 +604,7 @@ fn rebalance<'a>(
 }
 
 fn benchmark_nav(
-    config: &ResearchConfig,
+    config: &PortfolioConfig,
     code: &str,
     dates: &[NaiveDate],
     bars: &[DailyQuote],

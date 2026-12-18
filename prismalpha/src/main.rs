@@ -201,7 +201,7 @@ fn load_inputs(args: &FactorArgs) -> Result<(ResearchConfig, DatabaseConfig, Res
 async fn compute(args: ComputeArgs) -> Result<()> {
     use polars::prelude::ParquetWriter;
     let (config, db, selection) = load_inputs(&args.inputs)?;
-    let panel = research::runner::prepare_compute(&config, &db, &selection).await?;
+    let panel = research::prepare_compute(&config, &db, &selection).await?;
     let mut store = if args.save {
         Some((
             db.factor_connection()?,
@@ -282,7 +282,7 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         config.universe.exclude_delisting
     );
     let batch = if args.from_store {
-        research::runner::prepare_from_store(&config, &db).await?
+        research::prepare_from_store(&config, &db).await?
     } else {
         research::prepare_batch(&config, &db).await?
     };

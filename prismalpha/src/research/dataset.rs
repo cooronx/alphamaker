@@ -189,7 +189,6 @@ pub fn backtest_scores(
         .filter(during("signal_date", start, end))
         .collect()?;
     let input = FactorBacktestInput::new(factors, returns, universe);
-    input.validate()?;
     let prices = read_parquet(data_dir, "prices")?;
     let benchmark_frame = read_parquet(data_dir, "benchmark")?;
     let mut benchmark = Vec::new();
@@ -220,25 +219,10 @@ pub fn backtest_scores(
             limits: TradingLimits::default(),
         });
     }
-    let mut metrics = backtest::run(&input)?;
-    let mut portfolios = portfolio::run_horizons(&config, &prices, &input, &benchmark, &[horizon])?;
+    let context = portfolio::prepare_context(&config, &prices, &benchmark)?;
+    let (mut metrics, mut portfolios) = backtest::evaluate(&input, &context, &[horizon])?;
     fs::create_dir_all(output_dir)?;
-    for (name, frame) in [
-        ("summary", &mut metrics.summary),
-        ("ic", &mut metrics.ic),
-        ("quantile_returns", &mut metrics.quantile_returns),
-        ("quantile_summary", &mut metrics.quantile_summary),
-        ("coverage", &mut metrics.coverage),
-        ("portfolio_daily", &mut portfolios.daily),
-        ("portfolio_summary", &mut portfolios.summary),
-        ("benchmark_daily", &mut portfolios.benchmark),
-    ] {
-        CsvWriter::new(File::create(output_dir.join(format!("{name}.csv")))?).finish(frame)?;
-    }
-    if config.write_trades && portfolios.rebalance.height() > 0 {
-        CsvWriter::new(File::create(output_dir.join("rebalance.csv"))?)
-            .finish(&mut portfolios.rebalance)?;
-    }
+    super::runner::write_evaluation(&mut metrics, &mut portfolios, output_dir)?;
     fs::write(
         output_dir.join("data_audit.txt"),
         format!(

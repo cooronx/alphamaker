@@ -516,26 +516,7 @@ fn run_prepared(
         spec.name,
         started.elapsed().as_secs_f64()
     );
-    let started = Instant::now();
-    input.validate()?;
-    let assigned = backtest::assign_quantiles(&input)?;
-    let overall = backtest::run_with_assigned(&input, assigned.clone())?;
-    eprintln!(
-        "[backtest] Factor metrics ready in {:.1}s; simulating portfolios...",
-        started.elapsed().as_secs_f64()
-    );
-    let started = Instant::now();
-    let portfolio = portfolio::run_with_assigned(
-        config,
-        portfolio_context,
-        &input,
-        &PREDICTION_HORIZONS,
-        assigned,
-    )?;
-    eprintln!(
-        "[backtest] Portfolio simulation finished in {:.1}s",
-        started.elapsed().as_secs_f64()
-    );
+    let (overall, portfolio) = backtest::evaluate(&input, portfolio_context, &PREDICTION_HORIZONS)?;
     let (yearly, yearly_summary) = if config.yearly {
         run_yearly(config, &input)?
     } else {
@@ -795,25 +776,7 @@ pub fn write_batch_failures(failures: &[(String, String)], path: &Path) -> Resul
 pub fn write(result: &mut RunResult, output_dir: &Path) -> Result<()> {
     fs::create_dir_all(output_dir)
         .with_context(|| format!("failed to create output directory {}", output_dir.display()))?;
-    write_output(&mut result.overall, output_dir)?;
-    for (name, frame) in [
-        ("portfolio_daily", &mut result.portfolio.daily),
-        ("benchmark_daily", &mut result.portfolio.benchmark),
-        ("portfolio_summary", &mut result.portfolio.summary),
-        ("rebalance", &mut result.portfolio.rebalance),
-    ] {
-        // 逐笔调仓默认不收集；没有明细时不写空文件。
-        if name == "rebalance" && frame.height() == 0 {
-            continue;
-        }
-        let started = Instant::now();
-        eprintln!("[output] Writing {name}.csv ({} rows)...", frame.height());
-        write_csv(frame, &output_dir.join(format!("{name}.csv")))?;
-        eprintln!(
-            "[output] Wrote {name}.csv in {:.1}s",
-            started.elapsed().as_secs_f64()
-        );
-    }
+    write_evaluation(&mut result.overall, &mut result.portfolio, output_dir)?;
     write_csv(
         &mut result.st_exclusions,
         &output_dir.join("st_exclusions.csv"),
@@ -829,6 +792,33 @@ pub fn write(result: &mut RunResult, output_dir: &Path) -> Result<()> {
     }
     if let Some(summary) = result.yearly_summary.as_mut() {
         write_csv(summary, &output_dir.join("yearly_summary.csv"))?;
+    }
+    Ok(())
+}
+
+pub(super) fn write_evaluation(
+    metrics: &mut FactorBacktestOutput,
+    portfolio: &mut PortfolioOutput,
+    output_dir: &Path,
+) -> Result<()> {
+    write_output(metrics, output_dir)?;
+    for (name, frame) in [
+        ("portfolio_daily", &mut portfolio.daily),
+        ("benchmark_daily", &mut portfolio.benchmark),
+        ("portfolio_summary", &mut portfolio.summary),
+        ("rebalance", &mut portfolio.rebalance),
+    ] {
+        // 逐笔调仓默认不收集；没有明细时不写空文件。
+        if name == "rebalance" && frame.height() == 0 {
+            continue;
+        }
+        let started = Instant::now();
+        eprintln!("[output] Writing {name}.csv ({} rows)...", frame.height());
+        write_csv(frame, &output_dir.join(format!("{name}.csv")))?;
+        eprintln!(
+            "[output] Wrote {name}.csv in {:.1}s",
+            started.elapsed().as_secs_f64()
+        );
     }
     Ok(())
 }

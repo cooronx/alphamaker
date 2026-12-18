@@ -80,6 +80,26 @@ path="factor.duckdb"
             "{file}"
         );
     }
+    run(&["export-training-data", "--output-dir", "snapshot"])?;
+    let db = duckdb::Connection::open(root.join("factor.duckdb"))?;
+    db.execute("COPY (SELECT dt AS signal_date,symbol,value AS score FROM factor_data ORDER BY dt,symbol) TO ? (HEADER,FORMAT CSV)",[root.join("scores.csv").to_str().unwrap()])?;
+    drop(db);
+    run(&[
+        "backtest-scores",
+        "--data-dir",
+        "snapshot",
+        "--scores",
+        "scores.csv",
+        "--output-dir",
+        "external",
+    ])?;
+    for file in ["coverage.csv", "ic.csv", "quantile_returns.csv"] {
+        assert_eq!(
+            fs::read_to_string(root.join("direct").join(file))?,
+            fs::read_to_string(root.join("external").join(file))?,
+            "{file}"
+        );
+    }
     fs::remove_dir_all(root)?;
     Ok(())
 }

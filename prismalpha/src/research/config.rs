@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::data::universe::{DEFAULT_PREFIXES, UniversePolicy};
 
-/// 所有回测日期统一使用的卖出印花税率，不按历史日期切换。
-pub const SELL_STAMP_TAX_RATE: f64 = 0.0005;
+use crate::backtest::portfolio::PortfolioConfig;
+pub use crate::backtest::portfolio::SELL_STAMP_TAX_RATE;
 
 /// 因子回测的运行参数；同一结构既可从 TOML 读取，也可由命令行覆盖。
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -78,6 +78,19 @@ fn default_label_months() -> u32 {
 
 fn default_label_lag() -> u32 {
     1
+}
+
+impl From<&ResearchConfig> for PortfolioConfig {
+    fn from(c: &ResearchConfig) -> Self {
+        Self {
+            start: c.start,
+            end: c.end,
+            label_lag: c.label_lag,
+            benchmark: c.benchmark.clone(),
+            fee_rate: c.fee_rate,
+            write_trades: c.write_trades,
+        }
+    }
 }
 
 impl ResearchConfig {
@@ -160,21 +173,7 @@ impl ResearchConfig {
                 )),
             "industry_neutralization must be industry_l1, industry_l2 or industry_l3 (omit to disable)"
         );
-        ensure!(
-            self.fee_rate.is_finite()
-                && self.fee_rate >= 0.0
-                && self.fee_rate + SELL_STAMP_TAX_RATE < 1.0,
-            "fee_rate must be finite and nonnegative; fee_rate + sell stamp tax must be below 1"
-        );
-        ensure!(
-            crate::domain::SecurityId::parse_with_type(
-                &self.benchmark,
-                crate::domain::InstrumentType::Index
-            )
-            .is_ok(),
-            "benchmark must be a full index code, e.g. 000300.XSHG"
-        );
-        ensure!(self.label_lag >= 1, "label lag must be positive");
+        PortfolioConfig::from(self).validate()?;
         ensure!(
             self.end
                 .checked_add_months(Months::new(self.label_months))

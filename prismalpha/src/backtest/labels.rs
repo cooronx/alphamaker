@@ -5,7 +5,7 @@ use polars::prelude::*;
 
 use crate::data::{panel::eligible, schema::PanelColumn};
 
-use super::during;
+use crate::data::during;
 
 /// 生成一个期限的收益标签：复权开盘价 K+lag 建仓、K+lag+horizon 退出。
 /// 建仓日必须是入池样本；退出价缺失时收益为空但保留行，由回测引擎成对剔除。
