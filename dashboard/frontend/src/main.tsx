@@ -62,13 +62,8 @@ function label(run: Run) {
     industry_l2: "二级行业",
     industry_l3: "三级行业",
   }
-  const indices: Record<string, string> = {
-    "000300.XSHG": "沪深300",
-    "000905.XSHG": "中证500",
-    "000852.XSHG": "中证1000",
-  }
   const controls = [industries[run.industry], run.marketCap && "市值"].filter(Boolean).join(" + ")
-  return `#${run.id} · ${controls ? controls + "中性化" : "原始因子"} · ${indices[run.benchmark] ?? run.benchmark}`
+  return `#${run.id} · ${controls ? controls + "中性化" : "原始因子"}`
 }
 
 function Ranking({
@@ -157,6 +152,7 @@ function Ranking({
 
 function Research({ run, version }: { run: Run; version: number }) {
   const horizons = [...new Set(run.factors.map((r) => r.horizon))].sort((a, b) => a - b)
+  const [selected, setSelected] = useState<string[]>([])
   const [period, setPeriod] = useState(5)
   const horizon = horizons.includes(period) ? period : horizons[0]
   const rows = run.factors.filter((r) => r.horizon === horizon)
@@ -216,7 +212,7 @@ function Research({ run, version }: { run: Run; version: number }) {
           </div>
         </section>
         {detail.value ? (
-          <Charts data={detail.value} />
+          <Charts data={detail.value} selected={selected} onSelect={setSelected} />
         ) : (
           <div className="card notice" role="status">
             {detail.error || "正在读取回测明细…"}

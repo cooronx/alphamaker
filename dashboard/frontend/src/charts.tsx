@@ -19,8 +19,6 @@ echarts.use([
 const indicators = {
   total_return: "累计收益",
   annualized_return: "年化收益",
-  relative_return_annualized: "超额年化收益",
-  benchmark_return_annualized: "基准年化收益",
   max_drawdown: "最大回撤",
   sharpe: "夏普比率",
   daily_turnover: "日均双边换手率",
@@ -32,7 +30,7 @@ export type Detail = {
   performance: Record<string, Record<Indicator, Value>>
   groups: Record<string, [string, Value, Value, Value][]>
   ic: Point[]
-  index: Point[]
+  benchmarks: Record<string, { nav: number[]; annual: number; excess: Record<string, Value> }>
   benchmark: string
   returns: Record<string, Value>
 }
@@ -129,7 +127,20 @@ function line(name: string, data: Value[], color: string, width = 1.7) {
   return { type: "line", name, data, showSymbol: false, itemStyle: { color }, lineStyle: { width } }
 }
 
-function Performance({ data }: { data: Detail }) {
+const indices: Record<string, [string, string]> = {
+  "000300.XSHG": ["沪深300", "#475569"],
+  "000905.XSHG": ["中证500", "#a855f7"],
+  "000852.XSHG": ["中证1000", "#dc4963"],
+  "000985.XSHG": ["中证全指", "#147ba1"],
+}
+
+function indexLabel(code: string) {
+  return indices[code]?.[0] ?? code
+}
+
+type Comparison = { data: Detail; active: string[] }
+
+function Performance({ data, active }: Comparison) {
   return (
     <table className="performance" aria-label="Q1 和 Q10 组合表现">
       <thead>
@@ -153,12 +164,25 @@ function Performance({ data }: { data: Detail }) {
             })}
           </tr>
         ))}
+        {active.map((code) => {
+          const { annual, excess } = data.benchmarks[code]
+          return (
+            <tr key={code}>
+              <th scope="row">
+                {indexLabel(code)} · 超额年化收益
+                <span className="block text-xs text-slate-500">基准年化收益 {fmt(annual, true)}</span>
+              </th>
+              <td>{fmt(excess.Q1, true)}</td>
+              <td>{fmt(excess.Q10, true)}</td>
+            </tr>
+          )
+        })}
       </tbody>
     </table>
   )
 }
 
-function Portfolio({ data }: { data: Detail }) {
+function Portfolio({ data, active }: Comparison) {
   const [mode, setMode] = useState(0)
   const [all, setAll] = useState(false)
   const [large, setLarge] = useState(false)
@@ -177,16 +201,13 @@ function Portfolio({ data }: { data: Detail }) {
       ),
     ]
   })
-  if (!mode && data.index.length) {
-    const index = new Map(data.index)
-    series.push({
-      ...line(
-        data.benchmark === "000300.XSHG" ? "沪深 300" : data.benchmark,
-        dates.map((d) => index.get(d) ?? null),
-        "#8995aa",
-      ),
-      lineStyle: { type: "dashed", width: 1.5 },
-    })
+  if (!mode) {
+    for (const code of active) {
+      series.push({
+        ...line(indexLabel(code), data.benchmarks[code].nav, indices[code]?.[1] ?? "#64748b"),
+        lineStyle: { type: "dashed", width: 1.7 },
+      })
+    }
   }
   useEffect(() => {
     const esc = (e: KeyboardEvent) => {
@@ -250,7 +271,14 @@ function rolling(points: Point[]) {
   })
 }
 
-export function Charts({ data }: { data: Detail }) {
+export function Charts({ data, selected, onSelect }: {
+  data: Detail
+  selected: string[]
+  onSelect: (codes: string[]) => void
+}) {
+  const codes = Object.keys(data.benchmarks).sort()
+  const active = codes.filter((code) => selected.includes(code))
+  if (!active.length) active.push(data.benchmark)
   const groups = Object.keys(data.returns).sort((a, b) => +a.slice(1) - +b.slice(1))
   const bar = axes(groups, true)
   const [cumulative, setCumulative] = useState(false)
@@ -258,9 +286,27 @@ export function Charts({ data }: { data: Detail }) {
   return (
     <>
       <section className="card px-4 py-2 sm:px-6">
-        <Performance data={data} />
+        <div className="flex flex-wrap items-center gap-3 border-b border-slate-100 py-2 text-sm">
+          <span className="text-slate-500">对比基准（可多选）</span>
+          {codes.map((code) => {
+            const checked = active.includes(code)
+            return (
+              <label key={code} className="flex cursor-pointer items-center gap-1.5">
+                <input
+                  type="checkbox"
+                  style={{ accentColor: indices[code]?.[1] }}
+                  checked={checked}
+                  disabled={checked && active.length === 1}
+                  onChange={() => onSelect(checked ? active.filter((v) => v !== code) : [...active, code])}
+                />
+                {indexLabel(code)}
+              </label>
+            )
+          })}
+        </div>
+        <Performance data={data} active={active} />
       </section>
-      <Portfolio data={data} />
+      <Portfolio data={data} active={active} />
       <div className="pair">
         <section className="card">
           <div className="row chart-head">
