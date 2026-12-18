@@ -4,7 +4,8 @@ import sys
 from pathlib import Path
 
 from .config import MakerConfig, read_config, read_toml
-from .data import prepare, verify_dataset_snapshot
+from .artifacts import backtest_scores_path
+from .data import prepare
 
 
 def redact_secrets(message: str, database_config: Path) -> str:
@@ -46,11 +47,11 @@ def main():
             print(f"Predicted {predict(config, args.output, args.date)} stocks -> {args.output}")
         else:
             dataset = config.dataset
-            verify_dataset_snapshot(dataset)
+            scores = backtest_scores_path(config, args.scores)
             run_dir = config.training.output_dir
             subprocess.run([
                 str(args.rust_bin.resolve()), "backtest-scores", "--data-dir", str(dataset.snapshot_dir),
-                "--scores", str((args.scores or run_dir / "scores.csv").resolve()),
+                "--scores", str(scores),
                 "--output-dir", str((args.output_dir or run_dir / "backtest").resolve()),
                 "--horizon", "5",
             ], check=True)

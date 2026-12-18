@@ -14,6 +14,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 
+from portfolio_maker.artifacts import backtest_scores_path
 from portfolio_maker.config import DatasetConfig, MakerConfig, TrainingConfig
 from portfolio_maker.data import digest, factor_client, load_dataset, prepare, read_factor_values, read_manifest
 from portfolio_maker.evaluate import daily_ic
@@ -170,6 +171,23 @@ def check(rust_bin=None):
             assert not rejected.exists()
         model_manifest_path = config.training.output_dir / "manifest.json"
         saved_model_manifest = model_manifest_path.read_text()
+        model_manifest_path.unlink()
+        with TestCase().assertRaises(FileNotFoundError):
+            backtest_scores_path(config, None)
+        assert backtest_scores_path(config, prediction) == prediction.resolve()
+        model_manifest_path.write_text(json.dumps({**run, "snapshot_hashes": {}}))
+        with TestCase().assertRaisesRegex(ValueError, "backtest snapshot"):
+            backtest_scores_path(config, None)
+        model_manifest_path.write_text(saved_model_manifest)
+        for name in ("scores.csv", "baseline_scores.csv"):
+            path = config.training.output_dir / name
+            requested = None if name == "scores.csv" else path
+            assert backtest_scores_path(config, requested) == path.resolve()
+            original = path.read_bytes()
+            path.write_bytes(original + b"\n")
+            with TestCase().assertRaisesRegex(ValueError, "score file changed"):
+                backtest_scores_path(config, requested)
+            path.write_bytes(original)
         legacy_model = json.loads(saved_model_manifest)
         legacy_model.pop("factor_versions")
         model_manifest_path.write_text(json.dumps(legacy_model))

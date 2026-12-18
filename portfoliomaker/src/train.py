@@ -1,9 +1,7 @@
 """按交易日期滚动训练；收益标签跨越下一段边界的样本必须剔除。"""
 
 import json
-import platform
 from dataclasses import dataclass
-from importlib.metadata import version
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -11,15 +9,12 @@ import lightgbm as lgb
 import numpy as np
 import pandas as pd
 
-from .config import FORMAT_VERSION, HORIZON, MakerConfig, TrainingConfig
-from .data import (
-    KEYS,
-    digest,
-    factor_ids_by_name,
-    factor_versions,
-    load_verified_dataset,
-    read_manifest,
+from .artifacts import (
+    load_model, load_run_manifest, save_model, verify_prediction_inputs,
+    write_json, write_run_manifest,
 )
+from .config import MakerConfig, TrainingConfig
+from .data import KEYS, load_verified_dataset
 from .evaluate import baseline_directions, baseline_scores, daily_ic, ic_summary
 
 DEFAULT_LGBM_PARAMS: dict[str, Any] = {
@@ -36,10 +31,6 @@ DEFAULT_LGBM_PARAMS: dict[str, Any] = {
     "deterministic": True,
     "force_col_wise": True,
 }
-
-
-def write_json(path: str | Path, value: Any) -> None:
-    Path(path).write_text(json.dumps(value, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 def purged_samples(
@@ -188,8 +179,6 @@ def _train_fold(
     prediction["baseline_score"] = baseline_scores(prediction, directions)
     prediction["model_id"] = fold_id
 
-    model_file = f"model_{fold_id}.txt"
-    model.save_model(output / model_file)
     importance = pd.DataFrame(
         {
             "model_id": fold_id,
@@ -204,8 +193,7 @@ def _train_fold(
     )
     record = {
         "model_id": fold_id,
-        "model_file": model_file,
-        "model_sha256": digest(output / model_file),
+        **save_model(model, output, fold_id),
         "train_start": str(bounds.train_start.date()),
         "validation_start": str(bounds.validation_start.date()),
         "prediction_start": str(bounds.prediction_start.date()),
@@ -256,61 +244,6 @@ def _write_score_outputs(
     return summaries
 
 
-def _manifest_config(config: MakerConfig, params: dict[str, Any]) -> dict[str, Any]:
-    dataset, training = config.dataset, config.training
-    return {
-        "dataset": {
-            "snapshot_dir": str(dataset.snapshot_dir),
-            "cache_dir": str(dataset.cache_dir),
-            "factors": list(dataset.factors),
-        },
-        "training": {
-            "output_dir": str(training.output_dir),
-            "test_start": training.test_start,
-            "test_end": training.test_end,
-            "train_months": training.train_months,
-            "valid_months": training.valid_months,
-            "test_months": training.test_months,
-            "num_boost_round": training.num_boost_round,
-            "early_stopping_rounds": training.early_stopping_rounds,
-            "num_threads": training.num_threads,
-        },
-        "lightgbm": params,
-    }
-
-
-def _build_run_manifest(
-    config: MakerConfig,
-    dataset_manifest: dict[str, Any],
-    features: list[str],
-    folds: list[dict[str, Any]],
-    params: dict[str, Any],
-    output: Path,
-) -> dict[str, Any]:
-    return {
-        "format_version": FORMAT_VERSION,
-        "horizon": HORIZON,
-        "features": features,
-        "folds": folds,
-        "factor_ids": factor_ids_by_name(dataset_manifest["factor_metadata"]),
-        "factor_versions": factor_versions(dataset_manifest),
-        "dataset_manifest_sha256": digest(config.dataset.cache_dir / "manifest.json"),
-        "snapshot_hashes": dataset_manifest["snapshot_hashes"],
-        "config": _manifest_config(config, params),
-        "versions": {
-            "python": platform.python_version(),
-            **{
-                name: version(name)
-                for name in ["lightgbm", "pandas", "numpy", "pyarrow", "duckdb"]
-            },
-        },
-        "score_hashes": {
-            name: digest(output / name)
-            for name in ["scores.csv", "baseline_scores.csv"]
-        },
-    }
-
-
 def train(config: MakerConfig) -> dict[str, Any]:
     """滚动训练并写出模型、分数、指标和完整 manifest。"""
     options = config.training
@@ -349,10 +282,7 @@ def train(config: MakerConfig) -> dict[str, Any]:
         index=False,
     )
     write_json(output / "metrics.json", summaries)
-    write_json(
-        output / "manifest.json",
-        _build_run_manifest(config, manifest, features, folds, params, output),
-    )
+    write_run_manifest(config, manifest, folds, params)
     print(json.dumps(summaries["model"]["overall"], ensure_ascii=False), flush=True)
     return summaries
 
@@ -360,17 +290,9 @@ def train(config: MakerConfig) -> dict[str, Any]:
 def predict(config: MakerConfig, output: str | Path, date=None) -> int:
     """用指定日期之前最近一折模型给缓存中的股票打分。"""
     run_dir = config.training.output_dir
-    run = read_manifest(run_dir)
+    run = load_run_manifest(run_dir)
     frame, dataset = load_verified_dataset(config.dataset)
-    if run["format_version"] != FORMAT_VERSION or run["horizon"] != HORIZON:
-        raise ValueError("unsupported saved training run")
-    if run["features"] != dataset["features"]:
-        raise ValueError("prediction features/order differ from model")
-    if run["factor_ids"] != factor_ids_by_name(dataset["factor_metadata"]):
-        raise ValueError("prediction factor IDs differ from training data")
-
-    if factor_versions(run) != factor_versions(dataset):
-        raise ValueError("prediction factor versions differ from training data; use matching factors or retrain")
+    verify_prediction_inputs(run, dataset)
 
     date = frame.signal_date.max() if date is None else pd.Timestamp(date)
     available = sorted(
@@ -391,13 +313,7 @@ def predict(config: MakerConfig, output: str | Path, date=None) -> int:
     if sample.empty:
         raise ValueError("no usable features for requested date")
 
-    model_path = run_dir / fold["model_file"]
-    if digest(model_path) != fold["model_sha256"]:
-        raise ValueError("saved model changed since training")
-    model = lgb.Booster(model_file=str(model_path))
-    if model.feature_name() != run["features"]:
-        raise ValueError("saved model feature order differs from manifest")
-
+    model = load_model(run_dir, fold, run["features"])
     sample["score"] = model.predict(
         sample[run["features"]],
         num_threads=config.training.num_threads,
