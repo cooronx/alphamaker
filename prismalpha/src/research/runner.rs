@@ -35,12 +35,26 @@ pub struct SourceStats {
     pub securities_without_events: usize,
 }
 
+impl SourceStats {
+    fn adjustment_sources(&self) -> &'static str {
+        match self.qdata {
+            Some(QdataAdjustment::Raw) => "adjustment_factor.cumulative_factor",
+            Some(QdataAdjustment::Reference) => "reference_adjustment.reference_factor",
+            None => {
+                "QT_StockAdjustFactor.AdjustingFactor + LC_STIBAdjustingFactor.RatioAdjustingFactor"
+            }
+        }
+    }
+}
+
 pub struct YearlyRun {
     pub year: i32,
     pub output: FactorBacktestOutput,
 }
 
 pub struct RunResult {
+    pub factor_id: Option<uuid::Uuid>,
+    pub adjustment_sources: &'static str,
     pub overall: FactorBacktestOutput,
     pub portfolio: PortfolioOutput,
     pub yearly: Vec<YearlyRun>,
@@ -545,7 +559,18 @@ fn run_prepared(
     audit.push_str(&format!("\n{provenance}\n"));
     let FactorBacktestInput { factor_values, .. } = input;
     let factor_values = raw_factor_values.unwrap_or(factor_values);
+    let factor_id = store
+        .map(|store| {
+            store.connection.query_row(
+                "SELECT factor_id FROM factor_meta WHERE factor_name=?",
+                [spec.name],
+                |row| row.get(0),
+            )
+        })
+        .transpose()?;
     Ok(RunResult {
+        factor_id,
+        adjustment_sources: source.adjustment_sources(),
         overall,
         portfolio,
         yearly,
@@ -709,11 +734,7 @@ fn audit_text(
         "label_adjustment=asof cumulative factor / warmup-start factor".to_owned(),
         format!("label_lag={}", config.label_lag),
         "return=adjusted open(K+lag) -> adjusted open(K+lag+horizon)".to_owned(),
-        match source.qdata {
-            Some(QdataAdjustment::Raw) => "adjustment_sources=adjustment_factor.cumulative_factor",
-            Some(QdataAdjustment::Reference) => "adjustment_sources=reference_adjustment.reference_factor",
-            None => "adjustment_sources=QT_StockAdjustFactor.AdjustingFactor + LC_STIBAdjustingFactor.RatioAdjustingFactor",
-        }.to_owned(),
+        format!("adjustment_sources={}", source.adjustment_sources()),
         format!("universe_prefixes={}", config.universe.active_prefixes().join(",")),
         format!("include_star={}", config.universe.include_star),
         format!(

@@ -35,10 +35,12 @@ path="factor.duckdb"
     ")?;
     drop(db);
     let run = |args: &[&str]| -> Result<()> {
-        let result = Command::new(env!("CARGO_BIN_EXE_prismalpha"))
-            .current_dir(&root)
-            .args(args)
-            .output()?;
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_prismalpha"));
+        cmd.current_dir(&root).args(args);
+        if args[0] == "backtest" {
+            cmd.args(["--backtest-db", "results.duckdb"]);
+        }
+        let result = cmd.output()?;
         ensure!(
             result.status.success(),
             "{args:?}: {}",
@@ -81,6 +83,8 @@ path="factor.duckdb"
         FROM security JOIN trade_calendar USING(market) WHERE instrument_type='index' OR calendar_date>'2025-01-20';
     ")?;
     drop(db);
+    run(&["backtest", "--from-store"])?;
+    assert!(!root.join("summary.csv").exists());
     run(&["backtest", "--output-dir", "direct"])?;
     run(&["backtest", "--from-store", "--output-dir", "stored"])?;
     assert!(
@@ -93,6 +97,19 @@ path="factor.duckdb"
             "{file}"
         );
     }
+    run(&["backtest", "--from-store", "--fee-rate", "0.001"])?;
+    let results = duckdb::Connection::open(root.join("results.duckdb"))?;
+    for (table, expected) in [
+        ("backtest_profile", 2),
+        ("factor_summary", 6),
+        ("portfolio_summary", 60),
+        ("factor_daily", 54),
+    ] {
+        let count: i64 =
+            results.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+        assert_eq!(count, expected, "{table}");
+    }
+    drop(results);
     run(&["export-training-data", "--output-dir", "snapshot"])?;
     let db = duckdb::Connection::open(root.join("factor.duckdb"))?;
     db.execute("COPY (SELECT dt AS signal_date,symbol,value AS score FROM factor_data ORDER BY dt,symbol) TO ? (HEADER,FORMAT CSV)",[root.join("scores.csv").to_str().unwrap()])?;

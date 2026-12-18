@@ -32,7 +32,9 @@ path = "../.data/prismalpha/factordb.duckdb"
 ./target/release/prismalpha backtest --factor alpha101.alpha001 --from-store
 ```
 
-回测结果默认保存在 `../.data/prismalpha/backtests/`。详见[因子指标](docs/factor_metrics.md)和[组合回测](docs/portfolio.md)。
+`backtest` 默认直接写入配置文件所在目录下的 `../.data/prismalpha/backtest.duckdb`，可通过 `--backtest-db` 指定其他库。首次运行自动建表。相同方案下，每个因子的最新成功结果会覆盖原有区间，即使新日期区间更短。试跑短区间时可指定临时库。更改中性化方式、基准、股票池、费率、建仓延迟或复权来源会生成不同方案。
+
+默认不写 CSV。指定 `--output-dir`、配置 `output_dir` 或开启逐年报告、逐笔调仓明细时会额外导出文件。`--save` 控制原始因子入库。详见[因子指标](docs/factor_metrics.md)和[组合回测](docs/portfolio.md)。
 
 ## 从旧版升级
 

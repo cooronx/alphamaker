@@ -35,7 +35,11 @@ cargo run --release -- backtest --factor alpha101.alpha001 --fee-rate 0.0001 \
 `write_trades = true` 开启；全市场长期回测的 `rebalance.csv` 可能有上千万行、
 数 GB，通常只在排查成交和持仓时开启。
 
-回测完成后写入 DuckDB 因子库：
+`backtest` 默认只把回测结果写进 `../.data/prismalpha/backtest.duckdb`。使用 `--backtest-db` 可指定其他文件。日期不参与方案匹配，同一方案下重跑因子会整体替换该因子相应周期的记录。各因子独立提交，失败时保留该因子原有结果。基准曲线只存方案指定的主基准。
+
+指定 `--output-dir`、配置 `output_dir` 或开启逐年报告、逐笔明细时会额外输出下文所述的 CSV 报告。
+
+如需同时保存原始因子值，使用以下命令。
 
 ```sh
 cargo run --release -- backtest --save
@@ -96,7 +100,7 @@ cargo run --release -- backtest --group alpha101 \
 cargo run --release -- backtest --factor alpha101.alpha003,alpha101.alpha005
 ```
 
-显式指定单个因子时，输出目录仍与旧版一致，例如
+开启文件导出且未指定目录时，单因子默认目录例如
 `../.data/prismalpha/backtests/alpha101.alpha003_20240101_20241231/`，原有画图命令可直接使用。组或
 多因子运行把 `output_dir` 当作父目录，每个因子写入独立子目录：
 
@@ -116,7 +120,7 @@ cargo run --release -- backtest --factor alpha101.alpha003,alpha101.alpha005
 
 `batch_summary.csv` 追加 `factor`、`factor_group` 两列，每个因子每个期限一行。
 数据加载、标准面板、ST 屏蔽、股票池和 1/5/10 日收益标签只准备一次，各因子共享；
-因子值、指标和组合模拟仍按因子分别计算。单个因子失败不会中断其余因子，失败原因写入
+因子值、指标和组合模拟仍按因子分别计算。单个因子失败不会中断其余因子，失败原因打印在终端，开启文件导出时另写入
 `batch_failures.csv`，命令最终返回非零状态。`--save` 在批量模式下逐因子写入
 DuckDB 因子库，不会把所有因子值同时留在内存。
 
@@ -136,7 +140,7 @@ DuckDB 因子库，不会把所有因子值同时留在内存。
 - 使用可分割的复权份额；不计整手限制、滑点和现金利息。股票复权沿用已有累计复权因子口径；价格指数不代表包含分红的全收益基准。
 - `--yearly true` 仍输出逐年因子分析；组合净值在总目录连续运行，不在跨年时重置。Python 可按日期切分查看年份。
 
-## 新增文件
+## 可选导出文件
 
 原有因子分析文件继续输出，新增以下组合表（`rebalance.csv` 可选）：
 

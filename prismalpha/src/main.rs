@@ -1,5 +1,7 @@
 //! prismalpha 命令行：计算因子、导出快照和回测信号。
 
+mod results;
+
 use std::path::PathBuf;
 
 use anyhow::{Context, Result};
@@ -22,7 +24,7 @@ struct Cli {
 enum Command {
     /// 只计算原始因子，写入因子库或导出 Parquet
     Compute(ComputeArgs),
-    /// 运行因子回测并写出结果目录
+    /// 运行因子回测并写入 DuckDB
     Backtest(BacktestArgs),
     /// 导出 Python 训练/回测共用的 Parquet 快照（不重新计算因子）
     ExportTrainingData(ExportArgs),
@@ -98,7 +100,10 @@ struct ComputeArgs {
 struct BacktestArgs {
     #[command(flatten)]
     inputs: FactorArgs,
-    /// 结果目录；单因子缺省为 ../.data/prismalpha/backtests/{factor}_{start}_{end}，批量时作为父目录
+    /// 回测库，默认相对于配置文件 ../.data/prismalpha/backtest.duckdb
+    #[arg(long)]
+    backtest_db: Option<PathBuf>,
+    /// 额外导出 CSV 到指定目录
     #[arg(long)]
     output_dir: Option<PathBuf>,
     /// 信号日到建仓日的交易日数
@@ -269,6 +274,12 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         config.market_cap_neutralization = enabled;
     }
     config.validate()?;
+    let export = config.output_dir.is_some() || config.yearly || config.write_trades;
+    let results_path = args.backtest_db.unwrap_or_else(|| {
+        args.inputs
+            .config
+            .with_file_name("../.data/prismalpha/backtest.duckdb")
+    });
     let output_dir = config.output_dir(&selection);
     let output_dir = if config.output_dir.is_none() {
         args.inputs.config.with_file_name(output_dir)
@@ -292,7 +303,7 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
         research::prepare_batch(&config, &db).await?
     };
     let portfolio_context = batch.portfolio_context()?;
-    if batch_layout {
+    if export && batch_layout {
         std::fs::create_dir_all(&output_dir).with_context(|| {
             format!("failed to create output directory {}", output_dir.display())
         })?;
@@ -326,8 +337,6 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
                 continue;
             }
         };
-        let summary = result.overall.summary.clone();
-        research::write(&mut result, &factor_dir)?;
         if let Some((connection, factor_version)) = factor_connection.as_mut() {
             let stored = research::store_factor(
                 connection,
@@ -337,15 +346,25 @@ async fn backtest(args: BacktestArgs) -> Result<()> {
                 config.end,
                 factor_version,
             )?;
+            result.factor_id = Some(stored.factor_id);
             println!(
                 "Stored factor {} ({}) rows={} range={}..{}",
                 spec.name, stored.factor_id, stored.rows, stored.start_date, stored.end_date
             );
         }
-        summaries.push((spec.name.to_owned(), summary));
-        println!("Completed {} -> {}", spec.name, factor_dir.display());
+        results::save(&results_path, &config, spec.name, &result)
+            .with_context(|| format!("save {} to {}", spec.name, results_path.display()))?;
+        println!("Completed {} -> {}", spec.name, results_path.display());
+        if export {
+            research::write(&mut result, &factor_dir)?;
+            summaries.push((spec.name.to_owned(), result.overall.summary));
+        }
     }
 
+    if !export {
+        anyhow::ensure!(failures.is_empty(), "{} factor(s) failed", failures.len());
+        return Ok(());
+    }
     if batch_layout {
         research::write_batch_summary(
             &summaries,
