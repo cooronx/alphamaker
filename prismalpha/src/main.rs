@@ -1,4 +1,4 @@
-//! prismalpha 命令行：按 ResearchConfig 运行单因子或批量因子回测。
+//! prismalpha 命令行：计算因子、导出快照和回测信号。
 
 use std::path::PathBuf;
 
@@ -56,7 +56,7 @@ struct ScoresArgs {
 
 #[derive(Args)]
 struct FactorArgs {
-    /// 数据库连接与回测参数共用的 TOML；命令行参数覆盖回测配置
+    /// 数据库连接和研究参数共用的 TOML，命令行参数优先
     #[arg(long, default_value = "config.local.toml")]
     config: PathBuf,
     /// 因子组名，例如 alpha101；未指定具体因子时运行组内全部因子

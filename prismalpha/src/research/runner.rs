@@ -153,6 +153,18 @@ pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Run
     prepare_batch(config, db).await?.run(spec)
 }
 
+// 整批预热校验要早于首个因子的导出或入库。
+fn validate_batch_warmup(
+    selection: &factors::ResolvedSelection,
+    calendar: &[NaiveDate],
+    start: NaiveDate,
+) -> Result<()> {
+    if let Some(spec) = selection.factors.iter().max_by_key(|s| s.warmup_days) {
+        spec.validate_warmup(calendar.partition_point(|d| *d < start))?;
+    }
+    Ok(())
+}
+
 /// 独立生产原始因子。仅加载预热期到信号截止日的行情。
 pub async fn prepare_compute(
     config: &ResearchConfig,
@@ -169,6 +181,7 @@ pub async fn prepare_compute(
         benchmark: None,
     };
     let loaded = loader::load(&request, db).await?;
+    validate_batch_warmup(selection, loaded.calendar.as_slice(), config.start)?;
     let (frame, _) = panel::build(
         loaded.calendar.as_slice(),
         loaded.quotes,
@@ -279,14 +292,7 @@ async fn prepare_inputs(
                 .collect(),
         })
     } else {
-        if let Some(spec) = selection.factors.iter().max_by_key(|s| s.warmup_days) {
-            spec.validate_warmup(
-                loaded
-                    .calendar
-                    .as_slice()
-                    .partition_point(|d| *d < config.start),
-            )?;
-        }
+        validate_batch_warmup(&selection, loaded.calendar.as_slice(), config.start)?;
         None
     };
     let source_rows = loaded.quotes.len();

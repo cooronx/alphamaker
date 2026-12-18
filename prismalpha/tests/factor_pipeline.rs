@@ -47,6 +47,9 @@ path="factor.duckdb"
         Ok(())
     };
     // 因子生产阶段没有基准，也没有信号截止日之后的日历。
+    let short = run(&["compute", "--factor", "alpha033,alpha019", "--save"]).unwrap_err();
+    assert!(short.to_string().contains("alpha019 requires 250 warmup"));
+    assert!(!root.join("factor.duckdb").exists());
     run(&["compute", "--end", "2025-01-15", "--save"])?;
     run(&[
         "compute",
