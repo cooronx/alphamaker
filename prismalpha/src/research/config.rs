@@ -174,6 +174,17 @@ impl ResearchConfig {
             .is_ok(),
             "benchmark must be a full index code, e.g. 000300.XSHG"
         );
+        ensure!(self.label_lag >= 1, "label lag must be positive");
+        ensure!(
+            self.end
+                .checked_add_months(Months::new(self.label_months))
+                .is_some(),
+            "label data end is out of range"
+        );
+        self.validate_compute()
+    }
+
+    pub fn validate_compute(&self) -> Result<()> {
         if let Some(factor) = &self.factor {
             ensure!(!factor.trim().is_empty(), "factor must not be empty");
             ensure!(
@@ -192,18 +203,11 @@ impl ResearchConfig {
             "factor_group must not be empty"
         );
         ensure!(self.start <= self.end, "start must not be after end");
-        ensure!(self.label_lag >= 1, "label lag must be positive");
         ensure!(
             self.start
                 .checked_sub_months(Months::new(self.warmup_months))
                 .is_some(),
             "warmup start is out of range"
-        );
-        ensure!(
-            self.end
-                .checked_add_months(Months::new(self.label_months))
-                .is_some(),
-            "label data end is out of range"
         );
         ensure!(
             !self.universe.active_prefixes().is_empty(),

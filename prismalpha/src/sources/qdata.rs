@@ -365,6 +365,16 @@ mod tests {
 
         let raw = DatabaseConfig::load(&path)?;
         let config = ResearchConfig::load(&path)?;
+        let mut compute = config.clone();
+        compute.benchmark = "unavailable".into();
+        compute.label_lag = 0;
+        compute.fee_rate = -1.0;
+        compute.factor = Some("alpha033".into());
+        let selection = compute.resolve_selection()?;
+        let inputs = crate::research::runner::prepare_compute(&compute, &raw, &selection).await?;
+        let values = inputs.compute(selection.factors[0])?;
+        assert_eq!(values.height(), 2);
+        assert_eq!(values.column("value")?.null_count(), 1);
         let mut policy = ResearchConfig::load(&path)?;
         policy.universe.exclude_delisting = true;
         let src = raw.duckdb_qdata.as_ref().unwrap();

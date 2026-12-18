@@ -145,20 +145,58 @@ pub async fn execute(config: &ResearchConfig, db: &DatabaseConfig) -> Result<Run
     prepare_batch(config, db).await?.run(spec)
 }
 
+/// 独立生产原始因子。仅加载预热期到信号截止日的行情。
+pub async fn prepare_compute(
+    config: &ResearchConfig,
+    db: &DatabaseConfig,
+    selection: &factors::ResolvedSelection,
+) -> Result<factors::FactorPanel> {
+    config.validate_compute()?;
+    let columns = selection.required_columns();
+    let request = loader::DataRequest {
+        start: config.warmup_start(),
+        end: config.end,
+        universe: &config.universe,
+        columns: &columns,
+        benchmark: None,
+    };
+    let loaded = loader::load(&request, db).await?;
+    let (frame, _) = panel::build(
+        loaded.calendar.as_slice(),
+        loaded.quotes,
+        loaded.adjustments,
+        loaded.market_caps,
+        loaded.industries,
+    )?;
+    let factors = factors::FactorPanel::prepare(
+        &frame,
+        &loaded.st_events,
+        &config.universe,
+        config.start,
+        config.end,
+    )?;
+    ensure!(
+        factors
+            .masked
+            .clone()
+            .lazy()
+            .filter(during("date", config.start, config.end).and(panel::eligible()))
+            .limit(1)
+            .collect()?
+            .height()
+            > 0,
+        "empty universe"
+    );
+    Ok(factors)
+}
+
 /// 为一批因子加载一次数据，并准备共享面板、股票池和收益标签。
 ///
 /// 返回的对象只保留共享输入；调用方应逐个运行因子、立即写盘并释放结果。
 pub async fn prepare_batch(config: &ResearchConfig, db: &DatabaseConfig) -> Result<PreparedBatch> {
     config.validate()?;
     let selection = config.resolve_selection()?;
-    let mut required_columns = Vec::new();
-    for spec in &selection.factors {
-        for &column in spec.required_columns {
-            if !required_columns.contains(&column) {
-                required_columns.push(column);
-            }
-        }
-    }
+    let required_columns = selection.required_columns();
     prepare_batch_with_columns(config, db, selection, &required_columns).await
 }
 

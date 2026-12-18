@@ -20,6 +20,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 只计算原始因子，写入因子库或导出 Parquet
+    Compute(ComputeArgs),
     /// 运行因子回测并写出结果目录
     Backtest(BacktestArgs),
     /// 导出 Python 训练/回测共用的 Parquet 快照（不重新计算因子）
@@ -53,12 +55,12 @@ struct ScoresArgs {
 }
 
 #[derive(Args)]
-struct BacktestArgs {
+struct FactorArgs {
     /// 数据库连接与回测参数共用的 TOML；命令行参数覆盖回测配置
     #[arg(long, default_value = "config.local.toml")]
     config: PathBuf,
     /// 因子组名，例如 alpha101；未指定具体因子时运行组内全部因子
-    #[arg(long)]
+    #[arg(long, visible_alias = "factor-group")]
     group: Option<String>,
     /// 因子名，例如 alpha001；可重复或用逗号分隔，指定后覆盖 group 的默认全选
     #[arg(long, value_delimiter = ',')]
@@ -69,12 +71,6 @@ struct BacktestArgs {
     /// 信号区间终点，含当天
     #[arg(long)]
     end: Option<NaiveDate>,
-    /// 结果目录；单因子缺省为 .data/backtests/{factor}_{start}_{end}，批量时作为父目录
-    #[arg(long)]
-    output_dir: Option<PathBuf>,
-    /// 信号日到建仓日的交易日数
-    #[arg(long)]
-    lag: Option<u32>,
     /// 是否屏蔽信号日 ST / *ST 的因子输入
     #[arg(long, value_parser = clap::value_parser!(bool))]
     exclude_st: Option<bool>,
@@ -84,6 +80,30 @@ struct BacktestArgs {
     /// 是否包含科创板
     #[arg(long, value_parser = clap::value_parser!(bool))]
     include_star: Option<bool>,
+}
+
+#[derive(Args)]
+struct ComputeArgs {
+    #[command(flatten)]
+    inputs: FactorArgs,
+    /// 按信号日期区间替换 DuckDB 中的原始因子值
+    #[arg(long, required_unless_present = "output_dir")]
+    save: bool,
+    /// 导出每个因子的四列 Parquet 文件
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct BacktestArgs {
+    #[command(flatten)]
+    inputs: FactorArgs,
+    /// 结果目录；单因子缺省为 .data/backtests/{factor}_{start}_{end}，批量时作为父目录
+    #[arg(long)]
+    output_dir: Option<PathBuf>,
+    /// 信号日到建仓日的交易日数
+    #[arg(long)]
+    lag: Option<u32>,
     /// 是否输出逐年结果
     #[arg(long, value_parser = clap::value_parser!(bool))]
     yearly: Option<bool>,
@@ -110,6 +130,7 @@ struct BacktestArgs {
 #[tokio::main]
 async fn main() -> Result<()> {
     match Cli::parse().command {
+        Command::Compute(args) => compute(args).await?,
         Command::Backtest(args) => backtest(args).await?,
         Command::ExportTrainingData(args) => {
             let mut config = ResearchConfig::load(&args.config)?;
@@ -139,7 +160,7 @@ async fn main() -> Result<()> {
     Ok(())
 }
 
-fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig, ResolvedSelection)> {
+fn load_inputs(args: &FactorArgs) -> Result<(ResearchConfig, DatabaseConfig, ResolvedSelection)> {
     let mut config = ResearchConfig::load(&args.config)?;
     if !args.factor.is_empty() {
         config.factor = None;
@@ -159,12 +180,6 @@ fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig, R
     if let Some(end) = args.end {
         config.end = end;
     }
-    if let Some(dir) = &args.output_dir {
-        config.output_dir = Some(dir.clone());
-    }
-    if let Some(lag) = args.lag {
-        config.label_lag = lag;
-    }
     if let Some(exclude_st) = args.exclude_st {
         config.universe.exclude_st = exclude_st;
     }
@@ -173,6 +188,64 @@ fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig, R
     }
     if let Some(include_star) = args.include_star {
         config.universe.include_star = include_star;
+    }
+    config.validate_compute()?;
+    let selection = config.resolve_selection()?;
+    let db = DatabaseConfig::load(&args.config)?;
+    Ok((config, db, selection))
+}
+
+async fn compute(args: ComputeArgs) -> Result<()> {
+    use polars::prelude::ParquetWriter;
+    let (config, db, selection) = load_inputs(&args.inputs)?;
+    let panel = research::runner::prepare_compute(&config, &db, &selection).await?;
+    let mut store = if args.save {
+        Some((
+            db.factor_connection()?,
+            research::FactorVersion::from_config(&config, &db)?,
+        ))
+    } else {
+        None
+    };
+    if let Some(dir) = &args.output_dir {
+        std::fs::create_dir_all(dir)?;
+    }
+    for spec in selection.factors {
+        let mut values = panel.compute(spec)?;
+        if let Some(dir) = &args.output_dir {
+            let path = dir.join(format!("{}.parquet", spec.name));
+            ParquetWriter::new(
+                std::fs::File::create_new(&path)
+                    .with_context(|| format!("cannot create {}", path.display()))?,
+            )
+            .finish(&mut values)?;
+            println!("{}: {} rows", path.display(), values.height());
+        }
+        if let Some((conn, version)) = &mut store {
+            let saved = research::store_factor(
+                conn,
+                spec.name,
+                &values,
+                config.start,
+                config.end,
+                version,
+            )?;
+            println!(
+                "Stored {}: {} rows over {}..{}",
+                spec.name, saved.rows, config.start, config.end
+            );
+        }
+    }
+    Ok(())
+}
+
+async fn backtest(args: BacktestArgs) -> Result<()> {
+    let (mut config, db, selection) = load_inputs(&args.inputs)?;
+    if let Some(dir) = &args.output_dir {
+        config.output_dir = Some(dir.clone());
+    }
+    if let Some(lag) = args.lag {
+        config.label_lag = lag;
     }
     if let Some(yearly) = args.yearly {
         config.yearly = yearly;
@@ -193,13 +266,6 @@ fn load_config(args: &BacktestArgs) -> Result<(ResearchConfig, DatabaseConfig, R
         config.market_cap_neutralization = enabled;
     }
     config.validate()?;
-    let selection = config.resolve_selection()?;
-    let db = DatabaseConfig::load(&args.config)?;
-    Ok((config, db, selection))
-}
-
-async fn backtest(args: BacktestArgs) -> Result<()> {
-    let (config, db, selection) = load_config(&args)?;
     let output_dir = config.output_dir(&selection);
     let batch_layout = selection.uses_batch_layout();
     println!(
@@ -322,6 +388,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn compute_requires_a_destination_and_excludes_backtest_flags() {
+        assert!(
+            Cli::try_parse_from([
+                "prismalpha",
+                "compute",
+                "--factor-group",
+                "alpha101",
+                "--save"
+            ])
+            .is_ok()
+        );
+        assert!(Cli::try_parse_from(["prismalpha", "compute", "--output-dir", "values"]).is_ok());
+        assert!(Cli::try_parse_from(["prismalpha", "compute"]).is_err());
+        assert!(
+            Cli::try_parse_from(["prismalpha", "compute", "--save", "--fee-rate", "0.1"]).is_err()
+        );
+    }
+
+    #[test]
     fn factor_flag_accepts_repeated_and_comma_separated_values() {
         let cli = Cli::try_parse_from([
             "prismalpha",
@@ -336,8 +421,8 @@ mod tests {
         .unwrap();
         match cli.command {
             Command::Backtest(args) => {
-                assert_eq!(args.group.as_deref(), Some("alpha101"));
-                assert_eq!(args.factor, ["alpha001", "alpha003", "alpha005"]);
+                assert_eq!(args.inputs.group.as_deref(), Some("alpha101"));
+                assert_eq!(args.inputs.factor, ["alpha001", "alpha003", "alpha005"]);
             }
             _ => panic!("expected backtest"),
         }

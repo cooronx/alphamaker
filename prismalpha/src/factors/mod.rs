@@ -72,6 +72,18 @@ pub struct ResolvedSelection {
 }
 
 impl ResolvedSelection {
+    pub fn required_columns(&self) -> Vec<PanelColumn> {
+        let mut required_columns = Vec::new();
+        for spec in &self.factors {
+            for &column in spec.required_columns {
+                if !required_columns.contains(&column) {
+                    required_columns.push(column);
+                }
+            }
+        }
+        required_columns
+    }
+
     /// 单因子且显式指定时保留旧的平铺输出目录；组和批量选择使用子目录。
     pub fn uses_batch_layout(&self) -> bool {
         self.group.is_some() || self.factors.len() > 1
