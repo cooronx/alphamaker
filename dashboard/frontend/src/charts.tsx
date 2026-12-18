@@ -16,9 +16,20 @@ echarts.use([
   CanvasRenderer,
 ])
 
+const indicators = {
+  total_return: "累计收益",
+  annualized_return: "年化收益",
+  relative_return_annualized: "超额年化收益",
+  benchmark_return_annualized: "基准年化收益",
+  max_drawdown: "最大回撤",
+  sharpe: "夏普比率",
+  daily_turnover: "日均双边换手率",
+}
+type Indicator = keyof typeof indicators
 type Value = number | null
 type Point = [string, Value]
 export type Detail = {
+  performance: Record<string, Record<Indicator, Value>>
   groups: Record<string, [string, Value, Value, Value][]>
   ic: Point[]
   index: Point[]
@@ -63,7 +74,7 @@ const colors = [
 function axes(labels: string[], pct: boolean, zoom = false) {
   return {
     animation: false,
-    grid: { left: 10, right: 20, top: 48, bottom: zoom ? 55 : 12, containLabel: true },
+    grid: { left: 10, right: 36, top: 48, bottom: zoom ? 55 : 12, containLabel: true },
     tooltip: {
       trigger: "axis",
       confine: true,
@@ -116,6 +127,35 @@ function axes(labels: string[], pct: boolean, zoom = false) {
 
 function line(name: string, data: Value[], color: string, width = 1.7) {
   return { type: "line", name, data, showSymbol: false, itemStyle: { color }, lineStyle: { width } }
+}
+
+function Performance({ data }: { data: Detail }) {
+  return (
+    <table className="performance" aria-label="最小和最大分位数组合表现">
+      <thead>
+        <tr>
+          <th scope="col">组合指标</th>
+          <th scope="col">Q1 最小分位</th>
+          <th scope="col">Q10 最大分位</th>
+        </tr>
+      </thead>
+      <tbody>
+        {(Object.keys(indicators) as Indicator[]).map((key) => (
+          <tr key={key}>
+            <th scope="row">{indicators[key]}</th>
+            {["Q1", "Q10"].map((group) => {
+              const value = data.performance[group]?.[key]
+              return (
+                <td key={group}>
+                  {value == null ? "—" : key === "sharpe" ? value.toFixed(2) : fmt(value, true)}
+                </td>
+              )
+            })}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  )
 }
 
 function Portfolio({ data }: { data: Detail }) {
@@ -188,7 +228,10 @@ function Portfolio({ data }: { data: Detail }) {
           {large ? <Minimize2 /> : <Maximize2 />}
         </Button>
       </div>
-      <Chart title={tabs[mode]} option={{ ...axes(dates, mode !== 0, true), series }} />
+      <div className="comparison">
+        <Chart title={tabs[mode]} option={{ ...axes(dates, mode !== 0, true), series }} />
+        {!large && <Performance data={data} />}
+      </div>
     </section>
   )
 }

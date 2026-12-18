@@ -68,6 +68,29 @@ def runs():
     return result
 
 
+def performance(folder, horizon):
+    path = folder / "portfolio_summary.csv"
+    result = {}
+    if not path.is_file():
+        return result
+    for row in rows(path, horizon):
+        if row["quantile"] not in ("1", "10"):
+            continue
+        days = int(row["trading_days"])
+        values = {key: number(row[key]) for key in
+                  ("total_return", "annualized_return", "max_drawdown", "sharpe")}
+        for key in ("relative_return", "benchmark_return"):
+            value = number(row[key])
+            values[key + "_annualized"] = (
+                (1 + value) ** (252 / days) - 1
+                if days > 0 and value is not None and value >= -1 else None
+            )
+        turnover = number(row["total_turnover"])
+        values["daily_turnover"] = turnover / days if days > 0 and turnover is not None else None
+        result["Q" + row["quantile"]] = values
+    return result
+
+
 @app.get("/api/detail")
 def detail(run: str, factor: str, horizon: int):
     if not run or Path(run).name != run or run == ".." or (DATA / run).is_symlink():
@@ -86,7 +109,7 @@ def detail(run: str, factor: str, horizon: int):
         benchmark = list(rows(folder / "benchmark_daily.csv"))
         returns = {"Q" + r["quantile"]: number(r["mean_return"])
                    for r in rows(folder / "quantile_summary.csv", horizon)}
-        return dict(ic=ic, groups=groups, returns=returns,
+        return dict(ic=ic, groups=groups, returns=returns, performance=performance(folder, horizon),
                     benchmark=benchmark[0]["benchmark"] if benchmark else "",
                     index=[[r["date"], number(r["nav"])] for r in benchmark])
     except (OSError, ValueError, KeyError, csv.Error) as exc:

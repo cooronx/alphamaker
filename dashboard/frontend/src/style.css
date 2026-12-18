@@ -336,8 +336,52 @@ strong {
   z-index: 10;
   box-shadow: 0 0 0 100vmax #101e3690;
 }
-.enlarged .plot {
+.enlarged .comparison {
   height: calc(100% - 70px);
+}
+.enlarged .plot {
+  height: 100%;
+}
+.comparison {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.performance {
+  margin: 10px 16px 16px;
+  font-size: 13px;
+  text-align: right;
+}
+.performance tr {
+  height: 36px;
+  border-bottom: 1px solid #edf1f6;
+}
+.performance th {
+  text-align: inherit;
+  font-weight: 500;
+  color: #60728b;
+}
+.performance th:first-child {
+  text-align: left;
+}
+.performance thead th:nth-child(2) {
+  color: #3766ce;
+}
+.performance thead th:last-child {
+  color: #008573;
+}
+.performance td {
+  font-weight: 600;
+}
+@media (min-width: 1260px) {
+  .portfolio:not(.enlarged) .comparison {
+    grid-template-columns: minmax(0, 1fr) 338px;
+  }
+}
+@media (max-width: 420px) {
+  .performance {
+    margin-inline: 8px;
+    font-size: 12px;
+  }
 }
 .notice {
   padding: 50px 16px;

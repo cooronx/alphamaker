@@ -20,6 +20,7 @@ npm --prefix frontend run build
 
 - 排行默认按有符号 ICIR 降序排列。Rank IC 均值、ICIR、IC 正向率和有效交易日来自各因子的 `summary.csv`。
 - 分组按因子值从低到高排列。净值、回撤和换手率取自 `portfolio_daily.csv`，基准取自 `benchmark_daily.csv`。点击图例可隐藏曲线，拖动下方滑块可缩放时间范围。缩放只影响该图，汇总指标仍覆盖整个回测期。
+- Q1 和 Q10 的全期组合指标取自 `portfolio_summary.csv`。超额年化收益按组合与基准的期末净值比年化，基准年化收益按基准期末净值年化，均使用 252 个交易日。日均双边换手率为累计双边换手率除以交易日数，包含未调仓日。最大回撤显示损失幅度。
 - 每日 Rank IC 来自 `ic.csv`。20 日均值要求窗口内每天都有有效值，累计 IC 为有效值的累加。分层平均收益来自 `quantile_summary.csv`，按持有期统计，未扣交易费用。
 
 运行 `.venv/bin/python -m unittest backend.test_main` 检查单因子和批量结果读取。前端构建会执行 TypeScript 类型检查。

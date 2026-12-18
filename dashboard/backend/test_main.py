@@ -8,6 +8,21 @@ from . import main
 
 
 class DashboardTest(TestCase):
+    def test_performance(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "portfolio_summary.csv").write_text(
+                "horizon,quantile,trading_days,total_return,annualized_return,max_drawdown,"
+                "sharpe,relative_return,benchmark_return,total_turnover\n"
+                "5,1,126,-0.01,-0.0199,0.3,-0.25,-0.1,0.1,6.3\n"
+                "5,10,126,0.1,0.21,0.2,,0,0.1,12.6\n"
+                "1,1,252,0,0,0,,0,0,0\n")
+            result = main.performance(folder, 5)
+            self.assertAlmostEqual(result["Q1"]["relative_return_annualized"], -0.19)
+            self.assertAlmostEqual(result["Q1"]["benchmark_return_annualized"], 0.21)
+            self.assertAlmostEqual(result["Q10"]["daily_turnover"], 0.1)
+            self.assertIsNone(result["Q10"]["sharpe"])
+
     def test_single_and_batch(self):
         with TemporaryDirectory() as tmp, patch.object(main, "DATA", Path(tmp)):
             for path in ["alpha003_2025", "batch/alpha003"]:
