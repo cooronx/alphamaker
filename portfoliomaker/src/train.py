@@ -12,7 +12,7 @@ from .artifacts import (
     write_json, write_run_manifest,
 )
 from .config import MakerConfig, TrainingConfig
-from .data import KEYS, load_verified_dataset
+from .data import KEYS, load_prediction_day, load_verified_dataset
 from .evaluate import daily_ic, ic_summary
 from .model import (
     baseline_directions, baseline_scores, build_lgbm_params, fit_model,
@@ -228,10 +228,10 @@ def predict(config: MakerConfig, output: str | Path, date=None) -> int:
     """用指定日期之前最近一折模型给缓存中的股票打分。"""
     run_dir = config.training.output_dir
     run = load_run_manifest(run_dir)
-    frame, dataset = load_verified_dataset(config.dataset)
+    sample, dataset = load_prediction_day(config.dataset, date)
     verify_prediction_inputs(run, dataset)
 
-    date = frame.signal_date.max() if date is None else pd.Timestamp(date)
+    date = sample.signal_date.iloc[0]
     available = sorted(
         (
             fold
@@ -244,7 +244,6 @@ def predict(config: MakerConfig, output: str | Path, date=None) -> int:
         raise ValueError("no model was fitted before this signal date")
     fold = available[-1]
 
-    sample = frame.loc[frame.signal_date == date].copy()
     model = load_model(run_dir, fold, run["features"])
     sample["score"] = score_model(model, sample, run["features"], config.training.num_threads)
     sample = sample.dropna(subset="score")

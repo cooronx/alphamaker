@@ -6,6 +6,7 @@ from datetime import timedelta
 import json
 import subprocess
 from unittest import TestCase
+from unittest.mock import patch
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import duckdb
@@ -217,6 +218,16 @@ def check(rust_bin=None):
             raise AssertionError("legacy cache must reject training")
         assert not (root / "legacy_run").exists()
         scores = pd.read_csv(root / "run" / "scores.csv")
+        historical = root / "historical.csv"
+        with patch.object(pd, "read_parquet", wraps=pd.read_parquet) as read:
+            assert predict(config, historical, "2024-04-15") == 12
+            read.assert_called_once_with(config.dataset.cache_dir / "2024-04.parquet",
+                                         columns=["signal_date", "symbol", *run["features"]])
+        expected = scores.loc[scores.signal_date == "2024-04-15"].reset_index(drop=True)
+        pd.testing.assert_frame_equal(pd.read_csv(historical), expected)
+        for missing in ("2024-04-14", "2024-07-01"):
+            with TestCase().assertRaisesRegex(ValueError, "missing from dataset"):
+                predict(config, root / "missing.csv", missing)
         latest = pd.read_csv(prediction)
         np.testing.assert_allclose(latest.score, scores.loc[scores.signal_date == latest.signal_date.iloc[0], "score"])
         assert latest.symbol.iloc[0] == "000001.XSHE"
@@ -258,6 +269,8 @@ def check(rust_bin=None):
         broken = pd.read_parquet(path)
         broken["alpha001"] = 0.0
         broken.to_parquet(path, index=False)
+        with TestCase().assertRaisesRegex(ValueError, "dataset changed"):
+            predict(config, root / "broken.csv")
         try:
             load_dataset(cache)
         except ValueError:

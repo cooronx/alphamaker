@@ -220,8 +220,7 @@ def prepare(config: MakerConfig, client=None) -> dict[str, Any]:
             client.close()
 
 
-def load_dataset(directory: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
-    directory = Path(directory)
+def _dataset_manifest(directory: Path) -> dict[str, Any]:
     manifest = read_manifest(directory)
     if (
         manifest["format_version"] != FORMAT_VERSION
@@ -230,22 +229,67 @@ def load_dataset(directory: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
     ):
         raise ValueError("unsupported training dataset")
     factor_versions(manifest)
+    batches = manifest["batches"]
+    if not batches or sum(batch["rows"] for batch in batches) != manifest["rows"]:
+        raise ValueError("invalid cached dataset row count")
+    return manifest
+
+
+def _read_batches(directory: Path, manifest: dict, filename: str | None = None) -> pd.DataFrame:
     frames = []
+    columns = KEYS + manifest["features"] if filename else None
     for batch in manifest["batches"]:
         path = directory / batch["file"]
         if digest(path) != batch["sha256"]:
             raise ValueError(f"dataset changed: {path.name}")
-        frames.append(pd.read_parquet(path))
-    frame = pd.concat(frames, ignore_index=True).sort_values(KEYS).reset_index(drop=True)
-    if frame.duplicated(KEYS).any() or len(frame) != manifest["rows"]:
-        raise ValueError("invalid cached dataset keys/row count")
-    return frame, manifest
+        if filename and batch["file"] != filename:
+            if pq.read_metadata(path).num_rows != batch["rows"]:
+                raise ValueError(f"invalid cached row count: {path.name}")
+            continue
+        frame = pd.read_parquet(path, columns=columns)
+        if len(frame) != batch["rows"]:
+            raise ValueError(f"invalid cached row count: {path.name}")
+        frames.append(frame)
+    if not frames:
+        raise ValueError("requested month missing from dataset")
+    frame = pd.concat(frames, ignore_index=True) if len(frames) > 1 else frames[0]
+    if frame.duplicated(KEYS).any():
+        raise ValueError("duplicate cached dataset keys")
+    return frame.sort_values(KEYS).reset_index(drop=True)
 
 
-def load_verified_dataset(config: DatasetConfig) -> tuple[pd.DataFrame, dict[str, Any]]:
+def load_dataset(directory: str | Path) -> tuple[pd.DataFrame, dict[str, Any]]:
+    directory = Path(directory)
+    manifest = _dataset_manifest(directory)
+    return _read_batches(directory, manifest), manifest
+
+
+def _verified_manifest(config: DatasetConfig) -> dict[str, Any]:
     config.validate()
-    frame, manifest = load_dataset(config.cache_dir)
+    manifest = _dataset_manifest(config.cache_dir)
     if manifest["features"] != list(config.factors):
         raise ValueError("configured factors/order differ from prepared dataset")
     verify_snapshot(config.snapshot_dir, manifest["snapshot_hashes"])
-    return frame, manifest
+    return manifest
+
+
+def load_verified_dataset(config: DatasetConfig) -> tuple[pd.DataFrame, dict[str, Any]]:
+    manifest = _verified_manifest(config)
+    return _read_batches(config.cache_dir, manifest), manifest
+
+
+def load_prediction_day(config: DatasetConfig, date=None) -> tuple[pd.DataFrame, dict[str, Any]]:
+    """保留全量哈希校验，仅解码目标月份的键和因子列。"""
+    manifest = _verified_manifest(config)
+    if date is None:
+        filename = max(batch["file"] for batch in manifest["batches"])
+    else:
+        date = pd.Timestamp(date)
+        filename = date.strftime("%Y-%m.parquet")
+    frame = _read_batches(config.cache_dir, manifest, filename)
+    if date is None:
+        date = frame.signal_date.max()
+    sample = frame.loc[frame.signal_date == date].copy()
+    if sample.empty:
+        raise ValueError("requested date missing from dataset")
+    return sample, manifest

@@ -49,6 +49,7 @@ portfolio-maker backtest --config config.example.toml \
 通过 `--scores` 指定其他路径时，仍校验快照与缓存的一致性，外部分数的来源由调用方确认。
 
 对缓存中的最新交易日打分，不要求该日已经有未来收益标签；也可指定 `--date YYYY-MM-DD`。
+预测仍核对全部缓存文件和快照的哈希，只加载目标月份的日期、证券代码和因子列。
 使用该日期之前已训练的最近一个模型，不会自动重训。若要预测新数据，先导出新的快照，
 使用新的 `cache_dir` 执行 prepare，然后保持原 `output_dir` 执行 predict。
 
