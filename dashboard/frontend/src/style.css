@@ -136,6 +136,14 @@ small {
   flex-direction: column;
   overflow: hidden;
 }
+@media (width > 880px) {
+  .ranking {
+    position: sticky;
+    top: 16px;
+    /* 顶栏 62px、工具栏 81px，底部留 16px */
+    max-height: max(300px, calc(100dvh - 159px));
+  }
+}
 .ranking h2 {
   padding: 19px 18px 14px;
 }
@@ -204,9 +212,20 @@ small {
 .list {
   flex: 1;
   height: 0;
-  overflow: auto;
-  scrollbar-width: thin;
-  scrollbar-color: #d4deea transparent;
+  overflow-y: auto;
+  overscroll-behavior-y: contain;
+}
+.list::-webkit-scrollbar {
+  width: 10px;
+  background: #f1f5f9;
+}
+.list::-webkit-scrollbar-thumb {
+  background: #94a6bc;
+  border: 2px solid #f1f5f9;
+  border-radius: 8px;
+}
+.list::-webkit-scrollbar-thumb:hover {
+  background: #60728b;
 }
 .entry {
   height: 44px;
